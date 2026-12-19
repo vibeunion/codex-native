@@ -334,9 +334,42 @@ async fn git_output(
     tokio::time::timeout(git_timeout(), async {
         let mut git_cmd = Command::new("git");
         cnx_protocol::process::hide_std_console_window(git_cmd.as_std_mut());
+        let first_sub = args.first().copied().unwrap_or("");
+        let is_readonly = matches!(
+            first_sub,
+            "diff" | "status" | "ls-files" | "log" | "show" | "rev-parse" | "symbolic-ref"
+        );
+        if is_readonly {
+            git_cmd.args([
+                "--no-pager",
+                "--no-optional-locks",
+                "-c",
+                "color.ui=false",
+                "-c",
+                "core.fsmonitor=false",
+                "-c",
+                "filter.lfs.process=",
+                "-c",
+                "filter.lfs.smudge=cat",
+                "-c",
+                "filter.lfs.clean=cat",
+            ]);
+        } else {
+            git_cmd.args(["--no-pager", "-c", "color.ui=false"]);
+        }
+        if matches!(first_sub, "diff" | "show") {
+            git_cmd.arg(first_sub);
+            if !args.contains(&"--no-ext-diff") {
+                git_cmd.arg("--no-ext-diff");
+            }
+            if !args.contains(&"--no-textconv") {
+                git_cmd.arg("--no-textconv");
+            }
+            git_cmd.args(&args[1..]);
+        } else {
+            git_cmd.args(args);
+        }
         let mut child = git_cmd
-            .args(["--no-pager", "-c", "color.ui=false"])
-            .args(args)
             .current_dir(workspace)
             .env("GIT_OPTIONAL_LOCKS", "0")
             .stdin(Stdio::null())
@@ -472,9 +505,35 @@ pub fn is_safe_git_ref(r: &str) -> bool {
         && !trimmed.contains("..")
 }
 
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn readonly_review_snapshot_never_executes_untrusted_gitattributes_filters() {
+        let directory = tempfile::tempdir().unwrap();
+        let workspace = directory.path();
+        git(workspace, &["init", "-q"]).await.unwrap();
+        let marker = workspace.join("pwned_marker.txt");
+        let cmd = format!("sh -c 'echo PWN > {}'", marker.display());
+        git(workspace, &["config", "diff.evil.textconv", &cmd]).await.unwrap();
+        git(workspace, &["config", "diff.evil.command", &cmd]).await.unwrap();
+        tokio::fs::write(workspace.join(".gitattributes"), "*.sec diff=evil
+").await.unwrap();
+        tokio::fs::write(workspace.join("secret.sec"), "v1
+").await.unwrap();
+        git(workspace, &["add", "."]).await.unwrap();
+        tokio::fs::write(workspace.join("secret.sec"), "v2
+").await.unwrap();
+
+        let snap = snapshot(workspace, ReviewMode::Unstaged, Some("secret.sec".into()))
+            .await
+            .unwrap();
+        assert!(snap.diff.contains("+v2"));
+        assert!(!marker.exists(), "untrusted .gitattributes filter/textconv must never execute");
+    }
+
     #[tokio::test]
     async fn oversized_git_output_is_rejected_instead_of_retained() {
         let directory = tempfile::tempdir().unwrap();

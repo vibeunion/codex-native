@@ -41,6 +41,7 @@ pub use protocol::{
 };
 pub use slash::{parse_mcp_slash_invocation, McpSlashInvocation};
 pub use tools::{
-    sanitize_mcp_tool_name, McpDeferredStats, McpToolProxy, DEFAULT_DEFERRED_MCP_TOOL_THRESHOLD,
+    rank_tool_catalog_bm25, sanitize_mcp_tool_name, McpDeferredStats, McpToolProxy,
+    UnifiedToolCatalogEntry, UnifiedToolSearchTool, DEFAULT_DEFERRED_MCP_TOOL_THRESHOLD,
 };
 pub use transport::{McpClientHandle, McpHttpClient, McpSseClient, McpStdioClient};

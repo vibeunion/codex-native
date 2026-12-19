@@ -13,6 +13,7 @@ pub mod codex_import;
 pub mod codex_plugins;
 pub mod cross_import;
 pub mod custom_prompts;
+pub mod design_audit;
 pub mod dev_server;
 pub mod doc_cache;
 pub mod doctor;

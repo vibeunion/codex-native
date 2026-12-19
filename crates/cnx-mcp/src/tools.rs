@@ -469,3 +469,329 @@ impl Tool for McpGetPromptTool {
         Ok(out.trim().to_string())
     }
 }
+
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UnifiedToolCatalogEntry {
+    pub name: String,
+    pub source_group: String,
+    pub category: String,
+    pub description: String,
+    pub schema_json: Value,
+}
+
+fn tokenize_search_text(raw: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut cur = String::new();
+    let mut prev_lower = false;
+    for ch in raw.chars() {
+        if !ch.is_ascii_alphanumeric() {
+            if !cur.is_empty() {
+                out.push(cur.to_ascii_lowercase());
+                cur.clear();
+            }
+            prev_lower = false;
+            continue;
+        }
+        if ch.is_ascii_uppercase() && prev_lower && !cur.is_empty() {
+            out.push(cur.to_ascii_lowercase());
+            cur.clear();
+        }
+        cur.push(ch);
+        prev_lower = ch.is_ascii_lowercase() || ch.is_ascii_digit();
+    }
+    if !cur.is_empty() {
+        out.push(cur.to_ascii_lowercase());
+    }
+    out
+}
+
+/// Ranks deferred MCP, plugin, and domain tools using BM25 (`k1=1.2, b=0.75`) combined
+/// with structural field weights (`name` 4.0x, `source_group` 3.0x, `params` 2.5x, `description` 1.0x).
+pub fn rank_tool_catalog_bm25<'a>(
+    catalog: &'a [UnifiedToolCatalogEntry],
+    raw_query: &str,
+    limit: usize,
+) -> Vec<(f64, &'a UnifiedToolCatalogEntry)> {
+    let cap = limit.clamp(1, 50);
+    let q_trimmed = raw_query.trim();
+    if q_trimmed.is_empty() || q_trimmed == "*" {
+        return catalog.iter().take(cap).map(|e| (1.0, e)).collect();
+    }
+    let q_terms = tokenize_search_text(q_trimmed);
+    if q_terms.is_empty() {
+        return Vec::new();
+    }
+    let n_docs = catalog.len().max(1) as f64;
+    let docs_tokens: Vec<(Vec<String>, Vec<String>, Vec<String>, Vec<String>)> = catalog
+        .iter()
+        .map(|entry| {
+            let name_t = tokenize_search_text(&entry.name);
+            let grp_t = tokenize_search_text(&format!("{} {}", entry.source_group, entry.category));
+            let param_keys: String = entry
+                .schema_json
+                .get("properties")
+                .and_then(Value::as_object)
+                .map(|m| m.keys().cloned().collect::<Vec<_>>().join(" "))
+                .unwrap_or_default();
+            let param_t = tokenize_search_text(&param_keys);
+            let desc_t = tokenize_search_text(&entry.description);
+            (name_t, grp_t, param_t, desc_t)
+        })
+        .collect();
+
+    let avg_dl = (docs_tokens
+        .iter()
+        .map(|(a, b, c, d)| (a.len() + b.len() + c.len() + d.len()).max(1))
+        .sum::<usize>() as f64)
+        / n_docs;
+
+    let mut df_map: HashMap<&str, usize> = HashMap::new();
+    for term in &q_terms {
+        let df = docs_tokens
+            .iter()
+            .filter(|(a, b, c, d)| {
+                a.iter().chain(b.iter()).chain(c.iter()).chain(d.iter()).any(|tok| tok.contains(term.as_str()))
+            })
+            .count();
+        df_map.insert(term.as_str(), df);
+    }
+
+    let k1 = 1.2_f64;
+    let b_param = 0.75_f64;
+    let mut scored: Vec<(f64, &'a UnifiedToolCatalogEntry)> = catalog
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, entry)| {
+            let (name_t, grp_t, param_t, desc_t) = &docs_tokens[idx];
+            let dl = (name_t.len() + grp_t.len() + param_t.len() + desc_t.len()).max(1) as f64;
+            let mut score = 0.0_f64;
+            for term in &q_terms {
+                let df = *df_map.get(term.as_str()).unwrap_or(&0) as f64;
+                if df == 0.0 {
+                    continue;
+                }
+                let idf = ((n_docs - df + 0.5) / (df + 0.5) + 1.0).ln().max(0.15);
+                let count_field = |tokens: &[String], weight: f64| -> f64 {
+                    let mut hits = 0.0;
+                    for tok in tokens {
+                        if tok == term {
+                            hits += 1.0 * weight;
+                        } else if tok.contains(term.as_str()) {
+                            hits += 0.65 * weight;
+                        }
+                    }
+                    hits
+                };
+                let weighted_tf = count_field(name_t, 4.0)
+                    + count_field(grp_t, 3.0)
+                    + count_field(param_t, 2.5)
+                    + count_field(desc_t, 1.0);
+                if weighted_tf > 0.0 {
+                    let norm = weighted_tf * (k1 + 1.0)
+                        / (weighted_tf + k1 * (1.0 - b_param + b_param * (dl / avg_dl.max(1.0))));
+                    score += idf * norm;
+                }
+            }
+            (score > 0.0).then_some((score, entry))
+        })
+        .collect();
+
+    scored.sort_by(|a, b| {
+        b.0.partial_cmp(&a.0)
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then_with(|| a.1.name.cmp(&b.1.name))
+    });
+    scored.truncate(cap);
+    scored
+}
+
+pub struct UnifiedToolSearchTool {
+    pub catalog: Vec<UnifiedToolCatalogEntry>,
+    pub active_set: Arc<std::sync::Mutex<HashSet<String>>>,
+    pub source_summary: String,
+    pub exposed_tool_name: &'static str,
+}
+
+impl UnifiedToolSearchTool {
+    pub fn new(
+        catalog: Vec<UnifiedToolCatalogEntry>,
+        active_set: Arc<std::sync::Mutex<HashSet<String>>>,
+        source_summary: String,
+    ) -> Self {
+        Self {
+            catalog,
+            active_set,
+            source_summary,
+            exposed_tool_name: "tool_search",
+        }
+    }
+}
+
+#[async_trait]
+impl Tool for UnifiedToolSearchTool {
+    fn name(&self) -> &str {
+        self.exposed_tool_name
+    }
+
+    fn description(&self) -> &str {
+        "Unified BM25-ranked on-demand tool discovery across deferred MCP servers, plugin packs, and specialized domain tools. Call this to search and wake tool schemas into active context."
+    }
+
+    fn parameters_schema(&self) -> Value {
+        json!({
+            "type": "object",
+            "properties": {
+                "query": {
+                    "type": "string",
+                    "description": format!(
+                        "Natural-language or keyword query (e.g. 'github pull request', 'spreadsheet pivot', 'postgres schema') or '*' across sources: [{}]",
+                        self.source_summary
+                    )
+                },
+                "category": {
+                    "type": "string",
+                    "description": "Optional source filter ('all', 'mcp', 'plugin', 'builtin')"
+                },
+                "activate": {
+                    "type": "boolean",
+                    "description": "When true (default), wakes matched deferred tools so their full JSON schemas are active on the next step."
+                },
+                "limit": {
+                    "type": "integer",
+                    "description": "Maximum ranked tools to return/activate (default 10, max 30)."
+                }
+            },
+            "required": ["query"]
+        })
+    }
+
+    async fn execute(&self, arguments: Value) -> Result<String> {
+        let raw_query = arguments
+            .get("query")
+            .and_then(Value::as_str)
+            .unwrap_or("*")
+            .trim();
+        let cat_filter = arguments
+            .get("category")
+            .and_then(Value::as_str)
+            .map(|s| s.trim().to_ascii_lowercase())
+            .filter(|s| !s.is_empty() && s != "all");
+        let activate = arguments
+            .get("activate")
+            .and_then(Value::as_bool)
+            .unwrap_or(true);
+        let limit = arguments
+            .get("limit")
+            .and_then(Value::as_u64)
+            .unwrap_or(10)
+            .clamp(1, 30) as usize;
+
+        let filtered_catalog: Vec<UnifiedToolCatalogEntry> = match cat_filter.as_deref() {
+            Some(cat) => self
+                .catalog
+                .iter()
+                .filter(|e| e.category.eq_ignore_ascii_case(cat) || e.source_group.to_ascii_lowercase().contains(cat))
+                .cloned()
+                .collect(),
+            None => self.catalog.clone(),
+        };
+
+        let scored = rank_tool_catalog_bm25(&filtered_catalog, raw_query, limit);
+        if scored.is_empty() {
+            return Ok(format!(
+                "No tools matched '{raw_query}'. Available sources: [{}]. Try query='*' to browse.",
+                self.source_summary
+            ));
+        }
+
+        let mut activated_names = Vec::new();
+        if activate {
+            let mut guard = self.active_set.lock().unwrap_or_else(|e| e.into_inner());
+            for (_, entry) in &scored {
+                guard.insert(entry.name.clone());
+                activated_names.push(entry.name.clone());
+            }
+        }
+
+        let matches_json: Vec<Value> = scored
+            .iter()
+            .map(|(score, entry)| {
+                let required = entry
+                    .schema_json
+                    .get("required")
+                    .cloned()
+                    .unwrap_or_else(|| json!([]));
+                let props = entry
+                    .schema_json
+                    .get("properties")
+                    .and_then(Value::as_object)
+                    .map(|m| m.keys().cloned().collect::<Vec<_>>())
+                    .unwrap_or_default();
+                json!({
+                    "name": entry.name,
+                    "source": entry.source_group,
+                    "category": entry.category,
+                    "score": (*score * 100.0).round() / 100.0,
+                    "description": entry.description,
+                    "properties": props,
+                    "required": required,
+                })
+            })
+            .collect();
+
+        let status = if activate {
+            format!(
+                "Activated {} ranked tool(s) ({}) for your next step.",
+                activated_names.len(),
+                activated_names.join(", ")
+            )
+        } else {
+            format!("Found {} ranked tool(s) (preview only).", scored.len())
+        };
+
+        Ok(format!(
+            "{status}
+
+{}",
+            serde_json::to_string_pretty(&matches_json)?
+        ))
+    }
+}
+
+#[cfg(test)]
+mod unified_search_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn unified_tool_search_ranks_exact_name_and_parameter_hits_and_wakes_schemas() {
+        let catalog = vec![
+            UnifiedToolCatalogEntry {
+                name: "mcp__github__create_pull_request".into(),
+                source_group: "GitHub MCP".into(),
+                category: "mcp".into(),
+                description: "Create a pull request on a repository".into(),
+                schema_json: json!({"type": "object", "properties": {"head_branch": {"type": "string"}, "base_branch": {"type": "string"}}}),
+            },
+            UnifiedToolCatalogEntry {
+                name: "mcp__postgres__query_table".into(),
+                source_group: "Postgres MCP".into(),
+                category: "mcp".into(),
+                description: "Run read-only SQL query against database".into(),
+                schema_json: json!({"type": "object", "properties": {"sql": {"type": "string"}}}),
+            },
+            UnifiedToolCatalogEntry {
+                name: "office".into(),
+                source_group: "Builtin Domain Pack".into(),
+                category: "builtin".into(),
+                description: "Analyze spreadsheets, pivot tables, CSV, and DOCX reports".into(),
+                schema_json: json!({"type": "object", "properties": {"sheet_path": {"type": "string"}}}),
+            },
+        ];
+        let active = Arc::new(std::sync::Mutex::new(HashSet::new()));
+        let tool = UnifiedToolSearchTool::new(catalog, Arc::clone(&active), "GitHub MCP, Postgres MCP, Builtin Domain Pack".into());
+        let out = tool.execute(json!({"query": "pull request head_branch", "limit": 2})).await.unwrap();
+        assert!(out.contains("mcp__github__create_pull_request"));
+        assert!(active.lock().unwrap().contains("mcp__github__create_pull_request"));
+    }
+}

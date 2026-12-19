@@ -1516,6 +1516,82 @@ fn glob_match(pattern: &str, text: &str) -> bool {
     pattern[pi..].bytes().all(|b| b == b'*')
 }
 
+
+const KNOWN_BUILTIN_SUBAGENT_TOOLS: &[&str] = &[
+    "read",
+    "read_file",
+    "write_file",
+    "edit_file",
+    "apply_patch",
+    "grep",
+    "glob",
+    "find",
+    "find_files",
+    "bash",
+    "exec_command",
+    "lsp_definition",
+    "lsp_references",
+    "lsp_hover",
+    "lsp_diagnostics",
+    "kb_list_sources",
+    "kb_search",
+    "kb_read_section",
+    "doc_inspect_pages",
+    "kb_flywheel",
+    "office",
+    "calc",
+    "todo",
+    "web_search",
+    "fetch_url",
+    "browser",
+    "desktop",
+    "tool_search",
+    "mcp_search_tools",
+    "mcp_read_resource",
+    "mcp_get_prompt",
+];
+
+/// Validates a custom sub-agent profile name and tool allowlist inline before persistence or delegation.
+pub fn validate_subagent_profile_inline(
+    raw_name: &str,
+    allowed_tools: &[String],
+) -> Vec<String> {
+    let mut errors = Vec::new();
+    let trimmed = raw_name.trim();
+    if trimmed.is_empty() {
+        errors.push("Profile name cannot be empty".into());
+    } else {
+        if trimmed.len() > 48 {
+            errors.push("Profile name must be 48 characters or fewer".into());
+        }
+        if !trimmed
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'))
+        {
+            errors.push(
+                "Profile name may only contain ASCII letters, digits, hyphens (-), and underscores (_)"
+                    .into(),
+            );
+        }
+        if matches!(
+            trimmed.to_ascii_lowercase().as_str(),
+            "default" | "system" | "root" | "parent" | "delegate_agents"
+        ) {
+            errors.push(format!("Profile name '{trimmed}' is reserved"));
+        }
+    }
+    for raw_tool in allowed_tools {
+        let t = raw_tool.trim().to_ascii_lowercase();
+        if t.is_empty() || t == "*" || t.starts_with("mcp__") || t.starts_with("mcp_") {
+            continue;
+        }
+        if !KNOWN_BUILTIN_SUBAGENT_TOOLS.contains(&t.as_str()) {
+            errors.push(format!("Unknown built-in tool '{raw_tool}' in profile allowlist"));
+        }
+    }
+    errors
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

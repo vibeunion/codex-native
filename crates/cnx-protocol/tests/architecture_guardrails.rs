@@ -442,6 +442,18 @@ fn architecture_guardrails() {
         "crates/cnx-desktop/src/task_state.rs",
         "crates/cnx-desktop/src/workspace_trust.rs",
         "crates/cnx-desktop/src/workspace_watch.rs",
+        "crates/cnx-desktop/src/extension_slots.rs",
+        "crates/cnx-desktop/src/frame_telemetry.rs",
+        "crates/cnx-desktop/src/inline_annotations.rs",
+        "crates/cnx-desktop/src/mermaid.rs",
+        "crates/cnx-desktop/src/syntax.rs",
+        "crates/cnx-desktop/src/theme.rs",
+        "crates/cnx-desktop/src/toast_stack.rs",
+        "crates/cnx-desktop/src/trajectory_model.rs",
+        "crates/cnx-desktop/src/transcript_scroll.rs",
+        "crates/cnx-desktop/src/ui_action.rs",
+        "crates/cnx-desktop/src/usage_stats_model.rs",
+        "crates/cnx-desktop/src/widget_state_model.rs",
     ] {
         if root.join(legacy_rel).exists() {
             failures.push(format!(
@@ -450,7 +462,22 @@ fn architecture_guardrails() {
         }
     }
 
-    // 3. cnx-desktop: 0 SCCs and no direct rusqlite persistence dependency
+    // 3. cnx-desktop-kernel & cnx-desktop: 0 SCCs and strict UI/backend isolation
+    let desktop_kernel_sccs = check_crate_isolation(
+        &root,
+        "crates/cnx-desktop-kernel",
+        "cnx-desktop-kernel",
+        &[
+            "rusqlite",
+            "reqwest",
+            "tokio",
+            "cnx-runtime",
+            "cnx-app",
+            "cnx-harness",
+            "cnx-desktop",
+        ],
+        &mut failures,
+    );
     let desktop_sccs = check_crate_isolation(
         &root,
         "crates/cnx-desktop",
@@ -923,7 +950,7 @@ fn architecture_guardrails() {
         "crates/cnx-desktop/src/panels/review_git_tools.rs",
         "crates/cnx-desktop/src/panels/review_inspector.rs",
         "crates/cnx-desktop/src/panels/review_layout.rs",
-        "crates/cnx-desktop/src/trajectory_model.rs",
+        "crates/cnx-desktop-kernel/src/trajectory_model.rs",
         "crates/cnx-desktop/src/workbench/thread_outline.rs",
         "crates/cnx-desktop/src/panels/github_prs.rs",
         "crates/cnx-desktop/src/panels/github_actions.rs",
@@ -1211,6 +1238,80 @@ fn architecture_guardrails() {
         }
     }
 
+    // 21. Stage 0 & Stage 1 desktop kernel foundation: typed StateSlot, DomainRenderEpochs,
+    //     KernelEffect / narrow host traits, pure-leaf zero-upward-ref modules, and host bridge
+    for rel in [
+        "crates/cnx-desktop-kernel/src/lib.rs",
+        "crates/cnx-desktop-kernel/src/epochs.rs",
+        "crates/cnx-desktop-kernel/src/slots.rs",
+        "crates/cnx-desktop-kernel/src/effects.rs",
+        "crates/cnx-desktop/src/kernel_host.rs",
+    ] {
+        if !root.join(rel).exists() {
+            failures.push(format!("{rel} is missing"));
+        }
+    }
+    if !proto_types_src.contains("pub enum ThemePreference") {
+        failures.push("cnx-protocol/src/types.rs missing pub enum ThemePreference".into());
+    }
+    let kernel_slots_src = fs::read_to_string(root.join("crates/cnx-desktop-kernel/src/slots.rs"))
+        .unwrap_or_default();
+    for sym in ["pub trait StateSlot", "pub struct SlotKey", "pub struct ExtensionStateSlots"] {
+        if !kernel_slots_src.contains(sym) {
+            failures.push(format!("cnx-desktop-kernel/src/slots.rs missing `{sym}`"));
+        }
+    }
+    let kernel_effects_src =
+        fs::read_to_string(root.join("crates/cnx-desktop-kernel/src/effects.rs"))
+            .unwrap_or_default();
+    for sym in [
+        "pub enum KernelEffect",
+        "pub struct ShellSnapshot",
+        "pub struct ShellKernel",
+        "pub trait HostEffectSink",
+        "pub trait DesktopHost",
+    ] {
+        if !kernel_effects_src.contains(sym) {
+            failures.push(format!(
+                "cnx-desktop-kernel/src/effects.rs missing `{sym}`"
+            ));
+        }
+    }
+    let kernel_host_src = fs::read_to_string(root.join("crates/cnx-desktop/src/kernel_host.rs"))
+        .unwrap_or_default();
+    for sym in [
+        "struct KernelBridgeState",
+        "struct SplitDesktopHost",
+        "fn sync_shell_kernel",
+        "fn flush_kernel_effects",
+    ] {
+        if !kernel_host_src.contains(sym) {
+            failures.push(format!("cnx-desktop/src/kernel_host.rs missing `{sym}`"));
+        }
+    }
+    for pure_leaf in [
+        "crates/cnx-desktop-kernel/src/epochs.rs",
+        "crates/cnx-desktop-kernel/src/extension_slots.rs",
+        "crates/cnx-desktop-kernel/src/frame_telemetry.rs",
+        "crates/cnx-desktop-kernel/src/inline_annotations.rs",
+        "crates/cnx-desktop-kernel/src/syntax.rs",
+        "crates/cnx-desktop-kernel/src/theme.rs",
+        "crates/cnx-desktop-kernel/src/toast_stack.rs",
+        "crates/cnx-desktop-kernel/src/trajectory_model.rs",
+        "crates/cnx-desktop-kernel/src/transcript_scroll.rs",
+        "crates/cnx-desktop-kernel/src/ui_action.rs",
+        "crates/cnx-desktop-kernel/src/usage_stats_model.rs",
+        "crates/cnx-desktop-kernel/src/widget_state_model.rs",
+    ] {
+        let leaf_src = fs::read_to_string(root.join(pure_leaf)).unwrap_or_default();
+        let refs = extract_crate_refs(&leaf_src);
+        if !refs.is_empty() {
+            failures.push(format!(
+                "pure-leaf {pure_leaf} must contain 0 `crate::` references, found {refs:?}"
+            ));
+        }
+    }
+
     println!("cnx-protocol SCCs: {proto_sccs}");
     println!("cnx-providers SCCs: {providers_sccs}");
     println!("cnx-sandbox SCCs: {sandbox_sccs}");
@@ -1224,6 +1325,7 @@ fn architecture_guardrails() {
     println!("cnx-app SCCs: {app_sccs}");
     println!("cnx-cli SCCs: {cli_sccs}");
     println!("cnx-oem SCCs: {oem_sccs}");
+    println!("cnx-desktop-kernel SCCs: {desktop_kernel_sccs}");
     println!("cnx-desktop SCCs: {desktop_sccs}");
     println!("cnx-sandboxd SCCs: {daemon_sccs}");
     println!("cnx-relayd SCCs: {relayd_sccs}");

@@ -447,6 +447,22 @@ impl PiDesktopApp {
             }
             custom_note.push_str(&goal.format_prompt_contract_header());
         }
+        if let Some(wb_dir) = self.preferences.workbench_mode.system_prompt_directive() {
+            if !custom_note.is_empty() {
+                custom_note.push_str("\n\n");
+            }
+            custom_note.push_str(wb_dir);
+        }
+        if let Some(lang_dir) = self
+            .preferences
+            .reply_language
+            .system_prompt_directive(self.language == Language::Chinese)
+        {
+            if !custom_note.is_empty() {
+                custom_note.push_str("\n\n");
+            }
+            custom_note.push_str(lang_dir);
+        }
         let session_pkg_scope = self
             .session_ref(&session_id)
             .and_then(|s| s.package_scope.as_deref())
@@ -722,8 +738,31 @@ impl PiDesktopApp {
         #[cfg(feature = "codex-harness")]
         let codex_question_tx = question_tx.clone();
 
+        let effective_approvals_reviewer = self
+            .session_ref(&session_id)
+            .and_then(|s| s.approvals_reviewer_override.as_deref())
+            .and_then(cnx_runtime::ApprovalsReviewerMode::parse_slug)
+            .unwrap_or(self.preferences.approvals_reviewer);
+        let goal_protected_for_reviewer = self
+            .task_states
+            .get(&session_id)
+            .and_then(|st| st.goal.as_ref())
+            .map(|g| g.protected_paths.clone())
+            .unwrap_or_default();
+        let goal_obj_for_reviewer = self
+            .task_states
+            .get(&session_id)
+            .and_then(|st| st.goal.as_ref())
+            .map(|g| g.objective.clone());
+        let wrapped_approval_tx = cnx_runtime::wrap_tool_approvals_with_auto_reviewer(
+            Some(approval_tx),
+            effective_approvals_reviewer,
+            spec.workspace_dir.clone(),
+            goal_protected_for_reviewer,
+            goal_obj_for_reviewer,
+        );
         spec.tool_checkpoints = Some(checkpoint_tx);
-        spec.tool_approvals = Some(approval_tx);
+        spec.tool_approvals = wrapped_approval_tx;
         spec.question_handler = Some(question_tx);
 
         let mut agent = cnx_runtime::AgentAssembler::assemble(spec);
@@ -1313,11 +1352,11 @@ mod tests {
         assert_eq!(recorded_events.len(), 2);
         assert!(matches!(
             &recorded_events[0],
-            AgentEvent::ToolCallStarted(ref ev) if ev.name == "read_file"
+            AgentEvent::ToolCallStarted(ev) if ev.name == "read_file"
         ));
         assert!(matches!(
             &recorded_events[1],
-            AgentEvent::ToolCallFinished(ref ev) if ev.is_error
+            AgentEvent::ToolCallFinished(ev) if ev.is_error
         ));
     }
 

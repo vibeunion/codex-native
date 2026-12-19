@@ -296,6 +296,7 @@ impl PiDesktopApp {
                     skills: Vec::new(),
                     files: Vec::new(),
                     images: Vec::new(),
+                    enqueued_after_message_id: self.session.messages.last().map(|m| m.id.clone()),
                 });
             self.status_message = format!("已排队 NSH UI 回调【{}】", submission.action_id);
             self.persist_active_session();
@@ -1651,6 +1652,40 @@ impl PiDesktopApp {
                     cx.notify();
                     return;
                 }
+                crate::workbench::SlashCommand::RunDesignCheck { auto_fix } => {
+                    self.run_workspace_design_audit_action(auto_fix, Some(window), cx);
+                    return;
+                }
+                crate::workbench::SlashCommand::SetWorkbenchMode { mode } => {
+                    let next = mode
+                        .as_deref()
+                        .and_then(cnx_runtime::WorkbenchMode::parse_slug)
+                        .unwrap_or(match self.preferences.workbench_mode {
+                            cnx_runtime::WorkbenchMode::Coding => {
+                                cnx_runtime::WorkbenchMode::OfficeResearch
+                            }
+                            cnx_runtime::WorkbenchMode::OfficeResearch => {
+                                cnx_runtime::WorkbenchMode::Coding
+                            }
+                        });
+                    self.set_workbench_mode_action(next, cx);
+                    return;
+                }
+                crate::workbench::SlashCommand::SetReplyLanguage { lang } => {
+                    let next = lang
+                        .as_deref()
+                        .and_then(cnx_runtime::ReplyLanguage::parse_slug)
+                        .unwrap_or(cnx_runtime::ReplyLanguage::FollowUi);
+                    self.set_reply_language_action(next, cx);
+                    return;
+                }
+                crate::workbench::SlashCommand::SetApprovalsReviewer { mode } => {
+                    let parsed = mode
+                        .as_deref()
+                        .and_then(cnx_runtime::ApprovalsReviewerMode::parse_slug);
+                    self.set_session_approvals_reviewer_action(parsed, cx);
+                    return;
+                }
                 crate::workbench::SlashCommand::OpenTrajectory => {
                     self.open_trajectory_inspector_action(cx);
                     return;
@@ -1957,6 +1992,7 @@ impl PiDesktopApp {
                     skills,
                     files,
                     images,
+                    enqueued_after_message_id: self.session.messages.last().map(|m| m.id.clone()),
                 });
             self.status_message = self
                 .tr("已加入待执行队列", "Added to follow-up queue")

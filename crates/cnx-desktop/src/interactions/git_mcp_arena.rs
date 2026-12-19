@@ -1694,6 +1694,7 @@ impl PiDesktopApp {
                 skills: Vec::new(),
                 files: Vec::new(),
                 images: Vec::new(),
+                enqueued_after_message_id: None,
             })
     }
 
@@ -1833,6 +1834,7 @@ impl PiDesktopApp {
                         skills,
                         files,
                         images,
+                        enqueued_after_message_id: self.session.messages.last().map(|m| m.id.clone()),
                     },
                 );
                 self.status_message = self
@@ -1855,6 +1857,7 @@ impl PiDesktopApp {
                 skills,
                 files,
                 images,
+                enqueued_after_message_id: self.session.messages.last().map(|m| m.id.clone()),
             });
         self.status_message = self
             .tr("已加入待执行队列", "Added to follow-up queue")
@@ -1971,6 +1974,7 @@ impl PiDesktopApp {
             skills,
             files,
             images,
+            enqueued_after_message_id: self.session.messages.last().map(|m| m.id.clone()),
         });
         self.status_message = self
             .tr("已合并队列中的后续指令", "Merged queued follow-up prompts")

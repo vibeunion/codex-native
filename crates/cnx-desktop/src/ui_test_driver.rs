@@ -2614,6 +2614,266 @@ fn dispatch_foreground_rpc(
                 })),
             }
         }
+        "ui/quota_pause" => {
+            let action = params
+                .get("action")
+                .and_then(Value::as_str)
+                .unwrap_or("get")
+                .trim();
+            let sid = app.session.id.clone();
+            match action {
+                "trigger" => {
+                    let err_msg = params
+                        .get("error")
+                        .and_then(Value::as_str)
+                        .unwrap_or("HTTP 429: usage_limit_reached: 5-hour rolling window exhausted. Try again in 42m 10s.");
+                    let now_ms = params
+                        .get("now_ms")
+                        .and_then(Value::as_u64)
+                        .unwrap_or_else(|| cnx_app::desktop_state::now().saturating_mul(1000));
+                    let schedule = cnx_runtime::build_quota_pause_schedule(err_msg, now_ms)
+                        .ok_or_else(|| (-32602, "Error string did not match a quota/rate-limit window".to_string()))?;
+                    let auto_pref = app.preferences.auto_resume_on_quota_reset;
+                    let st = app.task_states.entry(sid.clone()).or_default();
+                    st.pause_for_quota_limit(&schedule, auto_pref, now_ms);
+                    app.notify_composer(cx);
+                    cx.notify();
+                    let qp = app.task_states.get(&sid).and_then(|s| s.quota_pause.clone());
+                    Ok(json!({
+                        "paused": qp.is_some(),
+                        "quota_pause": qp,
+                        "goal_status": app.task_states.get(&sid).and_then(|s| s.goal.as_ref()).map(|g| g.status.clone()),
+                    }))
+                }
+                "toggle_auto_resume" => {
+                    app.toggle_quota_auto_resume_action(&sid, cx);
+                    let qp = app.task_states.get(&sid).and_then(|s| s.quota_pause.clone());
+                    Ok(json!({
+                        "auto_resume_on_quota_reset": app.preferences.auto_resume_on_quota_reset,
+                        "quota_pause": qp,
+                    }))
+                }
+                "tick_auto_resume" => {
+                    let sim_now_ms = params
+                        .get("now_ms")
+                        .and_then(Value::as_u64)
+                        .unwrap_or_else(|| cnx_app::desktop_state::now().saturating_mul(1000));
+                    let ready = app
+                        .task_states
+                        .get(&sid)
+                        .is_some_and(|st| st.should_auto_resume_quota_pause(sim_now_ms));
+                    if ready {
+                        if let Some(st) = app.task_states.get_mut(&sid) {
+                            st.clear_quota_pause_and_resume(sim_now_ms);
+                        }
+                        app.notify_composer(cx);
+                        cx.notify();
+                    }
+                    Ok(json!({
+                        "resumed": ready,
+                        "paused": app.task_states.get(&sid).and_then(|s| s.quota_pause.as_ref()).is_some(),
+                        "goal_status": app.task_states.get(&sid).and_then(|s| s.goal.as_ref()).map(|g| g.status.clone()),
+                    }))
+                }
+                "clear" => {
+                    app.dismiss_quota_pause_card_action(&sid, cx);
+                    Ok(json!({ "paused": false }))
+                }
+                _ => {
+                    let qp = app.task_states.get(&sid).and_then(|s| s.quota_pause.clone());
+                    Ok(json!({
+                        "paused": qp.is_some(),
+                        "quota_pause": qp,
+                    }))
+                }
+            }
+        }
+        "ui/approvals_reviewer" => {
+            let action = params
+                .get("action")
+                .and_then(Value::as_str)
+                .unwrap_or("get")
+                .trim();
+            match action {
+                "set" => {
+                    let raw = params.get("mode").and_then(Value::as_str).unwrap_or("user");
+                    let parsed = if raw.eq_ignore_ascii_case("inherit") {
+                        None
+                    } else {
+                        Some(
+                            cnx_runtime::ApprovalsReviewerMode::parse_slug(raw).ok_or_else(
+                                || (-32602, format!("Invalid approvals_reviewer mode '{raw}'")),
+                            )?,
+                        )
+                    };
+                    app.set_session_approvals_reviewer_action(parsed, cx);
+                }
+                "evaluate" => {
+                    let tool = params.get("tool").and_then(Value::as_str).unwrap_or("bash");
+                    let args = params.get("args").cloned().unwrap_or_else(|| json!({}));
+                    let ws = app.active_workspace_dir();
+                    let protected = app
+                        .task_states
+                        .get(&app.session.id)
+                        .and_then(|s| s.goal.as_ref())
+                        .map(|g| g.protected_paths.clone())
+                        .unwrap_or_default();
+                    let verdict = cnx_runtime::evaluate_auto_approval_review(
+                        tool,
+                        &args,
+                        &ws,
+                        &protected,
+                        None,
+                    );
+                    let auto_approved = matches!(
+                        verdict,
+                        cnx_runtime::AutoReviewVerdict::AutoApproveLowRisk { .. }
+                    );
+                    return Ok(json!({
+                        "auto_approved": auto_approved,
+                        "verdict": verdict,
+                    }));
+                }
+                _ => {}
+            }
+            let effective = app
+                .session
+                .approvals_reviewer_override
+                .as_deref()
+                .and_then(cnx_runtime::ApprovalsReviewerMode::parse_slug)
+                .unwrap_or(app.preferences.approvals_reviewer);
+            Ok(json!({
+                "session_override": app.session.approvals_reviewer_override,
+                "global_default": app.preferences.approvals_reviewer.as_slug(),
+                "effective": effective.as_slug(),
+            }))
+        }
+        "ui/workbench_mode" => {
+            if let Some(raw_mode) = params.get("mode").and_then(Value::as_str) {
+                let mode = cnx_runtime::WorkbenchMode::parse_slug(raw_mode)
+                    .ok_or_else(|| (-32602, format!("Invalid workbench mode '{raw_mode}'")))?;
+                app.set_workbench_mode_action(mode, cx);
+            }
+            if let Some(raw_lang) = params.get("reply_language").and_then(Value::as_str) {
+                let lang = cnx_runtime::ReplyLanguage::parse_slug(raw_lang)
+                    .ok_or_else(|| (-32602, format!("Invalid reply_language '{raw_lang}'")))?;
+                app.set_reply_language_action(lang, cx);
+            }
+            Ok(json!({
+                "workbench_mode": app.preferences.workbench_mode.as_slug(),
+                "reply_language": app.preferences.reply_language.as_slug(),
+                "ui_language": if app.language == crate::Language::Chinese { "zh" } else { "en" },
+                "right_panel_tab": crate::ui_state::right_panel_tab_to_key(app.overlay_ui.right_panel_tab),
+                "reply_directive": app.preferences.reply_language.system_prompt_directive(app.language == crate::Language::Chinese),
+                "workbench_directive": app.preferences.workbench_mode.system_prompt_directive(),
+            }))
+        }
+        "ui/design_check" => {
+            let action = params
+                .get("action")
+                .and_then(Value::as_str)
+                .unwrap_or("audit")
+                .trim();
+            if action == "clear" {
+                app.overlay_ui.last_design_audit = None;
+                app.notify_composer(cx);
+                cx.notify();
+                return Ok(json!({ "cleared": true }));
+            }
+            let files: Vec<String> = params
+                .get("files")
+                .and_then(Value::as_array)
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(Value::as_str)
+                        .map(str::to_string)
+                        .collect()
+                })
+                .unwrap_or_else(|| app.review.files.clone());
+            let ws = app.active_workspace_dir();
+            let report = cnx_runtime::design_audit::audit_workspace_design_system(&ws, &files, &[]);
+            let fix_prompt = cnx_runtime::design_audit::build_design_fix_prompt(&report);
+            app.overlay_ui.last_design_audit = Some(report.clone());
+            app.notify_composer(cx);
+            cx.notify();
+            Ok(json!({
+                "files_scanned": report.files_scanned,
+                "finding_count": report.findings.len(),
+                "findings": report.findings,
+                "fix_prompt": fix_prompt,
+            }))
+        }
+        "ui/open_with_attach" => {
+            let raw_path = params
+                .get("path")
+                .and_then(Value::as_str)
+                .ok_or_else(|| (-32602, "ui/open_with_attach requires 'path'".to_string()))?;
+            let kind = app
+                .attach_external_file_to_active_session(raw_path, cx)
+                .map_err(|e| (-32602, e))?;
+            Ok(json!({
+                "attached_kind": kind,
+                "draft_files": app.active_draft_files(),
+                "draft_image_count": app.active_draft_images().len(),
+            }))
+        }
+        "ui/safe_mode_sentinel" => {
+            let action = params
+                .get("action")
+                .and_then(Value::as_str)
+                .unwrap_or("status")
+                .trim();
+            let root = cnx_app::desktop_state::state_root();
+            match action {
+                "simulate_crash_loop" => {
+                    let _ = cnx_app::crash_sentinel::mark_startup_begin_in_root(&root, 100);
+                    app.overlay_ui.crash_sentinel =
+                        cnx_app::crash_sentinel::mark_startup_begin_in_root(&root, 200);
+                    app.notify_composer(cx);
+                    cx.notify();
+                }
+                "enter_safe_mode" => {
+                    app.enter_crash_safe_mode_action(cx);
+                }
+                "acknowledge" => {
+                    app.dismiss_crash_safe_mode_banner_action(cx);
+                }
+                _ => {}
+            }
+            Ok(json!({
+                "sentinel": app.overlay_ui.crash_sentinel,
+            }))
+        }
+        "ui/project_cleanup" => {
+            let paths: Vec<std::path::PathBuf> = params
+                .get("paths")
+                .and_then(Value::as_array)
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(Value::as_str)
+                        .map(std::path::PathBuf::from)
+                        .collect()
+                })
+                .unwrap_or_default();
+            let opts = cnx_app::desktop_state::BulkProjectCleanupOptions {
+                remove_sessions: params
+                    .get("remove_sessions")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false),
+                remove_managed_worktrees: params
+                    .get("remove_managed_worktrees")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false),
+                remove_caches: params
+                    .get("remove_caches")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false),
+            };
+            let report = app
+                .bulk_cleanup_projects_action(paths, opts, cx)
+                .map_err(|e| (-32603, e.to_string()))?;
+            Ok(json!({ "report": report }))
+        }
         "ui/triage_inbox" => {
             let active_ws = app.active_workspace_dir();
             let items = cnx_app::triage_inbox::collect_cross_project_triage_inbox_in_root(

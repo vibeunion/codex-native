@@ -20,6 +20,8 @@ pub struct CliLaunchPayload {
     pub file_line: Option<usize>,
     #[serde(default)]
     pub pr_number: Option<u64>,
+    #[serde(default)]
+    pub attach_to_session: bool,
 }
 
 impl CliLaunchPayload {
@@ -116,6 +118,13 @@ pub fn parse_codex_deep_link(uri: &str) -> Option<CliLaunchPayload> {
                 payload.file_path = Some(decoded.trim().to_string());
             }
         }
+        "attach" => {
+            payload.attach_to_session = true;
+            let decoded = percent_decode(tail);
+            if !decoded.trim().is_empty() {
+                payload.file_path = Some(decoded.trim().to_string());
+            }
+        }
         "pr" => {
             let decoded = percent_decode(tail);
             if let Ok(num) = decoded.trim().parse::<u64>() {
@@ -169,6 +178,10 @@ pub fn parse_codex_deep_link(uri: &str) -> Option<CliLaunchPayload> {
                     }
                 }
             }
+            "attach" => {
+                payload.attach_to_session =
+                    matches!(val.to_ascii_lowercase().as_str(), "1" | "true" | "yes");
+            }
             "new_window" | "new-window" => {
                 payload.new_window =
                     matches!(val.to_ascii_lowercase().as_str(), "1" | "true" | "yes");
@@ -184,7 +197,16 @@ pub fn parse_cli_launch_args<I: IntoIterator<Item = String>>(args: I) -> CliLaun
     let mut payload = CliLaunchPayload::default();
     let mut iter = args.into_iter().peekable();
     while let Some(arg) = iter.next() {
-        if arg == "--new-window" {
+        if arg == "--attach" {
+            payload.attach_to_session = true;
+        } else if arg == "--attach-file" {
+            if let Some(val) = iter.next() {
+                if !val.trim().is_empty() {
+                    payload.file_path = Some(val);
+                    payload.attach_to_session = true;
+                }
+            }
+        } else if arg == "--new-window" {
             payload.new_window = true;
         } else if arg == "--thread" {
             if let Some(val) = iter.next() {
@@ -234,15 +256,20 @@ pub fn parse_cli_launch_args<I: IntoIterator<Item = String>>(args: I) -> CliLaun
                 payload.pr_number = deep.pr_number;
             }
             payload.new_window |= deep.new_window;
+            payload.attach_to_session |= deep.attach_to_session;
         } else if arg
             .split_once(':')
             .is_some_and(|(scheme, _)| scheme.eq_ignore_ascii_case("agentconfig"))
         {
             payload.url = Some(arg);
-        } else if !arg.starts_with('-') && payload.workspace.is_none() {
+        } else if !arg.starts_with('-') {
             let p = PathBuf::from(&arg);
-            if p.exists() && p.is_dir() {
+            if p.exists() && p.is_dir() && payload.workspace.is_none() {
                 payload.workspace = Some(std::fs::canonicalize(&p).unwrap_or(p));
+            } else if p.exists() && p.is_file() && payload.file_path.is_none() {
+                let resolved = std::fs::canonicalize(&p).unwrap_or(p);
+                payload.file_path = Some(resolved.to_string_lossy().to_string());
+                payload.attach_to_session = true;
             }
         }
     }

@@ -413,41 +413,11 @@ pub(crate) struct ActivityState {
     pub(crate) activity_status_filter: u8,
 }
 
-pub(crate) const DOMAIN_COMPOSER: u8 = 1 << 0;
-pub(crate) const DOMAIN_TERMINAL: u8 = 1 << 1;
-pub(crate) const DOMAIN_REVIEW: u8 = 1 << 2;
-pub(crate) const DOMAIN_SIDEBAR: u8 = 1 << 3;
-pub(crate) const DOMAIN_TRANSCRIPT: u8 = 1 << 4;
-
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(crate) struct DomainRenderEpochs {
-    pub(crate) root_broadcast: u64,
-    pub(crate) composer: u64,
-    pub(crate) terminal: u64,
-    pub(crate) review: u64,
-    pub(crate) sidebar: u64,
-    pub(crate) transcript: u64,
-}
-
-impl DomainRenderEpochs {
-    pub(crate) fn bump_mask(&mut self, mask: u8) {
-        if mask & DOMAIN_COMPOSER != 0 {
-            self.composer = self.composer.wrapping_add(1);
-        }
-        if mask & DOMAIN_TERMINAL != 0 {
-            self.terminal = self.terminal.wrapping_add(1);
-        }
-        if mask & DOMAIN_REVIEW != 0 {
-            self.review = self.review.wrapping_add(1);
-        }
-        if mask & DOMAIN_SIDEBAR != 0 {
-            self.sidebar = self.sidebar.wrapping_add(1);
-        }
-        if mask & DOMAIN_TRANSCRIPT != 0 {
-            self.transcript = self.transcript.wrapping_add(1);
-        }
-    }
-}
+#[allow(unused_imports)]
+pub(crate) use cnx_desktop_kernel::epochs::{
+    DomainRenderEpochs, DOMAIN_COMPOSER, DOMAIN_OVERLAY, DOMAIN_REVIEW, DOMAIN_SETTINGS,
+    DOMAIN_SIDEBAR, DOMAIN_TERMINAL, DOMAIN_TRANSCRIPT,
+};
 
 #[derive(Default)]
 pub(crate) struct SubViews {
@@ -745,6 +715,9 @@ pub(crate) struct OverlayUiState {
     pub(crate) local_env_run_input: Entity<InputState>,
     pub(crate) local_env_test_input: Entity<InputState>,
     pub(crate) handoff_preflight_notice: Option<String>,
+    pub(crate) crash_sentinel: cnx_app::crash_sentinel::CrashSentinelState,
+    pub(crate) last_design_audit: Option<cnx_runtime::design_audit::DesignAuditReport>,
+    pub(crate) background_close_banner_visible: bool,
 }
 
 pub(crate) struct TranscriptUiState {

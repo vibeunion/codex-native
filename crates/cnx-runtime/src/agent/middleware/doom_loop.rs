@@ -1,16 +1,46 @@
 use anyhow::Result;
 use async_trait::async_trait;
 use std::collections::hash_map::DefaultHasher;
+use std::collections::VecDeque;
 use std::hash::{Hash, Hasher};
 
 use crate::types::{AgentEvent, Message, ToolCall};
 
+use super::policy::is_plan_mode_readonly_tool;
 use super::{MiddlewareFlow, TurnContext, TurnMiddleware};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LoopStagnationSignal {
+    None,
+    WarnConsecutiveError(usize),
+    StopConsecutiveError(usize),
+    WarnReadonlyNoProgress(usize),
+    StopReadonlyNoProgress(usize),
+    WarnPingPongEdit(usize),
+    StopPingPongEdit(usize),
+    StopExplicitPolicyBlock(usize),
+}
+
+pub fn is_explicit_security_policy_block(output: &str) -> bool {
+    let lower = output.to_ascii_lowercase();
+    lower.contains("blocked by codexstrict policy")
+        || lower.contains("read-only sandbox forbids")
+        || lower.contains("plan mode (read-only) blocked")
+        || lower.contains("blocked by server approval_mode=deny")
+        || lower.contains("deployment policy denied")
+        || lower.contains("fail-closed policy")
+        || lower.contains("egress denied by deployment policy")
+}
 
 #[derive(Default)]
 pub struct DoomLoopTracker {
-    last_sig: Option<(String, u64, u64)>,
-    consecutive_count: usize,
+    last_error_sig: Option<(String, u64, u64)>,
+    consecutive_error_count: usize,
+    last_policy_block_sig: Option<(String, u64)>,
+    policy_block_count: usize,
+    last_readonly_sig: Option<(String, u64, u64)>,
+    consecutive_readonly_count: usize,
+    recent_edit_fingerprints: VecDeque<(String, u64)>,
 }
 
 impl DoomLoopTracker {
@@ -20,6 +50,33 @@ impl DoomLoopTracker {
         h.finish()
     }
 
+    fn extract_edit_fingerprint(tool_name: &str, args: &serde_json::Value) -> Option<(String, u64)> {
+        match tool_name {
+            "write_file" => {
+                let path = args.get("path")?.as_str()?.trim().to_string();
+                let content = args.get("content").and_then(|v| v.as_str()).unwrap_or("");
+                Some((path, Self::hash_str(content)))
+            }
+            "edit_file" => {
+                let path = args.get("path")?.as_str()?.trim().to_string();
+                let new_str = args
+                    .get("new_string")
+                    .or_else(|| args.get("new_text"))
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("");
+                Some((path, Self::hash_str(new_str)))
+            }
+            "apply_patch" => {
+                let patch = args
+                    .get("patch")
+                    .or_else(|| args.get("input"))
+                    .and_then(|v| v.as_str())?;
+                Some(("__patch__".into(), Self::hash_str(patch)))
+            }
+            _ => None,
+        }
+    }
+
     pub fn record(
         &mut self,
         tool_name: &str,
@@ -27,22 +84,105 @@ impl DoomLoopTracker {
         is_error: bool,
         output: &str,
     ) -> usize {
-        if !is_error {
-            self.last_sig = None;
-            self.consecutive_count = 0;
-            return 0;
+        match self.record_detailed(tool_name, arguments, is_error, output) {
+            LoopStagnationSignal::None => 0,
+            LoopStagnationSignal::WarnConsecutiveError(n)
+            | LoopStagnationSignal::StopConsecutiveError(n)
+            | LoopStagnationSignal::WarnReadonlyNoProgress(n)
+            | LoopStagnationSignal::StopReadonlyNoProgress(n)
+            | LoopStagnationSignal::WarnPingPongEdit(n)
+            | LoopStagnationSignal::StopPingPongEdit(n) => n,
+            LoopStagnationSignal::StopExplicitPolicyBlock(_) => 4,
         }
+    }
+
+    pub fn record_detailed(
+        &mut self,
+        tool_name: &str,
+        arguments: &serde_json::Value,
+        is_error: bool,
+        output: &str,
+    ) -> LoopStagnationSignal {
         let args_hash = Self::hash_str(&arguments.to_string());
         let prefix: String = output.trim().chars().take(160).collect();
-        let err_hash = Self::hash_str(&prefix);
-        let sig = (tool_name.to_string(), args_hash, err_hash);
-        if self.last_sig.as_ref() == Some(&sig) {
-            self.consecutive_count += 1;
-        } else {
-            self.last_sig = Some(sig);
-            self.consecutive_count = 1;
+        let out_hash = Self::hash_str(&prefix);
+
+        if is_error {
+            self.last_readonly_sig = None;
+            self.consecutive_readonly_count = 0;
+
+            if is_explicit_security_policy_block(output) {
+                let block_sig = (tool_name.to_string(), args_hash);
+                if self.last_policy_block_sig.as_ref() == Some(&block_sig) {
+                    self.policy_block_count += 1;
+                } else {
+                    self.last_policy_block_sig = Some(block_sig);
+                    self.policy_block_count = 1;
+                }
+                if self.policy_block_count >= 2 {
+                    return LoopStagnationSignal::StopExplicitPolicyBlock(self.policy_block_count);
+                }
+            }
+
+            let sig = (tool_name.to_string(), args_hash, out_hash);
+            if self.last_error_sig.as_ref() == Some(&sig) {
+                self.consecutive_error_count += 1;
+            } else {
+                self.last_error_sig = Some(sig);
+                self.consecutive_error_count = 1;
+            }
+            return match self.consecutive_error_count {
+                3 => LoopStagnationSignal::WarnConsecutiveError(3),
+                n if n >= 4 => LoopStagnationSignal::StopConsecutiveError(n),
+                _ => LoopStagnationSignal::None,
+            };
         }
-        self.consecutive_count
+
+        // Non-error call resets error streak and policy-block streak.
+        self.last_error_sig = None;
+        self.consecutive_error_count = 0;
+        self.last_policy_block_sig = None;
+        self.policy_block_count = 0;
+
+        // Track A/B ping-pong edit loops where the exact same file state reappears repeatedly.
+        if let Some(fp) = Self::extract_edit_fingerprint(tool_name, arguments) {
+            self.last_readonly_sig = None;
+            self.consecutive_readonly_count = 0;
+            if self.recent_edit_fingerprints.len() >= 12 {
+                self.recent_edit_fingerprints.pop_front();
+            }
+            self.recent_edit_fingerprints.push_back(fp.clone());
+            let repeats = self
+                .recent_edit_fingerprints
+                .iter()
+                .filter(|item| **item == fp)
+                .count();
+            return match repeats {
+                3 => LoopStagnationSignal::WarnPingPongEdit(3),
+                n if n >= 4 => LoopStagnationSignal::StopPingPongEdit(n),
+                _ => LoopStagnationSignal::None,
+            };
+        }
+
+        // Track zero-progress identical read-only tool repetition (`!is_error`).
+        if is_plan_mode_readonly_tool(tool_name) {
+            let ro_sig = (tool_name.to_string(), args_hash, out_hash);
+            if self.last_readonly_sig.as_ref() == Some(&ro_sig) {
+                self.consecutive_readonly_count += 1;
+            } else {
+                self.last_readonly_sig = Some(ro_sig);
+                self.consecutive_readonly_count = 1;
+            }
+            return match self.consecutive_readonly_count {
+                3 => LoopStagnationSignal::WarnReadonlyNoProgress(3),
+                n if n >= 4 => LoopStagnationSignal::StopReadonlyNoProgress(n),
+                _ => LoopStagnationSignal::None,
+            };
+        }
+
+        self.last_readonly_sig = None;
+        self.consecutive_readonly_count = 0;
+        LoopStagnationSignal::None
     }
 }
 
@@ -61,27 +201,48 @@ impl TurnMiddleware for DoomLoopMiddleware {
         output: &str,
         is_error: bool,
     ) -> Result<MiddlewareFlow> {
-        let streak = ctx
-            .state
-            .doom_tracker
-            .record(&tc.name, &tc.arguments, is_error, output);
-        if streak == 3 {
-            ctx.messages.push(Message::user(format!(
-                "[Doom-Loop Guard] Tool `{}` failed 3 consecutive times with identical arguments and error. Try a different approach or explain the blocker instead of repeating it.",
-                tc.name
-            )));
-        } else if streak >= 4 {
-            let _ = ctx
-                .event_tx
-                .send(AgentEvent::loop_guard_triggered(
-                    tc.name.clone(),
-                    streak,
-                    output.chars().take(200).collect::<String>(),
-                ))
-                .await;
-            return Ok(MiddlewareFlow::StopTurn);
+        let signal =
+            ctx.state
+                .doom_tracker
+                .record_detailed(&tc.name, &tc.arguments, is_error, output);
+        match signal {
+            LoopStagnationSignal::None => Ok(MiddlewareFlow::Continue),
+            LoopStagnationSignal::WarnConsecutiveError(_) => {
+                ctx.messages.push(Message::user(format!(
+                    "[Doom-Loop Guard] Tool `{}` failed 3 consecutive times with identical arguments and error. Try a different approach or explain the blocker instead of repeating it.",
+                    tc.name
+                )));
+                Ok(MiddlewareFlow::Continue)
+            }
+            LoopStagnationSignal::WarnReadonlyNoProgress(_) => {
+                ctx.messages.push(Message::user(format!(
+                    "[Zero-Progress Guard] Tool `{}` returned the exact same read-only output 3 consecutive times without advancing the task. Synthesize what you found or take the next concrete step.",
+                    tc.name
+                )));
+                Ok(MiddlewareFlow::Continue)
+            }
+            LoopStagnationSignal::WarnPingPongEdit(_) => {
+                ctx.messages.push(Message::user(format!(
+                    "[Zero-Progress Guard] File mutation via `{}` oscillated back to an identical earlier content state 3 times (ping-pong edit loop). Stop toggling and verify the root cause before editing again.",
+                    tc.name
+                )));
+                Ok(MiddlewareFlow::Continue)
+            }
+            LoopStagnationSignal::StopConsecutiveError(n)
+            | LoopStagnationSignal::StopReadonlyNoProgress(n)
+            | LoopStagnationSignal::StopPingPongEdit(n)
+            | LoopStagnationSignal::StopExplicitPolicyBlock(n) => {
+                let _ = ctx
+                    .event_tx
+                    .send(AgentEvent::loop_guard_triggered(
+                        tc.name.clone(),
+                        n,
+                        output.chars().take(200).collect::<String>(),
+                    ))
+                    .await;
+                Ok(MiddlewareFlow::StopTurn)
+            }
         }
-        Ok(MiddlewareFlow::Continue)
     }
 }
 
@@ -143,27 +304,15 @@ mod tests {
             arguments: serde_json::json!({"command": "false"}),
         };
 
-        assert_eq!(
-            DoomLoopMiddleware
-                .on_tool_recorded(&mut ctx, &tc, "boom", true)
-                .await
-                .unwrap(),
-            MiddlewareFlow::Continue
-        );
-        assert_eq!(
-            DoomLoopMiddleware
-                .on_tool_recorded(&mut ctx, &tc, "boom", true)
-                .await
-                .unwrap(),
-            MiddlewareFlow::Continue
-        );
-        assert_eq!(
-            DoomLoopMiddleware
-                .on_tool_recorded(&mut ctx, &tc, "boom", true)
-                .await
-                .unwrap(),
-            MiddlewareFlow::Continue
-        );
+        for _ in 0..3 {
+            assert_eq!(
+                DoomLoopMiddleware
+                    .on_tool_recorded(&mut ctx, &tc, "boom", true)
+                    .await
+                    .unwrap(),
+                MiddlewareFlow::Continue
+            );
+        }
         assert_eq!(ctx.messages.len(), 1);
         assert!(ctx.messages[0].content.contains("[Doom-Loop Guard]"));
 
@@ -177,7 +326,56 @@ mod tests {
         let ev = rx.recv().await.unwrap();
         assert!(matches!(
             ev,
-            AgentEvent::LoopGuardTriggered(ref payload) if payload.repeat_count == 4
+            AgentEvent::LoopGuardTriggered {
+                repeat_count: 4,
+                ..
+            }
         ));
+    }
+
+    #[test]
+    fn zero_progress_readonly_ping_pong_and_policy_fast_fail_trigger() {
+        let mut tracker = DoomLoopTracker::default();
+        let ro_args = serde_json::json!({"path": "src/main.rs"});
+        assert_eq!(
+            tracker.record_detailed("read_file", &ro_args, false, "fn main() {}"),
+            LoopStagnationSignal::None
+        );
+        assert_eq!(
+            tracker.record_detailed("read_file", &ro_args, false, "fn main() {}"),
+            LoopStagnationSignal::None
+        );
+        assert_eq!(
+            tracker.record_detailed("read_file", &ro_args, false, "fn main() {}"),
+            LoopStagnationSignal::WarnReadonlyNoProgress(3)
+        );
+        assert_eq!(
+            tracker.record_detailed("read_file", &ro_args, false, "fn main() {}"),
+            LoopStagnationSignal::StopReadonlyNoProgress(4)
+        );
+
+        // Ping-pong A -> B -> A -> B -> A -> B -> A
+        let mut ping_pong = DoomLoopTracker::default();
+        let state_a = serde_json::json!({"path": "src/lib.rs", "content": "pub fn v() -> i32 { 1 }"});
+        let state_b = serde_json::json!({"path": "src/lib.rs", "content": "pub fn v() -> i32 { 2 }"});
+        assert_eq!(ping_pong.record_detailed("write_file", &state_a, false, "ok"), LoopStagnationSignal::None);
+        assert_eq!(ping_pong.record_detailed("write_file", &state_b, false, "ok"), LoopStagnationSignal::None);
+        assert_eq!(ping_pong.record_detailed("write_file", &state_a, false, "ok"), LoopStagnationSignal::None);
+        assert_eq!(ping_pong.record_detailed("write_file", &state_b, false, "ok"), LoopStagnationSignal::None);
+        assert_eq!(ping_pong.record_detailed("write_file", &state_a, false, "ok"), LoopStagnationSignal::WarnPingPongEdit(3));
+        assert_eq!(ping_pong.record_detailed("write_file", &state_b, false, "ok"), LoopStagnationSignal::WarnPingPongEdit(3));
+        assert_eq!(ping_pong.record_detailed("write_file", &state_a, false, "ok"), LoopStagnationSignal::StopPingPongEdit(4));
+
+        // Explicit security policy block fast-fails on 2nd repeat
+        let mut pol = DoomLoopTracker::default();
+        let edit_args = serde_json::json!({"path": "a.rs"});
+        assert_eq!(
+            pol.record_detailed("write_file", &edit_args, true, "Read-only sandbox forbids 'write_file'."),
+            LoopStagnationSignal::None
+        );
+        assert_eq!(
+            pol.record_detailed("write_file", &edit_args, true, "Read-only sandbox forbids 'write_file'."),
+            LoopStagnationSignal::StopExplicitPolicyBlock(2)
+        );
     }
 }

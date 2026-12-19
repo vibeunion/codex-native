@@ -1,5 +1,13 @@
 use serde::{Deserialize, Serialize};
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum ThemePreference {
+    Auto,
+    #[default]
+    Light,
+    Dark,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum AutomationTriggerKind {
@@ -821,6 +829,122 @@ fn uuid_simple() -> String {
         .as_nanos();
     let seq = SEQ.fetch_add(1, Ordering::Relaxed);
     format!("msg-{now:x}-{seq:x}")
+}
+
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WorkbenchMode {
+    #[default]
+    Coding,
+    OfficeResearch,
+}
+
+impl WorkbenchMode {
+    pub fn parse_slug(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "coding" | "code" | "dev" => Some(Self::Coding),
+            "office_research" | "office-research" | "office" | "research" => {
+                Some(Self::OfficeResearch)
+            }
+            _ => None,
+        }
+    }
+
+    pub const fn as_slug(self) -> &'static str {
+        match self {
+            Self::Coding => "coding",
+            Self::OfficeResearch => "office_research",
+        }
+    }
+
+    pub const fn label_zh(self) -> &'static str {
+        match self {
+            Self::Coding => "研发模式",
+            Self::OfficeResearch => "办公研究",
+        }
+    }
+
+    pub const fn label_en(self) -> &'static str {
+        match self {
+            Self::Coding => "Coding",
+            Self::OfficeResearch => "Office & Research",
+        }
+    }
+
+    pub const fn system_prompt_directive(self) -> Option<&'static str> {
+        match self {
+            Self::Coding => None,
+            Self::OfficeResearch => Some(
+                "[WORKBENCH MODE: OFFICE & RESEARCH]: Prioritize document synthesis, structured tables, data verification, citations, and clear deliverables (`office`, `calc`, `kb_search`, `doc_inspect_pages`). Avoid assuming the workspace is a Git code repository unless Git metadata is present.",
+            ),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReplyLanguage {
+    #[default]
+    FollowUi,
+    Chinese,
+    English,
+    Japanese,
+}
+
+impl ReplyLanguage {
+    pub fn parse_slug(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "follow_ui" | "follow-ui" | "auto" | "ui" => Some(Self::FollowUi),
+            "chinese" | "zh" | "zh-cn" | "zh_cn" => Some(Self::Chinese),
+            "english" | "en" | "en-us" | "en_us" => Some(Self::English),
+            "japanese" | "ja" | "ja-jp" | "ja_jp" => Some(Self::Japanese),
+            _ => None,
+        }
+    }
+
+    pub const fn as_slug(self) -> &'static str {
+        match self {
+            Self::FollowUi => "follow_ui",
+            Self::Chinese => "chinese",
+            Self::English => "english",
+            Self::Japanese => "japanese",
+        }
+    }
+
+    pub const fn label_zh(self) -> &'static str {
+        match self {
+            Self::FollowUi => "跟随界面语言",
+            Self::Chinese => "固定简体中文",
+            Self::English => "固定英文 (English)",
+            Self::Japanese => "固定日文 (日本語)",
+        }
+    }
+
+    pub const fn label_en(self) -> &'static str {
+        match self {
+            Self::FollowUi => "Follow UI Language",
+            Self::Chinese => "Chinese (简体中文)",
+            Self::English => "English",
+            Self::Japanese => "Japanese (日本語)",
+        }
+    }
+
+    pub const fn system_prompt_directive(self, ui_is_chinese: bool) -> Option<&'static str> {
+        let _ = ui_is_chinese;
+        match self {
+            Self::FollowUi => None,
+            Self::Chinese => Some(
+                "[REPLY LANGUAGE OVERRIDE]: Always write your assistant explanations, summaries, and review feedback in Simplified Chinese (简体中文), regardless of UI chrome language, while keeping code identifiers, CLI flags, and file paths verbatim.",
+            ),
+            Self::English => Some(
+                "[REPLY LANGUAGE OVERRIDE]: Always write your assistant explanations, summaries, and review feedback in clear English, regardless of UI chrome language, unless the user explicitly asks to translate into another language.",
+            ),
+            Self::Japanese => Some(
+                "[REPLY LANGUAGE OVERRIDE]: Always write your assistant explanations, summaries, and review feedback in natural Japanese (日本語), regardless of UI chrome language, while keeping code identifiers and file paths verbatim.",
+            ),
+        }
+    }
 }
 
 #[cfg(test)]

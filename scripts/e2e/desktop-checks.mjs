@@ -1161,6 +1161,116 @@ export async function runDesktopFeatureChecks({
     },
   );
 
+
+  await recordCheck(
+    "08e-desktop-wave12-product-capabilities",
+    "Wave 12 产品能力回归：配额暂停倒计时与自动续跑、低风险审批自动复核、双模式与独立回复语言、设计规范巡检、系统打开直挂与安全模式哨兵",
+    async () => {
+      await driver.call("ui/goal_contract", {
+        action: "set",
+        objective: "Migrate API module | protect: secrets/prod.env",
+      });
+
+      const quotaPaused = await driver.call("ui/quota_pause", {
+        action: "trigger",
+        error:
+          "HTTP 429: usage_limit_reached: 5-hour rolling window exhausted. Try again in 2m 0s.",
+        now_ms: 100000,
+      });
+      assert.equal(quotaPaused.paused, true);
+      assert.equal(quotaPaused.goal_status, "paused_quota_limit");
+
+      const quotaResumed = await driver.call("ui/quota_pause", {
+        action: "tick_auto_resume",
+        now_ms: 250000,
+      });
+      assert.equal(quotaResumed.resumed, true);
+      assert.equal(quotaResumed.paused, false);
+      assert.equal(quotaResumed.goal_status, "running");
+
+      const revSet = await driver.call("ui/approvals_reviewer", {
+        action: "set",
+        mode: "auto_review",
+      });
+      assert.equal(revSet.effective, "auto_review");
+
+      const revSafe = await driver.call("ui/approvals_reviewer", {
+        action: "evaluate",
+        tool: "bash",
+        args: { command: "cargo test --lib" },
+      });
+      assert.equal(revSafe.auto_approved, true);
+
+      const revProtected = await driver.call("ui/approvals_reviewer", {
+        action: "evaluate",
+        tool: "write_file",
+        args: { path: "secrets/prod.env" },
+      });
+      assert.equal(revProtected.auto_approved, false);
+
+      await driver.call("ui/approvals_reviewer", {
+        action: "set",
+        mode: "user",
+      });
+
+      const wbOffice = await driver.call("ui/workbench_mode", {
+        mode: "office_research",
+        reply_language: "english",
+      });
+      assert.equal(wbOffice.workbench_mode, "office_research");
+      assert.equal(wbOffice.reply_language, "english");
+      assert.equal(wbOffice.right_panel_tab, "files");
+      assert.ok(wbOffice.reply_directive.includes("English"));
+
+      await driver.call("ui/workbench_mode", {
+        mode: "coding",
+        reply_language: "follow_ui",
+      });
+
+      const uiSampleFile = path.join(workspaceDir, "Wave12SampleCard.tsx");
+      fs.writeFileSync(
+        uiSampleFile,
+        '<div style="color: #999999; background-color: #ffffff; padding: 17px;"><img src="logo.png" /></div>\n',
+        "utf8",
+      );
+      const designRes = await driver.call("ui/design_check", {
+        action: "audit",
+        files: ["Wave12SampleCard.tsx"],
+      });
+      assert.equal(designRes.files_scanned, 1);
+      assert.ok(designRes.finding_count >= 3);
+      await driver.call("ui/design_check", { action: "clear" });
+
+      const attachRes = await driver.call("ui/open_with_attach", {
+        path: uiSampleFile,
+      });
+      assert.equal(attachRes.attached_kind, "file");
+      assert.ok(attachRes.draft_files.includes("Wave12SampleCard.tsx"));
+      fs.rmSync(uiSampleFile, { force: true });
+
+      const crashSim = await driver.call("ui/safe_mode_sentinel", {
+        action: "simulate_crash_loop",
+      });
+      assert.equal(crashSim.sentinel.safe_mode_recommended, true);
+      const safeActive = await driver.call("ui/safe_mode_sentinel", {
+        action: "enter_safe_mode",
+      });
+      assert.equal(safeActive.sentinel.safe_mode_active, true);
+      const safeAck = await driver.call("ui/safe_mode_sentinel", {
+        action: "acknowledge",
+      });
+      assert.equal(safeAck.sentinel.safe_mode_active, false);
+
+      return {
+        quotaAutoResumed: quotaResumed.resumed,
+        reviewerSafeAutoApproved: revSafe.auto_approved,
+        reviewerProtectedEscalated: !revProtected.auto_approved,
+        designFindings: designRes.finding_count,
+        openWithAttached: attachRes.attached_kind,
+      };
+    },
+  );
+
   await recordCheck(
     "09-desktop-remote-4tab-qr",
     "设置页远程控制四通道二维码一键切换与 Pro 盲中继 cnxp_ 握手校验",

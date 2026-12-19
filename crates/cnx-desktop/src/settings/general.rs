@@ -2676,6 +2676,199 @@ impl PiDesktopApp {
 
         panel = panel.child(
             div()
+                .id("settings-wave12-workbench-card")
+                .v_flex()
+                .w_full()
+                .gap(px(8.))
+                .p(px(12.))
+                .rounded(px(8.))
+                .bg(rgba(c.card_user_bg))
+                .child(
+                    div()
+                        .text_size(self.ui_text(13.))
+                        .font_semibold()
+                        .text_color(rgb(c.text_primary))
+                        .child(self.tr(
+                            "工作台双模式、独立回复语言与自治恢复策略",
+                            "Workbench Mode, Reply Language & Autonomous Recovery",
+                        )),
+                )
+                .child(
+                    div()
+                        .h_flex()
+                        .flex_wrap()
+                        .items_center()
+                        .gap(px(6.))
+                        .child(
+                            Button::new("settings-wb-mode-toggle")
+                                .secondary()
+                                .small()
+                                .child(format!(
+                                    "{}: {}",
+                                    self.tr("模式", "Mode"),
+                                    if self.language == Language::Chinese {
+                                        self.preferences.workbench_mode.label_zh()
+                                    } else {
+                                        self.preferences.workbench_mode.label_en()
+                                    }
+                                ))
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    let next = match this.preferences.workbench_mode {
+                                        cnx_runtime::WorkbenchMode::Coding => {
+                                            cnx_runtime::WorkbenchMode::OfficeResearch
+                                        }
+                                        cnx_runtime::WorkbenchMode::OfficeResearch => {
+                                            cnx_runtime::WorkbenchMode::Coding
+                                        }
+                                    };
+                                    this.set_workbench_mode_action(next, cx);
+                                })),
+                        )
+                        .child(
+                            Button::new("settings-reply-lang-cycle")
+                                .secondary()
+                                .small()
+                                .child(format!(
+                                    "{}: {}",
+                                    self.tr("回复语言", "Reply Lang"),
+                                    if self.language == Language::Chinese {
+                                        self.preferences.reply_language.label_zh()
+                                    } else {
+                                        self.preferences.reply_language.label_en()
+                                    }
+                                ))
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    let next = match this.preferences.reply_language {
+                                        cnx_runtime::ReplyLanguage::FollowUi => {
+                                            cnx_runtime::ReplyLanguage::Chinese
+                                        }
+                                        cnx_runtime::ReplyLanguage::Chinese => {
+                                            cnx_runtime::ReplyLanguage::English
+                                        }
+                                        cnx_runtime::ReplyLanguage::English => {
+                                            cnx_runtime::ReplyLanguage::Japanese
+                                        }
+                                        cnx_runtime::ReplyLanguage::Japanese => {
+                                            cnx_runtime::ReplyLanguage::FollowUi
+                                        }
+                                    };
+                                    this.set_reply_language_action(next, cx);
+                                })),
+                        )
+                        .child(
+                            Button::new("settings-approvals-reviewer-toggle")
+                                .secondary()
+                                .small()
+                                .selected(
+                                    self.preferences.approvals_reviewer
+                                        == cnx_runtime::ApprovalsReviewerMode::AutoReview,
+                                )
+                                .child(format!(
+                                    "{}: {}",
+                                    self.tr("审批复核", "Reviewer"),
+                                    if self.language == Language::Chinese {
+                                        self.preferences.approvals_reviewer.label_zh()
+                                    } else {
+                                        self.preferences.approvals_reviewer.label_en()
+                                    }
+                                ))
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    let next = match this.preferences.approvals_reviewer {
+                                        cnx_runtime::ApprovalsReviewerMode::User => {
+                                            cnx_runtime::ApprovalsReviewerMode::AutoReview
+                                        }
+                                        cnx_runtime::ApprovalsReviewerMode::AutoReview => {
+                                            cnx_runtime::ApprovalsReviewerMode::User
+                                        }
+                                    };
+                                    this.set_session_approvals_reviewer_action(Some(next), cx);
+                                })),
+                        )
+                        .child(
+                            Button::new("settings-quota-auto-resume-toggle")
+                                .ghost()
+                                .small()
+                                .selected(self.preferences.auto_resume_on_quota_reset)
+                                .child(if self.preferences.auto_resume_on_quota_reset {
+                                    self.tr("配额重置自动续跑：开", "Quota Auto-Resume: ON")
+                                } else {
+                                    self.tr("配额重置自动续跑：关", "Quota Auto-Resume: OFF")
+                                })
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.preferences.auto_resume_on_quota_reset =
+                                        !this.preferences.auto_resume_on_quota_reset;
+                                    this.persist_active_session();
+                                    cx.notify();
+                                })),
+                        )
+                        .child(
+                            Button::new("settings-install-updates-on-quit-toggle")
+                                .ghost()
+                                .small()
+                                .selected(self.preferences.install_updates_on_quit)
+                                .child(if self.preferences.install_updates_on_quit {
+                                    self.tr("退出时安装更新：开", "Update on Quit: ON")
+                                } else {
+                                    self.tr("退出时安装更新：关", "Update on Quit: OFF")
+                                })
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.preferences.install_updates_on_quit =
+                                        !this.preferences.install_updates_on_quit;
+                                    this.persist_active_session();
+                                    cx.notify();
+                                })),
+                        )
+                        .child(
+                            Button::new("settings-bulk-cleanup-missing-projects-btn")
+                                .ghost()
+                                .small()
+                                .child(self.tr(
+                                    "批量清理失效项目与缓存",
+                                    "Clean Missing Projects & Caches",
+                                ))
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    let reg = desktop_state::ProjectRegistryStore::default_store()
+                                        .load()
+                                        .unwrap_or_default();
+                                    let missing: Vec<PathBuf> = reg
+                                        .entries
+                                        .into_iter()
+                                        .filter(|e| !e.path.exists())
+                                        .map(|e| e.path)
+                                        .collect();
+                                    if let Ok(rep) = this.bulk_cleanup_projects_action(
+                                        missing,
+                                        desktop_state::BulkProjectCleanupOptions {
+                                            remove_sessions: true,
+                                            remove_managed_worktrees: false,
+                                            remove_caches: true,
+                                        },
+                                        cx,
+                                    ) {
+                                        this.status_message = if this.language == Language::Chinese
+                                        {
+                                            format!(
+                                                "已清理 {} 个失效项目、{} 条会话与 {} 项缓存",
+                                                rep.removed_projects,
+                                                rep.removed_sessions,
+                                                rep.removed_cache_entries
+                                            )
+                                        } else {
+                                            format!(
+                                                "Cleaned {} project(s), {} session(s), {} cache(s)",
+                                                rep.removed_projects,
+                                                rep.removed_sessions,
+                                                rep.removed_cache_entries
+                                            )
+                                        };
+                                    }
+                                })),
+                        ),
+                ),
+        );
+
+        panel = panel.child(
+            div()
                 .v_flex()
                 .w_full()
                 .gap(px(8.))

@@ -596,7 +596,7 @@ pub(crate) const REVIEW_SIDE_PANE_WIDTH: Pixels = px(420.);
 pub(crate) const SIDE_CHAT_DRAWER_WIDTH: Pixels = px(340.);
 pub(crate) const REVIEW_SINGLE_COLUMN_BREAKPOINT: Pixels = px(960.);
 #[allow(dead_code)]
-pub(crate) const DEFAULT_TERMINAL_HEIGHT_PX: u16 = 240;
+pub(crate) use cnx_desktop_terminal::DEFAULT_TERMINAL_HEIGHT_PX;
 
 /// Below this width Review replaces the conversation instead of sharing the row.
 pub(crate) fn review_uses_single_column(width: Pixels) -> bool {
@@ -612,10 +612,7 @@ pub(crate) fn effective_right_panel_width(viewport_width: Pixels, pref_px: u16) 
     px(f32::from(pref_px).clamp(360.0, max_px))
 }
 
-pub(crate) fn effective_terminal_drawer_height(viewport_height: Pixels, pref_px: u16) -> Pixels {
-    let max_px = (f32::from(viewport_height) * 0.65).max(160.0);
-    px(f32::from(pref_px).clamp(160.0, max_px))
-}
+pub(crate) use cnx_desktop_terminal::effective_terminal_drawer_height;
 
 #[allow(dead_code)]
 pub(crate) fn command_drawer_height(viewport_height: Pixels) -> Pixels {

@@ -43,6 +43,7 @@ pub fn is_plan_mode_readonly_tool(name: &str) -> bool {
             | "fetch_url"
             | "ask_user_question"
             | "mcp_search_tools"
+            | "tool_search"
             | "render_nsh_ui"
             | "delegate"
             | "delegate_subagent"
@@ -51,6 +52,10 @@ pub fn is_plan_mode_readonly_tool(name: &str) -> bool {
 }
 
 pub(crate) fn record_approval_receipt(tc: &ToolCall, decision: &str) {
+    record_approval_receipt_with_actor(tc, decision, "user");
+}
+
+pub(crate) fn record_approval_receipt_with_actor(tc: &ToolCall, decision: &str, approved_by: &str) {
     let store = crate::deployment::global_deployment_store();
     if !store.is_managed() {
         return;
@@ -61,11 +66,63 @@ pub(crate) fn record_approval_receipt(tc: &ToolCall, decision: &str) {
         args_summary: serde_json::to_string(&tc.arguments).unwrap_or_default(),
         tool_schema_digest: None,
         decision: decision.to_string(),
-        approved_by: "user".into(),
+        approved_by: approved_by.to_string(),
     };
     let signer = crate::deployment::AuditSigner::from_env();
     let _ =
         store.issue_approval_receipt(draft, signer.as_ref(), crate::deployment::policy_now_ms());
+}
+
+
+/// Wraps an interactive approval channel with the opt-in low-risk `ApprovalsReviewerMode::AutoReview` filter.
+/// High-risk, unsandboxed, protected-path, or external operations always escalate to `parent_tx`.
+pub fn wrap_tool_approvals_with_auto_reviewer(
+    parent_tx: Option<mpsc::Sender<ToolApprovalRequest>>,
+    mode: cnx_policy::ApprovalsReviewerMode,
+    workspace_dir: std::path::PathBuf,
+    protected_paths: Vec<String>,
+    task_objective: Option<String>,
+) -> Option<mpsc::Sender<ToolApprovalRequest>> {
+    if mode == cnx_policy::ApprovalsReviewerMode::User {
+        return parent_tx;
+    }
+    let target_tx = parent_tx?;
+    let (tx, mut rx) = mpsc::channel::<ToolApprovalRequest>(32);
+    tokio::spawn(async move {
+        while let Some(mut req) = rx.recv().await {
+            let force_human = req.approval_key.starts_with("unsandboxed:")
+                || req.approval_key.starts_with("danger:");
+            if !force_human {
+                match cnx_policy::evaluate_auto_approval_review(
+                    &req.call.name,
+                    &req.call.arguments,
+                    &workspace_dir,
+                    &protected_paths,
+                    task_objective.as_deref(),
+                ) {
+                    cnx_policy::AutoReviewVerdict::AutoApproveLowRisk {
+                        rationale,
+                        receipt_badge,
+                    } => {
+                        record_approval_receipt_with_actor(
+                            &req.call,
+                            &format!("{receipt_badge} {rationale}"),
+                            "auto_reviewer",
+                        );
+                        let _ = req.decision.send(ToolApprovalDecision::AllowOnce);
+                        continue;
+                    }
+                    cnx_policy::AutoReviewVerdict::EscalateToUser { reason } => {
+                        req.reason = format!("[Auto-Review Escalated: {reason}] {}", req.reason);
+                    }
+                }
+            }
+            if target_tx.send(req).await.is_err() {
+                break;
+            }
+        }
+    });
+    Some(tx)
 }
 
 pub fn tool_requests_unsandboxed_bypass(name: &str, args: &serde_json::Value) -> bool {
@@ -188,8 +245,8 @@ pub(crate) async fn authorize_tool_call_with(
         && !matches!(verdict, ToolPolicyVerdict::Deny { .. })
     {
         unsandboxed_bypass = true;
-        let preview =
-            crate::extract_command_display_string(&tc.arguments).unwrap_or_else(|| tc.name.clone());
+        let preview = crate::extract_command_display_string(&tc.arguments)
+            .unwrap_or_else(|| tc.name.clone());
         verdict = ToolPolicyVerdict::RequireApproval {
             reason: format!(
                 "[非沙箱执行 / Unsandboxed] 命令请求脱离沙箱边界运行，需单独重新审批：`{preview}` / Command requested unsandboxed execution and requires separate fresh approval: `{preview}`"
@@ -458,14 +515,9 @@ mod tests {
             let first = rx.recv().await.expect("first unsandboxed approval request");
             assert!(first.reason.contains("Unsandboxed"));
             assert!(first.approval_key.starts_with("unsandboxed:bash:tc-u1"));
-            let _ = first
-                .decision
-                .send(ToolApprovalDecision::AllowAllForSession);
+            let _ = first.decision.send(ToolApprovalDecision::AllowAllForSession);
 
-            let second = rx
-                .recv()
-                .await
-                .expect("second unsandboxed call must still prompt");
+            let second = rx.recv().await.expect("second unsandboxed call must still prompt");
             assert!(second.approval_key.starts_with("unsandboxed:bash:tc-u2"));
             let _ = second.decision.send(ToolApprovalDecision::Deny {
                 reason: Some("keep inside sandbox".into()),

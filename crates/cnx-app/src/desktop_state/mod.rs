@@ -1,6 +1,7 @@
 mod automations;
 mod headless_runner;
 mod preferences;
+pub mod project_cleanup;
 mod storage;
 mod usage;
 mod worker;
@@ -49,6 +50,9 @@ use storage::{resolve_state_root, StateRevision};
 pub use usage::{
     record_usage_entry, summarize_usage_by_day, summarize_usage_by_model,
     summarize_usage_by_project, today_utc_date, UsageBucketSummary, UsageLedgerEntry,
+};
+pub use project_cleanup::{
+    cleanup_projects_data_in_root, BulkProjectCleanupOptions, BulkProjectCleanupReport,
 };
 pub use worker::SaveWorker;
 
@@ -1265,6 +1269,7 @@ mod tests {
                 width: None,
                 height: None,
             }],
+            enqueued_after_message_id: None,
         };
         assert!(img_only.has_attachments());
         assert_eq!(img_only.display_preview(), "[1 image(s)]");

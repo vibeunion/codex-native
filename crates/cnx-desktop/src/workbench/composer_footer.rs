@@ -1055,6 +1055,12 @@ impl PiDesktopApp {
                                                                                 _ => None,
                                                                             };
                                                                             let current_net = eff_sandbox.allow_network;
+                                                                            let current_reviewer = self
+                                                                                .session
+                                                                                .approvals_reviewer_override
+                                                                                .as_deref()
+                                                                                .and_then(cnx_runtime::ApprovalsReviewerMode::parse_slug)
+                                                                                .unwrap_or(self.preferences.approvals_reviewer);
                                                                             let current_best_of_n = self.aux_ui.best_of_n;
                                                                             let xray_open = self.aux_ui.context_xray_open;
                                                                             let plan_lbl = self.tr(
@@ -1274,16 +1280,38 @@ impl PiDesktopApp {
                                                                                             );
                                                                                         }
                                                                                         let sandbox_net_app = sandbox_app.clone();
+                                                                                        let reviewer_app = sandbox_app.clone();
                                                                                         let next_net = !current_net;
-                                                                                        sub.separator().item(
-                                                                                            PopupMenuItem::new(net_lbl)
-                                                                                                .checked(current_net)
-                                                                                                .on_click(move |_, _, cx| {
-                                                                                                    let _ = sandbox_net_app.update(cx, |this, cx| {
-                                                                                                        this.set_sandbox_allow_network(next_net, cx);
-                                                                                                    });
-                                                                                                }),
-                                                                                        )
+                                                                                        let auto_rev_active = current_reviewer == cnx_runtime::ApprovalsReviewerMode::AutoReview;
+                                                                                        let rev_lbl = if is_zh {
+                                                                                            "低风险审批自动复核 (Auto Risk Review)"
+                                                                                        } else {
+                                                                                            "Auto-Review Low-Risk Approvals"
+                                                                                        };
+                                                                                        sub.separator()
+                                                                                            .item(
+                                                                                                PopupMenuItem::new(net_lbl)
+                                                                                                    .checked(current_net)
+                                                                                                    .on_click(move |_, _, cx| {
+                                                                                                        let _ = sandbox_net_app.update(cx, |this, cx| {
+                                                                                                            this.set_sandbox_allow_network(next_net, cx);
+                                                                                                        });
+                                                                                                    }),
+                                                                                            )
+                                                                                            .item(
+                                                                                                PopupMenuItem::new(rev_lbl)
+                                                                                                    .checked(auto_rev_active)
+                                                                                                    .on_click(move |_, _, cx| {
+                                                                                                        let next_rev = if auto_rev_active {
+                                                                                                            cnx_runtime::ApprovalsReviewerMode::User
+                                                                                                        } else {
+                                                                                                            cnx_runtime::ApprovalsReviewerMode::AutoReview
+                                                                                                        };
+                                                                                                        let _ = reviewer_app.update(cx, |this, cx| {
+                                                                                                            this.set_session_approvals_reviewer_action(Some(next_rev), cx);
+                                                                                                        });
+                                                                                                    }),
+                                                                                            )
                                                                                     },
                                                                                 )
                                                                                 .submenu(

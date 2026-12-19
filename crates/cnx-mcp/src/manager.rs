@@ -800,10 +800,30 @@ impl McpManager {
                 .into_iter()
                 .collect();
             server_names.sort();
+            let unified_catalog: Vec<super::tools::UnifiedToolCatalogEntry> = catalog
+                .iter()
+                .map(|c| super::tools::UnifiedToolCatalogEntry {
+                    name: c.name.clone(),
+                    source_group: c.server_name.clone(),
+                    category: if c.server_name.to_ascii_lowercase().contains("plugin") {
+                        "plugin".into()
+                    } else {
+                        "mcp".into()
+                    },
+                    description: c.description.clone(),
+                    schema_json: c.schema_json.clone(),
+                })
+                .collect();
+            let summary_joined = server_names.join(", ");
+            registry.register(Arc::new(super::tools::UnifiedToolSearchTool::new(
+                unified_catalog,
+                Arc::clone(&active_set),
+                summary_joined.clone(),
+            )));
             registry.register(Arc::new(McpSearchToolsTool {
                 catalog,
                 active_set: Arc::clone(&active_set),
-                server_summary: server_names.join(", "),
+                server_summary: summary_joined,
             }));
             McpDeferredStats {
                 total_mcp_tools,

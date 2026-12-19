@@ -1,15 +1,7 @@
 #[cfg(not(any(feature = "codex-harness", feature = "cnx-native")))]
 compile_error!("Enable at least one runtime feature: codex-harness or cnx-native");
 
-use serde::{Deserialize, Serialize};
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
-pub enum ThemePreference {
-    Auto,
-    #[default]
-    Light,
-    Dark,
-}
+pub use cnx_protocol::ThemePreference;
 
 pub const DEFAULT_MODELS: &[(&str, &str)] = &[
     ("SenseNova 6.8 Flash Lite", "sensenova-6.8-flash-lite"),
@@ -28,6 +20,7 @@ pub const DEFAULT_MODELS: &[(&str, &str)] = &[
 pub mod agentconfig_links;
 pub mod agentconfig_sources;
 pub mod codex_import;
+pub mod crash_sentinel;
 pub mod deployment;
 pub mod desktop_state;
 pub mod file_summary;

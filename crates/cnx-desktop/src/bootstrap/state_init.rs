@@ -838,31 +838,7 @@ pub(super) fn init_terminal_ui_state(
     window: &mut Window,
     cx: &mut Context<PiDesktopApp>,
 ) -> app_state::TerminalUiState {
-    app_state::TerminalUiState {
-        terminal_visible: false,
-        terminal_detached: false,
-        terminal_tools_drawer_open: false,
-        terminal_workspaces: Vec::new(),
-        active_workspace_group_id: None,
-        next_terminal_seq: 1,
-        terminal_input: new_input(t.ph_terminal_cmd, window, cx),
-        terminal_output_scroll: ScrollHandle::new(),
-        pty_poll_task: None,
-        terminal_action_editor_open: false,
-        terminal_action_label_input: new_input(t.ph_terminal_action_label, window, cx),
-        terminal_action_cmd_input: new_input(t.ph_terminal_action_cmd, window, cx),
-        terminal_search_input: new_input("搜索终端输出...", window, cx),
-        terminal_pty_focus: cx.focus_handle(),
-        pty_rename_input: new_input("Tab name...", window, cx),
-        terminal_broadcast_open: false,
-        terminal_broadcast_input: new_input("向全部 PTY 标签广播命令...", window, cx),
-        pty_snippets_open: false,
-        pty_snippet_store: file_browser::TerminalSnippetStore::default(),
-        pty_snippet_input: None,
-        pty_snippet_filter_input: None,
-        terminal_pty_scroll: gpui::UniformListScrollHandle::new(),
-        terminal_last_ver: std::cell::Cell::new((0, 0)),
-    }
+    cnx_desktop_terminal::TerminalUiState::new(t, window, cx)
 }
 
 pub(super) fn init_automation_state(
@@ -1920,5 +1896,12 @@ pub(super) fn init_overlay_ui_state(
         local_env_run_input: new_input("Run 动作命令 (如 cargo run / pnpm dev)...", window, cx),
         local_env_test_input: new_input("Test 动作命令 (如 cargo test / pnpm test)...", window, cx),
         handoff_preflight_notice: None,
+        crash_sentinel: cnx_app::crash_sentinel::mark_startup_begin_in_root(
+            &desktop_state::state_root(),
+            desktop_state::now(),
+        ),
+        last_design_audit: None,
+        background_close_banner_visible: preferences.bg_automation_daemon_enabled
+            && !preferences.background_close_notice_shown,
     }
 }

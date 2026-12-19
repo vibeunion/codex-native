@@ -8,7 +8,6 @@ use std::sync::{
 
 #[cfg(unix)]
 const MAX_PTY_BYTES: usize = 256 * 1024;
-#[cfg(any(unix, test))]
 const MAX_RENDER_LINES: usize = 400;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -524,7 +523,6 @@ struct IncrementalPtyCache {
 }
 
 impl IncrementalPtyCache {
-    #[cfg(any(unix, test))]
     fn new(dark: bool) -> Self {
         Self {
             ver: None,
@@ -775,6 +773,36 @@ impl Drop for PtyTab {
 }
 
 impl PtyTab {
+    /// Constructs an in-memory virtual PTY tab without opening an OS pseudo-terminal.
+    pub fn new_virtual(id: String, title: String, cwd: PathBuf) -> Self {
+        Self {
+            id,
+            title,
+            cwd,
+            tracked_cwd: Arc::new(Mutex::new(None)),
+            last_exit_code: Arc::new(Mutex::new(None)),
+            last_command: Arc::new(Mutex::new(None)),
+            exit_seq: Arc::new(AtomicU64::new(0)),
+            dismissed_exit_seq: AtomicU64::new(0),
+            buffer: Arc::new(Mutex::new(String::new())),
+            buffer_epoch: Arc::new(AtomicU64::new(0)),
+            output_version: Arc::new(AtomicU64::new(0)),
+            last_size: Mutex::new((24, 100)),
+            styled_cache: Mutex::new(IncrementalPtyCache::new(true)),
+            #[cfg(unix)]
+            writer: None,
+            child: Arc::new(Mutex::new(None)),
+        }
+    }
+
+    /// Appends raw ANSI or UTF-8 text into the tab buffer and advances `output_version`.
+    pub fn push_virtual_output(&self, chunk: &str) {
+        if let Ok(mut buf) = self.buffer.lock() {
+            buf.push_str(chunk);
+        }
+        self.output_version.fetch_add(1, Ordering::Relaxed);
+    }
+
     #[cfg(all(test, unix))]
     pub fn spawn(id: String, title: String, cwd: PathBuf) -> Result<Self> {
         Self::spawn_with_shell(id, title, cwd, None)
@@ -1709,6 +1737,9 @@ mod tests {
             cwd: fb.clone(),
             tracked_cwd: Arc::new(Mutex::new(None)),
             last_exit_code: Arc::new(Mutex::new(None)),
+            last_command: Arc::new(Mutex::new(None)),
+            exit_seq: Arc::new(AtomicU64::new(0)),
+            dismissed_exit_seq: AtomicU64::new(0),
             buffer: Arc::new(Mutex::new(String::new())),
             buffer_epoch: Arc::new(AtomicU64::new(0)),
             output_version: Arc::new(AtomicU64::new(0)),

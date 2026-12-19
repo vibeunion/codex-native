@@ -312,6 +312,34 @@ pub const BUILTIN_SLASH_COMMANDS: &[SlashCommandSpec] = &[
         summary_zh: "将右侧检视面板、二叉分屏终端、6 色轨迹、Git Diff 或当前会话撕离为原生零轮询独立子窗口（或 dock 归位）",
         summary_en: "Tear off Side Pane, Binary-Split Terminal, 6-color Trajectory, Diff, or Thread into a zero-polling native sub-window (or dock back)",
     },
+    SlashCommandSpec {
+        name: "design-check",
+        aliases: &["ui-audit"],
+        usage: "/design-check [fix]",
+        summary_zh: "扫描工作区 UI 代码与实时画布中的硬编码颜色、间距脱网、对比度与无障碍缺失（传入 fix 自动填入修复提示词）",
+        summary_en: "Audit UI files for hardcoded colors, off-grid spacing, WCAG contrast, and missing a11y labels (`fix` prefills remediation prompt)",
+    },
+    SlashCommandSpec {
+        name: "workbench",
+        aliases: &["wb-mode"],
+        usage: "/workbench [coding|office]",
+        summary_zh: "一键切换研发模式 (Coding) 与办公研究模式 (Office & Research)",
+        summary_en: "Switch workbench between Coding mode and Office & Research mode",
+    },
+    SlashCommandSpec {
+        name: "reply-lang",
+        aliases: &[],
+        usage: "/reply-lang [auto|zh|en|ja]",
+        summary_zh: "独立设置代理回复语言（与界面语言解耦）",
+        summary_en: "Set assistant reply language independently of UI chrome language",
+    },
+    SlashCommandSpec {
+        name: "reviewer",
+        aliases: &["auto-review"],
+        usage: "/reviewer [user|auto_review]",
+        summary_zh: "切换本会话审批复核器（默认人工确认 user，或开启低风险自动复核 auto_review）",
+        summary_en: "Switch approvals reviewer (`user` manual confirmation or `auto_review` low-risk auto-approver)",
+    },
 ];
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -365,6 +393,10 @@ pub enum SlashCommand {
     TogglePersistent { enabled: Option<bool> },
     ConfigureStatusline { mode: Option<String> },
     OpenTrajectory,
+    RunDesignCheck { auto_fix: bool },
+    SetWorkbenchMode { mode: Option<String> },
+    SetReplyLanguage { lang: Option<String> },
+    SetApprovalsReviewer { mode: Option<String> },
     DetachWindow { target: Option<String> },
     SaveSessionSkill { arg: Option<String> },
 }
@@ -511,6 +543,13 @@ pub(crate) fn parse_slash_command(input: &str) -> Option<SlashCommand> {
         "trajectory" | "trace" => Some(SlashCommand::OpenTrajectory),
         "detach" | "popout" => Some(SlashCommand::DetachWindow { target: opt_rest }),
         "skill-save" | "crystallize" => Some(SlashCommand::SaveSessionSkill { arg: opt_rest }),
+        "design-check" | "ui-audit" => {
+            let auto_fix = matches!(rest.to_ascii_lowercase().as_str(), "fix" | "autofix" | "apply");
+            Some(SlashCommand::RunDesignCheck { auto_fix })
+        }
+        "workbench" | "wb-mode" => Some(SlashCommand::SetWorkbenchMode { mode: opt_rest }),
+        "reply-lang" => Some(SlashCommand::SetReplyLanguage { lang: opt_rest }),
+        "reviewer" | "auto-review" => Some(SlashCommand::SetApprovalsReviewer { mode: opt_rest }),
         _ => None,
     }
 }

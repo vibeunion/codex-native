@@ -29,18 +29,15 @@ mod cdp_canvas;
 mod command_palette;
 mod diagnostics;
 mod execution;
-pub(crate) mod extension_slots;
 mod file_summary;
 mod floating_hud;
-pub(crate) mod frame_telemetry;
 mod generative_ui;
 mod headless_platform;
-pub(crate) mod inline_annotations;
 mod installer;
 mod interactions;
+mod kernel_host;
 #[cfg(target_os = "linux")]
 mod linux_tray;
-mod mermaid;
 mod native_tray;
 mod notifications;
 #[cfg(feature = "nsh-ui")]
@@ -50,31 +47,26 @@ mod panels;
 mod popout_window;
 mod projects;
 mod provider_actions;
-mod pty_terminal;
 mod screenshot_capture;
 mod settings;
 mod single_instance;
 mod skill_capture;
 mod skill_i18n;
 mod sub_views;
-mod syntax;
-pub(crate) mod terminal_split;
-mod theme;
-pub(crate) mod toast_stack;
-pub(crate) mod trajectory_model;
-mod transcript_scroll;
-mod ui_action;
 mod ui_primitives;
 mod ui_state;
 mod ui_test_driver;
-pub(crate) mod usage_stats_model;
 mod voice_input;
-pub(crate) mod widget_state_model;
 mod windows_tray;
 mod workbench;
 mod workflow_pane;
 mod workflow_timeline;
 mod workflow_view;
+pub(crate) use cnx_desktop_kernel::{
+    extension_slots, frame_telemetry, inline_annotations, mermaid, syntax, theme, toast_stack,
+    trajectory_model, transcript_scroll, ui_action, usage_stats_model, widget_state_model,
+};
+pub(crate) use cnx_desktop_terminal::{pty_terminal, terminal_split};
 pub(crate) use cnx_app::{
     agentconfig_links, agentconfig_sources, codex_import, desktop_state, file_browser, fts_index,
     github, i18n, review, session_store, task_state, workspace_trust, workspace_watch,
@@ -280,6 +272,7 @@ struct PiDesktopApp {
     dev_preview: app_state::DevPreviewState,
     codex_eco: app_state::CodexEcosystemState,
     aux_ui: app_state::AuxUiState,
+    kernel_bridge: kernel_host::KernelBridgeState,
 }
 
 #[allow(dead_code)]

@@ -52,6 +52,7 @@ fn recover_session_from_meta(
         session.sandbox_mode_override = summary.sandbox_mode_override.clone();
         session.policy_profile_override = summary.policy_profile_override.clone();
         session.package_scope = summary.package_scope.clone();
+        session.approvals_reviewer_override = summary.approvals_reviewer_override.clone();
     }
     if journal_path.exists() {
         let _ = replay_session_journal(journal_path, &mut session);
@@ -128,6 +129,8 @@ pub struct SessionSummary {
     pub policy_profile_override: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub package_scope: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub approvals_reviewer_override: Option<String>,
 }
 
 impl SessionSummary {
@@ -162,6 +165,7 @@ impl SessionSummary {
             sandbox_mode_override: s.sandbox_mode_override.clone(),
             policy_profile_override: s.policy_profile_override.clone(),
             package_scope: s.package_scope.clone(),
+            approvals_reviewer_override: s.approvals_reviewer_override.clone(),
         }
     }
 }

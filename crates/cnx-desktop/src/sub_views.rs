@@ -1,23 +1,6 @@
 use super::*;
 use crate::frame_telemetry::SubViewKind;
-
-fn should_wake_sub_view(
-    gate_active: bool,
-    root_epoch: u64,
-    domain_epoch: u64,
-    last_seen: &mut (u64, u64),
-) -> bool {
-    let current = (root_epoch, domain_epoch);
-    if !gate_active {
-        *last_seen = current;
-        return true;
-    }
-    if *last_seen != current {
-        *last_seen = current;
-        return true;
-    }
-    false
-}
+use cnx_desktop_kernel::epochs::should_wake_sub_view;
 
 fn observe_sub_view_decision(
     app: &Entity<PiDesktopApp>,
@@ -108,79 +91,7 @@ impl Render for ComposerView {
     }
 }
 
-/// Independent GPUI entity sub-view for the bottom PTY / command island (or detached terminal window).
-/// High-frequency PTY polling notifies only this entity instead of the full window.
-pub(crate) struct TerminalDrawerView {
-    app: Entity<PiDesktopApp>,
-    last_seen_epochs: (u64, u64),
-}
-
-impl TerminalDrawerView {
-    pub(crate) fn new(app: Entity<PiDesktopApp>, cx: &mut Context<Self>) -> Self {
-        let ep = app.read(cx).sub_views.epochs.get();
-        cx.observe(&app, |this, app, cx| {
-            if observe_sub_view_decision(
-                &app,
-                SubViewKind::TerminalDrawer,
-                |e| e.terminal,
-                &mut this.last_seen_epochs,
-                cx,
-            ) {
-                cx.notify();
-            }
-        })
-        .detach();
-        Self {
-            app,
-            last_seen_epochs: (ep.root_broadcast, ep.terminal),
-        }
-    }
-}
-
-impl Render for TerminalDrawerView {
-    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let t0 = std::time::Instant::now();
-        let colors = if Theme::global(cx).is_dark() {
-            ThemeColors::dark()
-        } else {
-            ThemeColors::light()
-        };
-        let (detached, pref_h) = {
-            let app = self.app.read(cx);
-            (
-                app.terminal_ui.terminal_detached,
-                app.preferences.terminal_height_px,
-            )
-        };
-        let fixed_height = if detached {
-            None
-        } else {
-            Some(crate::ui_primitives::effective_terminal_drawer_height(
-                window.viewport_size().height,
-                pref_h,
-            ))
-        };
-        let el = self.app.update(cx, |app, cx| {
-            app.sync_terminal_workspaces(cx);
-            if app.dev_preview.agent_proc_expanded_id.is_some() {
-                app.ensure_dev_preview_inputs(window, cx);
-            }
-            app.terminal_drawer_surface(&colors, fixed_height, cx)
-        });
-        let now = std::time::Instant::now();
-        self.app
-            .read(cx)
-            .caches
-            .frame_telemetry
-            .borrow_mut()
-            .record_sub_view_render(
-                SubViewKind::TerminalDrawer,
-                now.saturating_duration_since(t0),
-                now,
-            );
-        el
-    }
-}
+pub(crate) use cnx_desktop_terminal::TerminalDrawerView;
 
 /// Independent GPUI entity sub-view for the right-hand Side-Pane Island (or detached side-pane window).
 pub(crate) struct ReviewPaneView {

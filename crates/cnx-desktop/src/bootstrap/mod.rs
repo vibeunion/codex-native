@@ -150,8 +150,10 @@ impl PiDesktopApp {
         let app_entity = cx.entity();
         self.sub_views.composer_view =
             Some(cx.new(|cx| sub_views::ComposerView::new(app_entity.clone(), cx)));
-        self.sub_views.terminal_view =
-            Some(cx.new(|cx| sub_views::TerminalDrawerView::new(app_entity.clone(), cx)));
+        let shell_kernel = self.kernel_bridge.shell_kernel.clone();
+        self.sub_views.terminal_view = Some(cx.new(|cx| {
+            sub_views::TerminalDrawerView::new(app_entity.clone(), shell_kernel, cx)
+        }));
         self.sub_views.review_pane_view =
             Some(cx.new(|cx| sub_views::ReviewPaneView::new(app_entity.clone(), cx)));
         self.sub_views.sidebar_view =
@@ -165,6 +167,7 @@ impl PiDesktopApp {
         let mut ep = self.sub_views.epochs.get();
         ep.bump_mask(mask);
         self.sub_views.epochs.set(ep);
+        self.sync_shell_kernel(cx);
         let mut routed = false;
         let record_routed = |bit: u8, kind: SubViewKind, present: bool| {
             if present {

@@ -1427,8 +1427,13 @@ impl DesktopShell {
         }
         if let Some(file_path) = payload.file_path.filter(|p| !p.trim().is_empty()) {
             let file_line = payload.file_line;
+            let attach = payload.attach_to_session;
             self.current.update(cx, |app, cx| {
-                app.open_file_preview_with_line(file_path, file_line, cx);
+                if attach {
+                    let _ = app.attach_external_file_to_active_session(&file_path, cx);
+                } else {
+                    app.open_file_preview_with_line(file_path, file_line, cx);
+                }
             });
         }
         if let Some(pr_num) = payload.pr_number {

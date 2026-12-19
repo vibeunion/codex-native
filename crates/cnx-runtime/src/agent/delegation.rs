@@ -109,6 +109,51 @@ struct TaskSpec {
     workspace_root: Option<String>,
 }
 
+
+fn policy_profile_strictness_rank(profile: crate::runtime::PolicyProfile) -> u8 {
+    match profile {
+        crate::runtime::PolicyProfile::PiUnrestricted => 0,
+        crate::runtime::PolicyProfile::PiBalanced => 1,
+        crate::runtime::PolicyProfile::CodexStrict => 2,
+    }
+}
+
+fn sandbox_mode_permissiveness_rank(mode: crate::sandbox::SandboxMode) -> u8 {
+    match mode {
+        crate::sandbox::SandboxMode::ReadOnly => 0,
+        crate::sandbox::SandboxMode::WorkspaceWrite => 1,
+        crate::sandbox::SandboxMode::FullAccess => 2,
+    }
+}
+
+/// Enforces a hard capability ceiling on delegated sub-agents so a child worker never
+/// exceeds the parent session's effective sandbox mode, network gate, desktop control,
+/// dangerous-command guard, or policy profile strictness.
+fn clamp_child_capabilities_to_parent(
+    parent: &PiAgent,
+    child: &mut PiAgent,
+    mode: DelegationMode,
+) {
+    if mode == DelegationMode::ReadOnly
+        || sandbox_mode_permissiveness_rank(child.sandbox_config.mode)
+            > sandbox_mode_permissiveness_rank(parent.sandbox_config.mode)
+    {
+        child.sandbox_config.mode = if mode == DelegationMode::ReadOnly {
+            crate::sandbox::SandboxMode::ReadOnly
+        } else {
+            parent.sandbox_config.mode
+        };
+    }
+    child.sandbox_config.allow_network &= parent.sandbox_config.allow_network;
+    child.desktop_control_enabled &= parent.desktop_control_enabled;
+    child.enforce_dangerous_command_guard |= parent.enforce_dangerous_command_guard;
+    if policy_profile_strictness_rank(child.policy_profile)
+        < policy_profile_strictness_rank(parent.policy_profile)
+    {
+        child.policy_profile = parent.policy_profile;
+    }
+}
+
 fn resolve_worker_target_repo(parent: &PiAgent, requested: Option<&str>) -> PathBuf {
     let Some(raw) = requested.map(str::trim).filter(|s| !s.is_empty()) else {
         return parent.workspace_dir.clone();
@@ -166,8 +211,7 @@ fn build_live_stage_artifact(
     report_text: &str,
 ) -> cnx_protocol::workflow::WorkflowArtifact {
     let trimmed = report_text.trim();
-    let is_json =
-        trimmed.contains("```json") || (trimmed.starts_with('{') && trimmed.ends_with('}'));
+    let is_json = trimmed.contains("```json") || (trimmed.starts_with('{') && trimmed.ends_with('}'));
     let kind = if is_json {
         cnx_protocol::workflow::WorkflowArtifactKind::Metrics
     } else {
@@ -563,6 +607,7 @@ async fn run_worker_wave(
         });
         let mut child = parent.clone();
         child.tool_checkpoints = None;
+        clamp_child_capabilities_to_parent(parent, &mut child, mode);
         child.steer_queue = Arc::new(std::sync::Mutex::new(std::collections::VecDeque::new()));
         let effective_tier = initial_amendment
             .model_tier_override
@@ -855,8 +900,8 @@ async fn run_worker_wave(
                             if matches!(
                                 &event,
                                 AgentEvent::TextDelta(_)
-                                    | AgentEvent::ToolCallStarted(_)
-                                    | AgentEvent::ToolCallFinished(_)
+                                    | AgentEvent::ToolCallStarted { .. }
+                                    | AgentEvent::ToolCallFinished { .. }
                             ) {
                                 let _ = updates_tx.send((index, event)).await;
                             }
@@ -1082,7 +1127,7 @@ async fn run_worker_wave(
                             node.detail = preview(&node.detail);
                         }
                         AgentEvent::ToolCallStarted(ev) => {
-                            let crate::types::ToolCallStartedEvent {
+                            let cnx_protocol::ToolCallStartedEvent {
                                 name, arguments, ..
                             } = *ev;
                             let target_hint = ["command", "path", "file", "query", "pattern"]
@@ -1103,7 +1148,7 @@ async fn run_worker_wave(
                             node.detail = preview(&node.detail);
                         }
                         AgentEvent::ToolCallFinished(ev) => {
-                            let crate::types::ToolCallFinishedEvent {
+                            let cnx_protocol::ToolCallFinishedEvent {
                                 id,
                                 name,
                                 output,
@@ -1642,10 +1687,7 @@ pub async fn execute(
             let upstream_block = if upstream_sections.is_empty() {
                 String::new()
             } else {
-                format!(
-                    "\n\n## Upstream Stage Findings\n{}",
-                    upstream_sections.join("\n\n")
-                )
+                format!("\n\n## Upstream Stage Findings\n{}", upstream_sections.join("\n\n"))
             };
             let stage_specs: Vec<(usize, TaskSpec, String)> = task_data
                 .iter()
@@ -2517,9 +2559,7 @@ pub async fn precheck_swarm_worktree_merge_matrix(
         per_worker_files.push((node_id.clone(), files));
 
         let mut diff_cmd = Command::new("git");
-        diff_cmd
-            .args(["diff", "--binary", "HEAD"])
-            .current_dir(wt_path);
+        diff_cmd.args(["diff", "--binary", "HEAD"]).current_dir(wt_path);
         if let Ok((st, out, _, false)) = run_tokio_command_bounded(
             &mut diff_cmd,
             "git diff --binary",
@@ -3000,6 +3040,34 @@ mod tests {
     use super::*;
     use crate::types::ModelConfig;
 
+    #[test]
+    fn subagent_capability_ceiling_never_exceeds_parent_sandbox_or_policy() {
+        let mut parent = PiAgent::new(".", ModelConfig::default());
+        parent.sandbox_config.mode = crate::sandbox::SandboxMode::WorkspaceWrite;
+        parent.sandbox_config.allow_network = false;
+        parent.desktop_control_enabled = false;
+        parent.enforce_dangerous_command_guard = true;
+        parent.policy_profile = crate::runtime::PolicyProfile::CodexStrict;
+
+        let mut child = parent.clone();
+        child.sandbox_config.mode = crate::sandbox::SandboxMode::FullAccess;
+        child.sandbox_config.allow_network = true;
+        child.desktop_control_enabled = true;
+        child.enforce_dangerous_command_guard = false;
+        child.policy_profile = crate::runtime::PolicyProfile::PiUnrestricted;
+
+        clamp_child_capabilities_to_parent(&parent, &mut child, DelegationMode::WorktreeWrite);
+        assert_eq!(child.sandbox_config.mode, crate::sandbox::SandboxMode::WorkspaceWrite);
+        assert!(!child.sandbox_config.allow_network);
+        assert!(!child.desktop_control_enabled);
+        assert!(child.enforce_dangerous_command_guard);
+        assert_eq!(child.policy_profile, crate::runtime::PolicyProfile::CodexStrict);
+
+        clamp_child_capabilities_to_parent(&parent, &mut child, DelegationMode::ReadOnly);
+        assert_eq!(child.sandbox_config.mode, crate::sandbox::SandboxMode::ReadOnly);
+    }
+
+
     #[tokio::test]
     async fn plan_mode_and_readonly_sandbox_block_worktree_write_delegation() {
         let call = ToolCall {
@@ -3193,12 +3261,8 @@ mod tests {
             assert!(status.success());
         }
         let target = main_dir.path().join("lib.rs");
-        std::fs::write(
-            &target,
-            "pub fn value() -> i32 { 1 }
-",
-        )
-        .unwrap();
+        std::fs::write(&target, "pub fn value() -> i32 { 1 }
+").unwrap();
         assert!(std::process::Command::new("git")
             .args(["add", "."])
             .current_dir(main_dir.path())
@@ -3212,14 +3276,9 @@ mod tests {
             .unwrap()
             .success());
 
-        let wt =
-            crate::worktree::create_thread_worktree(main_dir.path(), "undo-roundtrip").unwrap();
-        std::fs::write(
-            wt.path.join("lib.rs"),
-            "pub fn value() -> i32 { 42 }
-",
-        )
-        .unwrap();
+        let wt = crate::worktree::create_thread_worktree(main_dir.path(), "undo-roundtrip").unwrap();
+        std::fs::write(wt.path.join("lib.rs"), "pub fn value() -> i32 { 42 }
+").unwrap();
 
         apply_swarm_worktree_patch(main_dir.path(), &wt.path)
             .await

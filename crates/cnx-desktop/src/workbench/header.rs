@@ -877,6 +877,81 @@ impl PiDesktopApp {
                         } else {
                             bar
                         };
+                        let wb_mode = self.preferences.workbench_mode;
+                        let is_office_wb = wb_mode == cnx_runtime::WorkbenchMode::OfficeResearch;
+                        let wb_lbl = if is_zh {
+                            wb_mode.label_zh()
+                        } else {
+                            wb_mode.label_en()
+                        };
+                        bar = bar
+                            .child(
+                                Button::new("hdr-workbench-mode-btn")
+                                    .ghost()
+                                    .small()
+                                    .h(px(28.))
+                                    .px(px(7.))
+                                    .rounded(px(8.))
+                                    .selected(is_office_wb)
+                                    .tooltip(self.tr(
+                                        "切换研发模式 / 办公研究模式（自适应面板与首屏引导）",
+                                        "Toggle Coding vs. Office & Research workbench mode",
+                                    ))
+                                    .child(
+                                        div()
+                                            .h_flex()
+                                            .items_center()
+                                            .gap(px(4.))
+                                            .text_size(self.ui_text(11.5))
+                                            .text_color(rgba(c.foreground_subtle))
+                                            .child(
+                                                Icon::new(if is_office_wb {
+                                                    Glyph::BookOpen
+                                                } else {
+                                                    Glyph::Code
+                                                })
+                                                .size(px(12.)),
+                                            )
+                                            .child(wb_lbl),
+                                    )
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        let next = match this.preferences.workbench_mode {
+                                            cnx_runtime::WorkbenchMode::Coding => {
+                                                cnx_runtime::WorkbenchMode::OfficeResearch
+                                            }
+                                            cnx_runtime::WorkbenchMode::OfficeResearch => {
+                                                cnx_runtime::WorkbenchMode::Coding
+                                            }
+                                        };
+                                        this.set_workbench_mode_action(next, cx);
+                                    })),
+                            )
+                            .child(
+                                Button::new("hdr-design-check-btn")
+                                    .ghost()
+                                    .small()
+                                    .h(px(28.))
+                                    .px(px(6.))
+                                    .rounded(px(8.))
+                                    .selected(
+                                        self.overlay_ui
+                                            .last_design_audit
+                                            .as_ref()
+                                            .is_some_and(|r| !r.findings.is_empty()),
+                                    )
+                                    .tooltip(self.tr(
+                                        "执行设计系统与无障碍规范巡检 (/design-check)",
+                                        "Run design-system & accessibility audit (/design-check)",
+                                    ))
+                                    .child(Icon::new(Glyph::Eye).size(px(13.)))
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.run_workspace_design_audit_action(
+                                            false,
+                                            Some(window),
+                                            cx,
+                                        );
+                                    })),
+                            );
                         bar = bar.child(
                             Button::new("hdr-local-env-config-btn")
                                 .ghost()

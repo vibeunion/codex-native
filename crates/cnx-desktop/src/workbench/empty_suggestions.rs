@@ -34,6 +34,61 @@ impl PiDesktopApp {
         let active_target = self.effective_draft_execution_target();
         let model_ready = self.has_active_model_credential() || !self.api_key.trim().is_empty();
 
+        if self.preferences.workbench_mode == cnx_runtime::WorkbenchMode::OfficeResearch {
+            cards.push(self.build_empty_context_card(
+                "ctx-card-office-synthesis",
+                Glyph::BookOpen,
+                colors.link,
+                if is_zh {
+                    "多文档深度综述与证据核验".into()
+                } else {
+                    "Multi-Document Synthesis & Citation Audit".into()
+                },
+                if is_zh {
+                    "汇总当前目录中的 PDF / DOCX / Markdown 资料并生成带出处出处的结构化报告".into()
+                } else {
+                    "Synthesize PDF, DOCX, and Markdown sources in this folder with grounded citations".into()
+                },
+                if is_zh { "开始综述" } else { "Start Synthesis" },
+                cx,
+                |this, window, cx| {
+                    this.review_ui.review_visible = true;
+                    this.overlay_ui.right_panel_tab = RightPanelTab::Files;
+                    let prompt = if this.language == Language::Chinese {
+                        "请梳理当前目录中的文档资料，提炼核心结论、关键数据对比表与待核实风险点。".to_string()
+                    } else {
+                        "Synthesize the documents in this directory into key findings, a structured comparison table, and open risks.".to_string()
+                    };
+                    this.prefill_composer_draft(prompt, window, cx);
+                },
+            ));
+            cards.push(self.build_empty_context_card(
+                "ctx-card-office-table-analysis",
+                Glyph::FileSpreadsheet,
+                colors.link,
+                if is_zh {
+                    "表格数据清洗与统计测算".into()
+                } else {
+                    "Spreadsheet Analysis & Quantitative Check".into()
+                },
+                if is_zh {
+                    "使用内置 office 与 calc 工具核对 CSV / 表格指标、趋势异常与口径一致性".into()
+                } else {
+                    "Analyze CSV and tabular metrics, anomalies, and totals using built-in office and calc tools".into()
+                },
+                if is_zh { "分析表格" } else { "Analyze Data" },
+                cx,
+                |this, window, cx| {
+                    let prompt = if this.language == Language::Chinese {
+                        "请检查当前工作区内的表格数据文件，统计核心指标分布、异常值并输出汇总结论。".to_string()
+                    } else {
+                        "Inspect tabular data files in this workspace, compute key summary metrics and outliers, and present a clear breakdown.".to_string()
+                    };
+                    this.prefill_composer_draft(prompt, window, cx);
+                },
+            ));
+        }
+
         // 1. Live Dirty Diff Card
         if dirty_files > 0 {
             let title = if is_zh {

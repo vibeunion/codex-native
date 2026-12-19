@@ -314,3 +314,16 @@ pub use workspace_search::{
     scan_workspace_todos, LanguageStat, LargeFileStat, ReplaceFilePreview, ReplaceReport,
     SearchMatch, WorkspaceCodeStats, WorkspaceTodoItem, WorkspaceTodoReport,
 };
+
+pub use agent::middleware::policy::wrap_tool_approvals_with_auto_reviewer;
+pub use cnx_policy::{
+    evaluate_auto_approval_review, ApprovalsReviewerMode, AutoReviewVerdict,
+    AUTO_REVIEW_RECEIPT_BADGE,
+};
+pub use cnx_protocol::{next_numbered_fork_title, strip_fork_title_suffix, ReplyLanguage, WorkbenchMode};
+pub use cnx_providers::{build_quota_pause_schedule, parse_quota_reset_delay_secs, QuotaPauseSchedule};
+pub use cnx_tools::tools::desktop::{
+    clear_session_virtual_cursor, inspect_session_virtual_cursor, VirtualCursorState,
+};
+pub use cnx_tools::workspace_context::validate_subagent_profile_inline;
+pub use cnx_integrations::design_audit;

@@ -4,10 +4,10 @@
 //! the docked inspector (`panels::trajectory_pane`) and torn-off companion windows
 //! (`popout_window`) share it while maintaining strictly 0 intra-crate SCC cycles.
 
-use cnx_runtime::Message;
+use cnx_protocol::{Message, Role};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub(crate) enum TrajectoryRole {
+pub enum TrajectoryRole {
     System,
     User,
     Reasoning,
@@ -17,7 +17,7 @@ pub(crate) enum TrajectoryRole {
 }
 
 impl TrajectoryRole {
-    pub(crate) const ALL: [Self; 6] = [
+    pub const ALL: [Self; 6] = [
         Self::System,
         Self::User,
         Self::Reasoning,
@@ -26,7 +26,7 @@ impl TrajectoryRole {
         Self::Assistant,
     ];
 
-    pub(crate) fn filter_code(self) -> u8 {
+    pub fn filter_code(self) -> u8 {
         match self {
             Self::System => 1,
             Self::User => 2,
@@ -37,7 +37,7 @@ impl TrajectoryRole {
         }
     }
 
-    pub(crate) fn label(self, is_zh: bool) -> &'static str {
+    pub fn label(self, is_zh: bool) -> &'static str {
         match (self, is_zh) {
             (Self::System, true) => "系统",
             (Self::System, false) => "System",
@@ -54,7 +54,7 @@ impl TrajectoryRole {
         }
     }
 
-    pub(crate) fn accent_rgb(self, is_dark: bool) -> u32 {
+    pub fn accent_rgb(self, is_dark: bool) -> u32 {
         match (self, is_dark) {
             (Self::System, false) => 0x595959,
             (Self::System, true) => 0xb3b3b3,
@@ -71,13 +71,13 @@ impl TrajectoryRole {
         }
     }
 
-    pub(crate) fn surface_tint_rgba(self, is_dark: bool) -> u32 {
+    pub fn surface_tint_rgba(self, is_dark: bool) -> u32 {
         let rgb24 = self.accent_rgb(is_dark) & 0x00ff_ffff;
         let alpha = if is_dark { 0x22 } else { 0x16 };
         (rgb24 << 8) | alpha
     }
 
-    pub(crate) fn border_tint_rgba(self, is_dark: bool) -> u32 {
+    pub fn border_tint_rgba(self, is_dark: bool) -> u32 {
         let rgb24 = self.accent_rgb(is_dark) & 0x00ff_ffff;
         let alpha = if is_dark { 0x52 } else { 0x3d };
         (rgb24 << 8) | alpha
@@ -85,7 +85,7 @@ impl TrajectoryRole {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct TrajectoryEntry {
+pub struct TrajectoryEntry {
     pub key: String,
     pub step_index: usize,
     pub role: TrajectoryRole,
@@ -123,7 +123,7 @@ fn one_line_excerpt(text: &str, max_chars: usize) -> String {
     }
 }
 
-pub(crate) fn build_session_trajectory_entries(
+pub fn build_session_trajectory_entries(
     messages: &[Message],
     synthetic_system_overview: Option<(&str, usize)>,
 ) -> Vec<TrajectoryEntry> {
@@ -131,7 +131,7 @@ pub(crate) fn build_session_trajectory_entries(
     let mut step_index = 1usize;
     let mut user_turn = 0usize;
 
-    let has_explicit_system = messages.iter().any(|m| m.role == cnx_runtime::Role::System);
+    let has_explicit_system = messages.iter().any(|m| m.role == Role::System);
     if !has_explicit_system {
         if let Some((sys_summary, sys_tokens)) = synthetic_system_overview {
             if sys_tokens > 0 && !sys_summary.trim().is_empty() {
@@ -153,7 +153,7 @@ pub(crate) fn build_session_trajectory_entries(
 
     for msg in messages {
         match msg.role {
-            cnx_runtime::Role::System => {
+            Role::System => {
                 if !msg.content.trim().is_empty() {
                     out.push(TrajectoryEntry {
                         key: format!("traj-sys-{}", msg.id),
@@ -169,7 +169,7 @@ pub(crate) fn build_session_trajectory_entries(
                     step_index += 1;
                 }
             }
-            cnx_runtime::Role::User => {
+            Role::User => {
                 user_turn += 1;
                 let mut attach_notes = Vec::new();
                 if let Some(ref files) = msg.files {
@@ -205,7 +205,7 @@ pub(crate) fn build_session_trajectory_entries(
                 });
                 step_index += 1;
             }
-            cnx_runtime::Role::Assistant => {
+            Role::Assistant => {
                 if let Some(ref reasoning) = msg.reasoning {
                     if !reasoning.trim().is_empty() {
                         let dur_suffix = msg
@@ -260,7 +260,7 @@ pub(crate) fn build_session_trajectory_entries(
                     step_index += 1;
                 }
             }
-            cnx_runtime::Role::Tool => {
+            Role::Tool => {
                 if let Some(ref tr) = msg.tool_result {
                     let status_sfx = if tr.is_error { " (Error)" } else { "" };
                     out.push(TrajectoryEntry {

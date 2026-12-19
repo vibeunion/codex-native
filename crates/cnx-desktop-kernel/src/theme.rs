@@ -1,4 +1,4 @@
-pub use cnx_app::ThemePreference;
+pub use cnx_protocol::ThemePreference;
 
 /// Concentric inset margin around the main stage when a left navigation rail is visible,
 pub const WORKBENCH_STAGE_INSET_PX: f32 = if cfg!(target_os = "windows") {

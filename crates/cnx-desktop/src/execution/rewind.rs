@@ -304,6 +304,17 @@ impl PiDesktopApp {
 
         self.record_codex_thread_rollback_before_cut(user_anchor);
         let _ = self.session.fork_branch_at(user_anchor, Vec::new());
+        let surviving_ids: std::collections::HashSet<String> =
+            self.session.messages.iter().map(|m| m.id.clone()).collect();
+        if let Some(live_q) = self.follow_up_queues.get_mut(&self.session.id) {
+            live_q.retain(|item| match &item.enqueued_after_message_id {
+                Some(anchor_id) => surviving_ids.contains(anchor_id),
+                None => false,
+            });
+        }
+        if let Some(st) = self.task_states.get_mut(&self.session.id) {
+            let _ = st.prune_queued_prompts_after_rewind(&surviving_ids);
+        }
         self.clear_session_ephemeral_ui_caches();
         if !recovered_prompt.trim().is_empty() {
             self.input_state.update(cx, |inp, cx| {

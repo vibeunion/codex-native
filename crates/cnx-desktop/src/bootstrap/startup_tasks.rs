@@ -493,7 +493,8 @@ impl PiDesktopApp {
                         }
                     }
                 }
-                for server in newly_added_enabled {
+                let skip_heavy = this.overlay_ui.crash_sentinel.should_skip_heavy_startup_integrations();
+                for server in if skip_heavy { Vec::new() } else { newly_added_enabled } {
                     let mgr = this.mcp_manager.clone();
                     let srv_id = server.id.clone();
                     let cached = this.preferences.mcp_cached_tools.get(&srv_id).cloned();
@@ -701,6 +702,7 @@ impl PiDesktopApp {
             let alive = this
                 .update(cx, |this, cx| {
                     this.poll_open_file_preview_disk_changes(cx);
+                    this.check_due_quota_auto_resumes(cx);
                 })
                 .is_ok();
             if !alive {

@@ -485,37 +485,7 @@ pub(crate) struct ReviewUiState {
     pub(crate) side_pane_focus: FocusHandle,
 }
 
-pub(crate) struct TerminalUiState {
-    pub(crate) terminal_visible: bool,
-    #[allow(dead_code)]
-    pub(crate) terminal_detached: bool,
-    #[allow(dead_code)]
-    pub(crate) terminal_tools_drawer_open: bool,
-    #[allow(dead_code)]
-    pub(crate) terminal_workspaces: Vec<crate::terminal_split::TerminalWorkspaceTab>,
-    #[allow(dead_code)]
-    pub(crate) active_workspace_group_id: Option<String>,
-    #[allow(dead_code)]
-    pub(crate) next_terminal_seq: usize,
-    pub(crate) terminal_input: Entity<InputState>,
-    pub(crate) terminal_output_scroll: ScrollHandle,
-    pub(crate) pty_poll_task: Option<Task<()>>,
-    pub(crate) terminal_action_editor_open: bool,
-    pub(crate) terminal_action_label_input: Entity<InputState>,
-    pub(crate) terminal_action_cmd_input: Entity<InputState>,
-    pub(crate) terminal_search_input: Entity<InputState>,
-    pub(crate) terminal_pty_focus: FocusHandle,
-    #[allow(dead_code)]
-    pub(crate) pty_rename_input: Entity<InputState>,
-    pub(crate) terminal_broadcast_open: bool,
-    pub(crate) terminal_broadcast_input: Entity<InputState>,
-    pub(crate) pty_snippets_open: bool,
-    pub(crate) pty_snippet_store: file_browser::TerminalSnippetStore,
-    pub(crate) pty_snippet_input: Option<Entity<InputState>>,
-    pub(crate) pty_snippet_filter_input: Option<Entity<InputState>>,
-    pub(crate) terminal_pty_scroll: gpui::UniformListScrollHandle,
-    pub(crate) terminal_last_ver: std::cell::Cell<(u64, u64)>,
-}
+pub(crate) use cnx_desktop_terminal::TerminalUiState;
 
 pub(crate) struct AutomationState {
     pub(crate) automation_inbox: Vec<desktop_state::AutomationInboxItem>,
@@ -940,3 +910,31 @@ pub(crate) struct AuxUiState {
     pub(crate) stopped_extension_ids: HashSet<String>,
     pub(crate) pending_codex_rollbacks: HashMap<String, u32>,
 }
+
+macro_rules! impl_domain_state_slots {
+    ($($ty:ty => $mask:expr),+ $(,)?) => {
+        $(
+            impl cnx_desktop_kernel::StateSlot for $ty {
+                const DOMAIN_MASK: u8 = $mask;
+            }
+        )+
+    };
+}
+
+impl_domain_state_slots!(
+    GitHubState => cnx_desktop_kernel::DOMAIN_REVIEW,
+    GitToolsState => cnx_desktop_kernel::DOMAIN_REVIEW,
+    FileDevToolsState => cnx_desktop_kernel::DOMAIN_REVIEW,
+    ReviewUiState => cnx_desktop_kernel::DOMAIN_REVIEW,
+    WorkspaceOpsState => cnx_desktop_kernel::DOMAIN_REVIEW,
+    DevPreviewState => cnx_desktop_kernel::DOMAIN_REVIEW,
+    AgentConfigState => cnx_desktop_kernel::DOMAIN_SETTINGS,
+    CodexImportState => cnx_desktop_kernel::DOMAIN_SETTINGS,
+    SyncRemoteState => cnx_desktop_kernel::DOMAIN_SETTINGS,
+    McpUiState => cnx_desktop_kernel::DOMAIN_SETTINGS,
+    PolicyHooksState => cnx_desktop_kernel::DOMAIN_SETTINGS,
+    CodexEcosystemState => cnx_desktop_kernel::DOMAIN_SETTINGS,
+    SkillPromptState => cnx_desktop_kernel::DOMAIN_COMPOSER | cnx_desktop_kernel::DOMAIN_TRANSCRIPT,
+    AuxUiState => cnx_desktop_kernel::DOMAIN_COMPOSER | cnx_desktop_kernel::DOMAIN_TRANSCRIPT,
+    AutomationState => cnx_desktop_kernel::DOMAIN_SIDEBAR | cnx_desktop_kernel::DOMAIN_SETTINGS,
+);

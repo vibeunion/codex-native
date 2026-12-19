@@ -27,6 +27,35 @@ pub enum GoalVerificationStatus {
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct QuotaPauseState {
+    pub kind_label_zh: String,
+    pub kind_label_en: String,
+    pub resume_at_ms: u64,
+    pub auto_resumable: bool,
+    pub auto_resume_enabled: bool,
+    pub summary_zh: String,
+    pub summary_en: String,
+}
+
+impl QuotaPauseState {
+    pub fn remaining_secs(&self, now_ms: u64) -> u64 {
+        if self.resume_at_ms <= now_ms {
+            0
+        } else {
+            self.resume_at_ms.saturating_sub(now_ms).div_ceil(1000)
+        }
+    }
+
+    pub fn format_countdown(&self, now_ms: u64) -> String {
+        GoalState::format_duration_ms(self.remaining_secs(now_ms).saturating_mul(1000))
+    }
+
+    pub fn is_ready_to_auto_resume(&self, now_ms: u64) -> bool {
+        self.auto_resumable && self.auto_resume_enabled && self.resume_at_ms > 0 && now_ms >= self.resume_at_ms
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GoalState {
     pub objective: String,
     pub status: String,
@@ -49,7 +78,7 @@ pub struct GoalState {
 
 impl GoalState {
     pub fn is_paused(&self) -> bool {
-        self.status.eq_ignore_ascii_case("paused")
+        self.status.eq_ignore_ascii_case("paused") || self.status.eq_ignore_ascii_case("paused_quota_limit")
     }
 
     pub fn is_completed(&self) -> bool {
@@ -383,6 +412,8 @@ pub struct TaskState {
     pub verification_status: String,
     #[serde(default)]
     pub verification_summary: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quota_pause: Option<QuotaPauseState>,
 }
 impl TaskState {
     pub fn update_workflow(&mut self, snapshot: cnx_runtime::workflow::WorkflowSnapshot) {
@@ -396,6 +427,76 @@ impl TaskState {
             self.workflows.push(snapshot);
         }
     }
+
+    pub fn pause_for_quota_limit(
+        &mut self,
+        schedule: &cnx_runtime::QuotaPauseSchedule,
+        auto_resume_enabled: bool,
+        now_ms: u64,
+    ) {
+        self.queue_paused = true;
+        if let Some(goal) = self.goal.as_mut() {
+            if !goal.is_completed() && !goal.is_paused() {
+                if goal.started_at_ms > 0 {
+                    goal.accumulated_ms = goal
+                        .accumulated_ms
+                        .saturating_add(now_ms.saturating_sub(goal.started_at_ms));
+                }
+                goal.started_at_ms = 0;
+            }
+            if !goal.is_completed() {
+                goal.status = "paused_quota_limit".into();
+            }
+        }
+        self.quota_pause = Some(QuotaPauseState {
+            kind_label_zh: schedule.kind.label_zh().to_string(),
+            kind_label_en: schedule.kind.label_en().to_string(),
+            resume_at_ms: schedule.resume_at_epoch_ms,
+            auto_resumable: schedule.auto_resumable,
+            auto_resume_enabled: schedule.auto_resumable && auto_resume_enabled,
+            summary_zh: schedule.summary_zh.clone(),
+            summary_en: schedule.summary_en.clone(),
+        });
+    }
+
+    pub fn should_auto_resume_quota_pause(&self, now_ms: u64) -> bool {
+        self.quota_pause
+            .as_ref()
+            .is_some_and(|qp| qp.is_ready_to_auto_resume(now_ms))
+    }
+
+    pub fn clear_quota_pause_and_resume(&mut self, now_ms: u64) -> bool {
+        if self.quota_pause.take().is_none() {
+            return false;
+        }
+        self.error = None;
+        self.queue_paused = false;
+        if let Some(goal) = self.goal.as_mut() {
+            if goal.status.eq_ignore_ascii_case("paused_quota_limit") {
+                goal.status = "running".into();
+                goal.started_at_ms = now_ms;
+            }
+        }
+        true
+    }
+
+    /// Prunes queued follow-up prompts whose `enqueued_after_message_id` anchor was removed by a rewind,
+    /// or clears all stale queued prompts if no anchor IDs remain valid after a branch rewind.
+    pub fn prune_queued_prompts_after_rewind(
+        &mut self,
+        surviving_message_ids: &std::collections::HashSet<String>,
+    ) -> usize {
+        let before = self.queued_prompts.len() + self.queue.len();
+        self.queued_prompts.retain(|item| match &item.enqueued_after_message_id {
+            Some(anchor_id) => surviving_message_ids.contains(anchor_id),
+            None => false,
+        });
+        let legacy_dropped = self.queue.len();
+        self.queue.clear();
+        let after = self.queued_prompts.len();
+        before.saturating_sub(after).max(legacy_dropped)
+    }
+
     pub fn begin(&mut self) {
         self.error = None;
         if self.queue.is_empty() {
@@ -581,6 +682,8 @@ pub struct QueuedPromptItem {
     pub files: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub images: Vec<cnx_runtime::ImageAttachment>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub enqueued_after_message_id: Option<String>,
 }
 
 impl QueuedPromptItem {

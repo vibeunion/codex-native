@@ -71,6 +71,9 @@ pub struct Session {
     /// Optional monorepo sub-package relative directory focus scope (e.g. `"crates/cnx-app"`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub package_scope: Option<String>,
+    /// Optional per-thread approvals reviewer override (`"user"` | `"auto_review"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub approvals_reviewer_override: Option<String>,
 }
 
 impl Default for Session {
@@ -113,6 +116,7 @@ impl Session {
             sandbox_mode_override: None,
             policy_profile_override: None,
             package_scope: None,
+            approvals_reviewer_override: None,
         }
     }
 
@@ -902,8 +906,80 @@ fn message_from_codex_value(value: &Value) -> Option<Message> {
     }
 }
 
+
+/// Strips trailing ` (Fork)`, ` (Fork #N)`, or localized fork suffixes from a session title.
+pub fn strip_fork_title_suffix(title: &str) -> &str {
+    let mut cur = title.trim_end();
+    loop {
+        if let Some(base) = cur.strip_suffix(" (Fork)").or_else(|| cur.strip_suffix(" (分支)")) {
+            cur = base.trim_end();
+            continue;
+        }
+        if let Some(open_idx) = cur.rfind(" (Fork #").or_else(|| cur.rfind(" (分支 #")) {
+            if let Some(rest) = cur[open_idx..].strip_suffix(')') {
+                let num_part = rest
+                    .trim_start_matches(" (Fork #")
+                    .trim_start_matches(" (分支 #");
+                if !num_part.is_empty() && num_part.chars().all(|c| c.is_ascii_digit()) {
+                    cur = cur[..open_idx].trim_end();
+                    continue;
+                }
+            }
+        }
+        break;
+    }
+    if cur.is_empty() {
+        title.trim()
+    } else {
+        cur
+    }
+}
+
+/// Computes an auto-numbered fork title (`Base (Fork)`, `Base (Fork #2)`, `Base (Fork #3)`)
+/// that never produces nested `(Fork) (Fork)` suffixes or collides with existing sibling forks.
+pub fn next_numbered_fork_title(
+    source_title: &str,
+    existing_titles: &[&str],
+    is_chinese: bool,
+) -> String {
+    let base = strip_fork_title_suffix(source_title);
+    let first_candidate = if is_chinese {
+        format!("{base} (分支)")
+    } else {
+        format!("{base} (Fork)")
+    };
+    let exists = |cand: &str| existing_titles.iter().any(|t| t.trim() == cand);
+    if !exists(&first_candidate) {
+        return first_candidate;
+    }
+    let mut n = 2usize;
+    loop {
+        let cand = if is_chinese {
+            format!("{base} (分支 #{n})")
+        } else {
+            format!("{base} (Fork #{n})")
+        };
+        if !exists(&cand) {
+            return cand;
+        }
+        n += 1;
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn next_numbered_fork_title_increments_cleanly_without_nesting() {
+        let t1 = super::next_numbered_fork_title("Refactor router", &["Refactor router"], false);
+        assert_eq!(t1, "Refactor router (Fork)");
+        let t2 = super::next_numbered_fork_title(&t1, &["Refactor router", &t1], false);
+        assert_eq!(t2, "Refactor router (Fork #2)");
+        let t3 = super::next_numbered_fork_title(&t2, &["Refactor router", &t1, &t2], false);
+        assert_eq!(t3, "Refactor router (Fork #3)");
+        let zh1 = super::next_numbered_fork_title("重构网关 (分支)", &["重构网关 (分支)"], true);
+        assert_eq!(zh1, "重构网关 (分支 #2)");
+    }
+
     use super::*;
 
     #[test]

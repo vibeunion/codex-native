@@ -12,6 +12,8 @@ members = [
     "crates/cnx-harness",
     "crates/cnx-app",
     "crates/cnx-cli",
+    "crates/cnx-desktop-kernel",
+    "crates/cnx-desktop-terminal",
     "crates/cnx-desktop",
     "crates/cnx-sandboxd",
     "crates/cnx-relayd",

@@ -179,6 +179,140 @@ pub fn classify_provider_quota_error(raw: &str) -> Option<ProviderQuotaDiagnosis
     })
 }
 
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct QuotaPauseSchedule {
+    pub kind: ProviderQuotaLimitKind,
+    pub delay_secs: u64,
+    pub resume_at_epoch_ms: u64,
+    pub auto_resumable: bool,
+    pub summary_zh: String,
+    pub summary_en: String,
+}
+
+/// Parses an explicit reset delay in seconds from upstream rate-limit error messages or JSON payloads
+/// (such as `Retry-After: 90`, `resets in 42m 10s`, `2h 15m`, or `resets_in_seconds`).
+pub fn parse_quota_reset_delay_secs(raw: &str) -> Option<u64> {
+    if let Ok(val) = serde_json::from_str::<serde_json::Value>(raw) {
+        let err_obj = val.get("error").unwrap_or(&val);
+        if let Some(secs) = err_obj
+            .get("resets_in_seconds")
+            .or_else(|| err_obj.get("retry_after_seconds"))
+            .or_else(|| err_obj.get("retry_after"))
+            .and_then(|v| v.as_u64())
+        {
+            if secs > 0 {
+                return Some(secs);
+            }
+        }
+    }
+    let lower = raw.to_ascii_lowercase();
+    for hdr in ["retry-after:", "retry_after:", "x-ratelimit-reset-requests:", "x-ratelimit-reset:"] {
+        if let Some(pos) = lower.find(hdr) {
+            let after = lower[pos + hdr.len()..].trim_start();
+            let digits: String = after.chars().take_while(|c| c.is_ascii_digit()).collect();
+            if let Ok(v) = digits.parse::<u64>() {
+                if v > 0 && v <= 7 * 86_400 {
+                    return Some(v);
+                }
+            }
+        }
+    }
+    if let Some(hint) = extract_reset_hint(raw) {
+        if let Some(secs) = parse_human_duration_secs(&hint) {
+            if secs > 0 {
+                return Some(secs);
+            }
+        }
+    }
+    None
+}
+
+fn parse_human_duration_secs(hint: &str) -> Option<u64> {
+    let lower = hint.trim().to_ascii_lowercase();
+    if let Ok(plain) = lower.parse::<u64>() {
+        return (plain > 0).then_some(plain);
+    }
+    let mut total = 0u64;
+    let mut matched = false;
+    let mut cur_num = String::new();
+    let mut chars = lower.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch.is_ascii_digit() {
+            cur_num.push(ch);
+            continue;
+        }
+        if ch.is_whitespace() {
+            continue;
+        }
+        if !cur_num.is_empty() {
+            let val = cur_num.parse::<u64>().ok()?;
+            cur_num.clear();
+            match ch {
+                'h' => {
+                    while chars.peek().is_some_and(|c| c.is_ascii_alphabetic()) {
+                        chars.next();
+                    }
+                    total = total.saturating_add(val.saturating_mul(3600));
+                    matched = true;
+                }
+                'm' => {
+                    if chars.peek() == Some(&'s') {
+                        chars.next();
+                        total = total.saturating_add((val / 1000).max(1));
+                    } else {
+                        while chars.peek().is_some_and(|c| c.is_ascii_alphabetic()) {
+                            chars.next();
+                        }
+                        total = total.saturating_add(val.saturating_mul(60));
+                    }
+                    matched = true;
+                }
+                's' => {
+                    while chars.peek().is_some_and(|c| c.is_ascii_alphabetic()) {
+                        chars.next();
+                    }
+                    total = total.saturating_add(val);
+                    matched = true;
+                }
+                _ => {}
+            }
+        }
+    }
+    (matched && total > 0).then_some(total)
+}
+
+/// Builds a structured pause & auto-resume schedule when a provider error hits a quota or rate window.
+pub fn build_quota_pause_schedule(raw: &str, now_epoch_ms: u64) -> Option<QuotaPauseSchedule> {
+    let diag = classify_provider_quota_error(raw)?;
+    let auto_resumable = diag.kind != ProviderQuotaLimitKind::MonthlyOrgSpendCap;
+    let default_delay = match diag.kind {
+        ProviderQuotaLimitKind::RequestsPerMinute | ProviderQuotaLimitKind::TokensPerMinute => 60,
+        ProviderQuotaLimitKind::FiveHourWindow => 1800,
+        ProviderQuotaLimitKind::WeeklyAllowance => 3600,
+        ProviderQuotaLimitKind::MonthlyOrgSpendCap => 0,
+        ProviderQuotaLimitKind::GenericQuotaOrRate => 90,
+    };
+    let delay_secs = if auto_resumable {
+        parse_quota_reset_delay_secs(raw).unwrap_or(default_delay).clamp(5, 7 * 86_400)
+    } else {
+        0
+    };
+    let resume_at_epoch_ms = if auto_resumable {
+        now_epoch_ms.saturating_add(delay_secs.saturating_mul(1000))
+    } else {
+        0
+    };
+    Some(QuotaPauseSchedule {
+        kind: diag.kind,
+        delay_secs,
+        resume_at_epoch_ms,
+        auto_resumable,
+        summary_zh: diag.summary_zh,
+        summary_en: diag.summary_en,
+    })
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct OtlpTurnSpan {
     pub session_id: String,

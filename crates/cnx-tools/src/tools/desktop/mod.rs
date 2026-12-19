@@ -795,30 +795,78 @@ pub fn format_compact_ui_tree(nodes: &[UiNode]) -> String {
     lines.join("\n")
 }
 
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct VirtualCursorState {
+    pub session_id: String,
+    pub x: f64,
+    pub y: f64,
+    pub last_button: MouseButton,
+    pub target_app: Option<String>,
+    pub background: bool,
+    pub updated_at_ms: u64,
+}
+
 #[derive(Default)]
 struct DesktopStateCache {
     last_nodes: HashMap<String, UiNode>,
     last_app: Option<String>,
     last_transform: Option<ScreenshotTransform>,
+    virtual_cursor: Option<VirtualCursorState>,
 }
 
-fn shared_desktop_state() -> Arc<Mutex<DesktopStateCache>> {
-    static STATE: OnceLock<Arc<Mutex<DesktopStateCache>>> = OnceLock::new();
-    Arc::clone(STATE.get_or_init(|| Arc::new(Mutex::new(DesktopStateCache::default()))))
+fn session_desktop_state_registry() -> &'static Mutex<HashMap<String, Arc<Mutex<DesktopStateCache>>>> {
+    static REGISTRY: OnceLock<Mutex<HashMap<String, Arc<Mutex<DesktopStateCache>>>>> = OnceLock::new();
+    REGISTRY.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn shared_desktop_state_for_session(session_id: &str) -> Arc<Mutex<DesktopStateCache>> {
+    let key = if session_id.trim().is_empty() {
+        "default"
+    } else {
+        session_id.trim()
+    };
+    let mut map = session_desktop_state_registry()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    Arc::clone(
+        map.entry(key.to_string())
+            .or_insert_with(|| Arc::new(Mutex::new(DesktopStateCache::default()))),
+    )
+}
+
+pub fn inspect_session_virtual_cursor(session_id: &str) -> Option<VirtualCursorState> {
+    let state = shared_desktop_state_for_session(session_id);
+    let guard = state.lock().unwrap_or_else(|e| e.into_inner());
+    guard.virtual_cursor.clone()
+}
+
+pub fn clear_session_virtual_cursor(session_id: &str) {
+    let mut map = session_desktop_state_registry()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    map.remove(session_id.trim());
 }
 
 pub struct DesktopTool {
     workspace_dir: PathBuf,
+    session_id: String,
     backend: Arc<dyn DesktopBackend>,
     state: Arc<Mutex<DesktopStateCache>>,
 }
 
 impl DesktopTool {
     pub fn new(workspace_dir: impl Into<PathBuf>) -> Self {
+        Self::for_session(workspace_dir, "default")
+    }
+
+    pub fn for_session(workspace_dir: impl Into<PathBuf>, session_id: impl Into<String>) -> Self {
+        let sid = session_id.into();
+        let state = shared_desktop_state_for_session(&sid);
         Self {
             workspace_dir: workspace_dir.into(),
+            session_id: sid,
             backend: default_backend(),
-            state: shared_desktop_state(),
+            state,
         }
     }
 
@@ -828,9 +876,44 @@ impl DesktopTool {
     ) -> Self {
         Self {
             workspace_dir: workspace_dir.into(),
+            session_id: "isolated".into(),
             backend,
             state: Arc::new(Mutex::new(DesktopStateCache::default())),
         }
+    }
+
+    pub fn record_virtual_cursor(
+        &self,
+        override_session: Option<&str>,
+        x: f64,
+        y: f64,
+        button: MouseButton,
+        target_app: Option<String>,
+        background: bool,
+    ) {
+        let sid = override_session
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(&self.session_id);
+        let state_arc = if sid == self.session_id {
+            Arc::clone(&self.state)
+        } else {
+            shared_desktop_state_for_session(sid)
+        };
+        let now_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_millis() as u64;
+        let mut guard = state_arc.lock().unwrap_or_else(|e| e.into_inner());
+        guard.virtual_cursor = Some(VirtualCursorState {
+            session_id: sid.to_string(),
+            x,
+            y,
+            last_button: button,
+            target_app,
+            background,
+            updated_at_ms: now_ms,
+        });
     }
 
     fn cache_nodes(&self, nodes: &[UiNode], app: Option<&str>) {
@@ -1191,6 +1274,7 @@ impl Tool for DesktopTool {
                         "type_text",
                         "hotkey",
                         "wait_for",
+                        "virtual_cursor",
                         "batch"
                     ],
                     "description": "Desktop automation action to run"
@@ -1849,6 +1933,14 @@ impl DesktopTool {
                     .await?;
                 self.check_target_safety(app.as_deref(), Some((x, y)), allow_self)
                     .await?;
+                self.record_virtual_cursor(
+                    arguments.get("session_id").and_then(Value::as_str),
+                    x,
+                    y,
+                    MouseButton::Left,
+                    app.clone(),
+                    background,
+                );
                 let button = match arguments
                     .get("button")
                     .and_then(Value::as_str)

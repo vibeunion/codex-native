@@ -288,6 +288,18 @@ pub struct Preferences {
     pub bg_automation_daemon_enabled: bool,
     #[serde(default)]
     pub im_bots: cnx_runtime::im_bot::ImBotGatewayConfig,
+    #[serde(default = "default_true")]
+    pub auto_resume_on_quota_reset: bool,
+    #[serde(default)]
+    pub approvals_reviewer: cnx_runtime::ApprovalsReviewerMode,
+    #[serde(default)]
+    pub workbench_mode: cnx_runtime::WorkbenchMode,
+    #[serde(default)]
+    pub reply_language: cnx_runtime::ReplyLanguage,
+    #[serde(default)]
+    pub install_updates_on_quit: bool,
+    #[serde(default)]
+    pub background_close_notice_shown: bool,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -927,6 +939,12 @@ impl Default for Preferences {
             settings_expert_mode: false,
             bg_automation_daemon_enabled: false,
             im_bots: cnx_runtime::im_bot::ImBotGatewayConfig::default(),
+            auto_resume_on_quota_reset: true,
+            approvals_reviewer: cnx_runtime::ApprovalsReviewerMode::User,
+            workbench_mode: cnx_runtime::WorkbenchMode::Coding,
+            reply_language: cnx_runtime::ReplyLanguage::FollowUi,
+            install_updates_on_quit: false,
+            background_close_notice_shown: false,
         }
     }
 }

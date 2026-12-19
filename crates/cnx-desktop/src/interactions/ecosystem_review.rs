@@ -3196,10 +3196,17 @@ impl PiDesktopApp {
     ) -> Session {
         let _ = cx;
         let mut forked = source.fork(new_id.to_string(), self.session.engine);
-        let suffix = self.tr(" (分支)", " (Fork)");
-        if !forked.title.ends_with(suffix) {
-            forked.title = format!("{}{suffix}", forked.title);
-        }
+        let existing_titles: Vec<&str> = self
+            .conversations
+            .iter()
+            .map(|c| c.title.as_str())
+            .chain(std::iter::once(self.session.title.as_str()))
+            .collect();
+        forked.title = cnx_runtime::next_numbered_fork_title(
+            &source.title,
+            &existing_titles,
+            self.language == Language::Chinese,
+        );
         #[cfg(feature = "codex-harness")]
         if let (Some(src_tid), Some(bin)) = (
             source
@@ -3369,4 +3376,311 @@ impl PiDesktopApp {
         })
         .detach();
     }
+
+    pub(crate) fn set_workbench_mode_action(
+        &mut self,
+        mode: cnx_runtime::WorkbenchMode,
+        cx: &mut Context<Self>,
+    ) {
+        self.preferences.workbench_mode = mode;
+        if mode == cnx_runtime::WorkbenchMode::OfficeResearch {
+            self.overlay_ui.right_panel_tab = RightPanelTab::Files;
+            self.review_ui.review_action_notice.clear();
+        }
+        self.persist_active_session();
+        let lbl = if self.language == Language::Chinese {
+            mode.label_zh()
+        } else {
+            mode.label_en()
+        };
+        self.status_message = if self.language == Language::Chinese {
+            format!("已切换工作台模式：{lbl}")
+        } else {
+            format!("Switched workbench mode: {lbl}")
+        };
+        cx.notify();
+    }
+
+    pub(crate) fn set_reply_language_action(
+        &mut self,
+        lang: cnx_runtime::ReplyLanguage,
+        cx: &mut Context<Self>,
+    ) {
+        self.preferences.reply_language = lang;
+        self.persist_active_session();
+        let lbl = if self.language == Language::Chinese {
+            lang.label_zh()
+        } else {
+            lang.label_en()
+        };
+        self.status_message = if self.language == Language::Chinese {
+            format!("已设置代理回复语言：{lbl}")
+        } else {
+            format!("Set assistant reply language: {lbl}")
+        };
+        cx.notify();
+    }
+
+    pub(crate) fn set_session_approvals_reviewer_action(
+        &mut self,
+        mode: Option<cnx_runtime::ApprovalsReviewerMode>,
+        cx: &mut Context<Self>,
+    ) {
+        self.session.approvals_reviewer_override = mode.map(|m| m.as_slug().to_string());
+        if let Some(m) = mode {
+            self.preferences.approvals_reviewer = m;
+        }
+        self.persist_active_session();
+        let eff = mode.unwrap_or(self.preferences.approvals_reviewer);
+        let lbl = if self.language == Language::Chinese {
+            eff.label_zh()
+        } else {
+            eff.label_en()
+        };
+        self.status_message = if self.language == Language::Chinese {
+            format!("审批复核策略已更新：{lbl}")
+        } else {
+            format!("Approvals reviewer updated: {lbl}")
+        };
+        self.notify_composer(cx);
+        cx.notify();
+    }
+
+    pub(crate) fn toggle_quota_auto_resume_action(
+        &mut self,
+        session_id: &str,
+        cx: &mut Context<Self>,
+    ) {
+        let mut next_val = self.preferences.auto_resume_on_quota_reset;
+        if let Some(qp) = self
+            .task_states
+            .get_mut(session_id)
+            .and_then(|st| st.quota_pause.as_mut())
+        {
+            if qp.auto_resumable {
+                qp.auto_resume_enabled = !qp.auto_resume_enabled;
+                next_val = qp.auto_resume_enabled;
+            }
+        }
+        self.preferences.auto_resume_on_quota_reset = next_val;
+        self.persist_active_session();
+        self.notify_composer(cx);
+        cx.notify();
+    }
+
+    pub(crate) fn dismiss_quota_pause_card_action(
+        &mut self,
+        session_id: &str,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(st) = self.task_states.get_mut(session_id) {
+            st.quota_pause = None;
+        }
+        self.persist_active_session();
+        self.notify_composer(cx);
+        cx.notify();
+    }
+
+    pub(crate) fn resume_quota_paused_session_now_action(
+        &mut self,
+        session_id: &str,
+        cx: &mut Context<Self>,
+    ) {
+        let now_ms = desktop_state::now().saturating_mul(1000);
+        let cleared = self
+            .task_states
+            .get_mut(session_id)
+            .is_some_and(|st| st.clear_quota_pause_and_resume(now_ms));
+        if !cleared {
+            return;
+        }
+        if self.session.id == session_id {
+            self.run_error = None;
+        }
+        if !self.is_session_executing(session_id) {
+            let has_queued = self
+                .follow_up_queues
+                .get(session_id)
+                .is_some_and(|q| !q.is_empty());
+            if has_queued {
+                self.drain_next_queued_prompt(session_id, cx);
+            } else if self.session.id == session_id {
+                let objective = self
+                    .task_states
+                    .get(session_id)
+                    .and_then(|st| st.goal.as_ref())
+                    .map(|g| g.objective.clone());
+                if let Some(obj) = objective.filter(|s| !s.trim().is_empty()) {
+                    self.submit_prompt(
+                        format!("Quota window reset; resume active objective from the latest checkpoint: {obj}"),
+                        cx,
+                    );
+                }
+            }
+        }
+        self.persist_active_session();
+        self.notify_composer(cx);
+        cx.notify();
+    }
+
+    pub(crate) fn check_due_quota_auto_resumes(&mut self, cx: &mut Context<Self>) {
+        let now_ms = desktop_state::now().saturating_mul(1000);
+        let due_ids: Vec<String> = self
+            .task_states
+            .iter()
+            .filter_map(|(sid, st)| st.should_auto_resume_quota_pause(now_ms).then(|| sid.clone()))
+            .collect();
+        for sid in due_ids {
+            self.resume_quota_paused_session_now_action(&sid, cx);
+        }
+    }
+
+    pub(crate) fn run_workspace_design_audit_action(
+        &mut self,
+        auto_fix: bool,
+        window: Option<&mut Window>,
+        cx: &mut Context<Self>,
+    ) {
+        let ws = self.active_workspace_dir();
+        let mut target_files = self.review.files.clone();
+        if target_files.is_empty() {
+            if let Some(sel) = self.review.selected.clone() {
+                target_files.push(sel);
+            }
+        }
+        let report =
+            cnx_runtime::design_audit::audit_workspace_design_system(&ws, &target_files, &[]);
+        let count = report.findings.len();
+        let fix_prompt = cnx_runtime::design_audit::build_design_fix_prompt(&report);
+        self.overlay_ui.last_design_audit = Some(report);
+        if auto_fix && count > 0 {
+            if let Some(win) = window {
+                self.input_state.update(cx, |inp, cx| {
+                    inp.set_value(fix_prompt.clone(), win, cx);
+                    inp.focus(win, cx);
+                });
+            }
+            self.draft_state
+                .drafts
+                .insert(self.session.id.clone(), fix_prompt);
+        }
+        self.status_message = if self.language == Language::Chinese {
+            format!("设计规范与无障碍巡检完成：发现 {count} 项问题")
+        } else {
+            format!("Design-system & a11y audit finished: {count} finding(s)")
+        };
+        self.notify_composer(cx);
+        cx.notify();
+    }
+
+    pub(crate) fn attach_external_file_to_active_session(
+        &mut self,
+        raw_path: &str,
+        cx: &mut Context<Self>,
+    ) -> Result<String, String> {
+        use base64::{engine::general_purpose::STANDARD as BASE64, Engine as _};
+        let p = PathBuf::from(raw_path.trim());
+        if !p.is_file() {
+            return Err(format!("File does not exist: {}", p.display()));
+        }
+        let ext = p
+            .extension()
+            .and_then(|e| e.to_str())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        let is_image = matches!(ext.as_str(), "png" | "jpg" | "jpeg" | "webp" | "gif");
+        let sid = self.session.id.clone();
+        if is_image {
+            let bytes = std::fs::read(&p).map_err(|e| format!("Failed reading image: {e}"))?;
+            if bytes.len() > 20 * 1024 * 1024 {
+                return Err("Image attachment exceeds 20 MiB limit".into());
+            }
+            let mime = match ext.as_str() {
+                "png" => "image/png",
+                "webp" => "image/webp",
+                "gif" => "image/gif",
+                _ => "image/jpeg",
+            }
+            .to_string();
+            let (w, h) = cnx_runtime::tools::desktop::parse_png_dimensions(&bytes);
+            self.draft_state
+                .draft_images
+                .entry(sid)
+                .or_default()
+                .push(cnx_runtime::ImageAttachment {
+                    mime_type: mime,
+                    data_base64: BASE64.encode(&bytes),
+                    width: w,
+                    height: h,
+                });
+            self.persist_active_session();
+            self.status_message = if self.language == Language::Chinese {
+                format!("已将图片附加到当前会话：{}", p.display())
+            } else {
+                format!("Attached image to active session: {}", p.display())
+            };
+            self.notify_composer(cx);
+            cx.notify();
+            return Ok("image".into());
+        }
+
+        let ws = self.active_workspace_dir();
+        let display_ref = if let Ok(rel) = p.strip_prefix(&ws) {
+            rel.to_string_lossy().replace('\\', "/")
+        } else {
+            p.to_string_lossy().to_string()
+        };
+        let list = self.draft_state.draft_files.entry(sid).or_default();
+        if !list.contains(&display_ref) {
+            list.push(display_ref.clone());
+        }
+        self.persist_active_session();
+        self.status_message = if self.language == Language::Chinese {
+            format!("已通过系统打开方式附加文件：{display_ref}")
+        } else {
+            format!("Attached file to active session: {display_ref}")
+        };
+        self.notify_composer(cx);
+        cx.notify();
+        Ok("file".into())
+    }
+
+    pub(crate) fn enter_crash_safe_mode_action(&mut self, cx: &mut Context<Self>) {
+        self.overlay_ui.crash_sentinel =
+            cnx_app::crash_sentinel::enter_safe_mode_in_root(&desktop_state::state_root());
+        self.status_message = self
+            .tr(
+                "已进入安全恢复模式（已暂停重型外部 MCP 自启与非信任工作区钩子）",
+                "Safe Mode active (external MCP auto-start and untrusted hooks paused)",
+            )
+            .into();
+        self.notify_composer(cx);
+        cx.notify();
+    }
+
+    pub(crate) fn dismiss_crash_safe_mode_banner_action(&mut self, cx: &mut Context<Self>) {
+        self.overlay_ui.crash_sentinel =
+            cnx_app::crash_sentinel::acknowledge_safe_mode_recovery_in_root(
+                &desktop_state::state_root(),
+            );
+        self.notify_composer(cx);
+        cx.notify();
+    }
+
+    pub(crate) fn bulk_cleanup_projects_action(
+        &mut self,
+        paths: Vec<PathBuf>,
+        opts: desktop_state::BulkProjectCleanupOptions,
+        cx: &mut Context<Self>,
+    ) -> anyhow::Result<desktop_state::BulkProjectCleanupReport> {
+        let report = desktop_state::cleanup_projects_data_in_root(
+            &desktop_state::state_root(),
+            &paths,
+            opts,
+        )?;
+        cx.emit(projects::ProjectEvent::RefreshTree);
+        cx.notify();
+        Ok(report)
+    }
+
 }

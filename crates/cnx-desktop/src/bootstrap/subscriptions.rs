@@ -417,6 +417,10 @@ impl PiDesktopApp {
                 this.input_state.read(cx).value().to_string(),
             );
             this.persist_active_session_sync();
+            let _ = cnx_app::crash_sentinel::mark_clean_shutdown_in_root(
+                &desktop_state::state_root(),
+                desktop_state::now(),
+            );
             async {}
         }));
         subscriptions.push(cx.on_release(|this, cx| {
@@ -425,6 +429,10 @@ impl PiDesktopApp {
                 this.input_state.read(cx).value().to_string(),
             );
             this.persist_active_session_sync();
+            let _ = cnx_app::crash_sentinel::mark_clean_shutdown_in_root(
+                &desktop_state::state_root(),
+                desktop_state::now(),
+            );
         }));
         subscriptions.push(cx.on_focus_lost(window, |this, window, cx| {
             this.scroll_ui.root_focus.focus(window, cx);

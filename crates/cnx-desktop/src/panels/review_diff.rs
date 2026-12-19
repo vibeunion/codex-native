@@ -669,7 +669,7 @@ impl PiDesktopApp {
                                 if let Some(line_comments) = comments_by_line.get(&lnum) {
                                     for comment in line_comments {
                                         built_rows.push(FlatReviewRow::Comment {
-                                            comment: Box::new((*comment).clone()),
+                                            comment: (*comment).clone(),
                                         });
                                     }
                                 }
@@ -689,7 +689,7 @@ impl PiDesktopApp {
                             if let Some(line_comments) = comments_by_line.get(&line_num) {
                                 for comment in line_comments {
                                     built_rows.push(FlatReviewRow::Comment {
-                                        comment: Box::new((*comment).clone()),
+                                        comment: (*comment).clone(),
                                     });
                                 }
                             }
@@ -908,7 +908,9 @@ impl PiDesktopApp {
                                             )
                                             .when(mode == review::ReviewMode::Staged, |row| {
                                                 let app_u = app_unstage.clone();
+                                                let app_ds = app_discard.clone();
                                                 let u_lbl = unstage_lbl.clone();
+                                                let ds_lbl = discard_lbl.clone();
                                                 row.child(
                                                     Button::new(format!("hunk-unstage-{hidx}"))
                                                         .ghost()
@@ -921,6 +923,22 @@ impl PiDesktopApp {
                                                             app_u.update(cx, |this, cx| {
                                                                 this.apply_review_hunk(
                                                                     hidx, true, true, cx,
+                                                                );
+                                                            });
+                                                        }),
+                                                )
+                                                .child(
+                                                    Button::new(format!("hunk-discard-staged-{hidx}"))
+                                                        .ghost()
+                                                        .small()
+                                                        .h(px(20.))
+                                                        .px(px(6.))
+                                                        .disabled(busy)
+                                                        .child(ds_lbl)
+                                                        .on_click(move |_, _, cx| {
+                                                            app_ds.update(cx, |this, cx| {
+                                                                this.discard_staged_review_hunk(
+                                                                    hidx, cx,
                                                                 );
                                                             });
                                                         }),

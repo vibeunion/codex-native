@@ -2,6 +2,7 @@
 compile_error!("Enable at least one runtime feature: codex-harness or cnx-native");
 
 pub mod audit_log;
+pub mod auto_reviewer;
 pub mod codex_rules;
 pub mod deployment;
 pub mod dlp;
@@ -49,4 +50,8 @@ pub use runtime::{
     assess_tool_approval_risk, evaluate_tool_policy, evaluate_tool_policy_with_rules,
     ApprovalRiskAssessment, ApprovalRiskLevel, ApprovalRule, ApprovalRuleAction, ApprovalRuleScope,
     ApprovalRuleSource, PolicyProfile, RuntimeCapabilities, ToolPolicyVerdict,
+};
+pub use auto_reviewer::{
+    evaluate_auto_approval_review, ApprovalsReviewerMode, AutoReviewVerdict,
+    AUTO_REVIEW_RECEIPT_BADGE,
 };

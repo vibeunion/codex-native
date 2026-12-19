@@ -1,20 +1,23 @@
-//!
-//! Models each top-level terminal workspace tab as a recursive binary split tree
-//! (`TerminalSplitNode`) supporting arbitrary nested horizontal (`⌘D`, left/right) and
-//! vertical (`⇧⌘D`, top/bottom) splits, per-pane GPUI `FocusHandle` & `UniformListScrollHandle`,
-//! real-time pixel-measured `(rows, cols)` `TIOCSWINSZ` resize deduplication, and `4px`
-//! draggable split ratios.
+//! Recursive binary split tree (`TerminalSplitNode`) for terminal workspace tabs,
+//! supporting nested horizontal (`⌘D`, left/right) and vertical (`⇧⌘D`, top/bottom) splits,
+//! per-pane GPUI `FocusHandle` and `UniformListScrollHandle`, pixel-measured `(rows, cols)`
+//! `TIOCSWINSZ` resize deduplication, and `4px` draggable split ratios.
 
-#![allow(dead_code)]
-
-use gpui_kit::gpui::{FocusHandle, UniformListScrollHandle};
+use gpui_kit::gpui::{px, FocusHandle, Pixels, UniformListScrollHandle};
 use std::cell::Cell;
 use std::collections::HashSet;
 use std::rc::Rc;
 
+pub const DEFAULT_TERMINAL_HEIGHT_PX: u16 = 240;
+
+pub fn effective_terminal_drawer_height(viewport_height: Pixels, pref_px: u16) -> Pixels {
+    let max_px = (f32::from(viewport_height) * 0.65).max(160.0);
+    px(f32::from(pref_px).clamp(160.0, max_px))
+}
+
 /// Direction along which two child terminal panes are arranged.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum SplitAxis {
+pub enum SplitAxis {
     /// Side-by-side (`h_flex`: `first` on left, `second` on right).
     Horizontal,
     /// Stacked (`v_flex`: `first` on top, `second` on bottom).
@@ -23,43 +26,43 @@ pub(crate) enum SplitAxis {
 
 /// Per-pane GPUI interactive runtime state (scroll handle, keyboard focus, and resize watermark).
 #[derive(Clone)]
-pub(crate) struct TerminalPaneRuntime {
-    pub(crate) pane_id: String,
-    pub(crate) pty_tab_id: String,
-    pub(crate) focus: Option<FocusHandle>,
-    pub(crate) scroll: UniformListScrollHandle,
-    pub(crate) last_ver: Rc<Cell<(u64, u64)>>,
-    pub(crate) last_dims: Rc<Cell<(u16, u16)>>,
+pub struct TerminalPaneRuntime {
+    pub pane_id: String,
+    pub pty_tab_id: String,
+    pub focus: Option<FocusHandle>,
+    pub scroll: UniformListScrollHandle,
+    pub last_ver: Rc<Cell<(u64, u64)>>,
+    pub last_dims: Rc<Cell<(u16, u16)>>,
 }
 
 impl TerminalPaneRuntime {
-    pub(crate) fn new(pane_id: String, pty_tab_id: String, focus: FocusHandle) -> Self {
+    pub fn new(pane_id: String, pty_tab_id: String, focus: FocusHandle) -> Self {
+        Self::with_optional_focus(pane_id, pty_tab_id, Some(focus))
+    }
+
+    pub fn with_optional_focus(
+        pane_id: String,
+        pty_tab_id: String,
+        focus: Option<FocusHandle>,
+    ) -> Self {
         Self {
             pane_id,
             pty_tab_id,
-            focus: Some(focus),
+            focus,
             scroll: UniformListScrollHandle::new(),
             last_ver: Rc::new(Cell::new((0, 0))),
             last_dims: Rc::new(Cell::new((0, 0))),
         }
     }
 
-    #[cfg(test)]
-    pub(crate) fn new_headless(pane_id: String, pty_tab_id: String) -> Self {
-        Self {
-            pane_id,
-            pty_tab_id,
-            focus: None,
-            scroll: UniformListScrollHandle::new(),
-            last_ver: Rc::new(Cell::new((0, 0))),
-            last_dims: Rc::new(Cell::new((0, 0))),
-        }
+    pub fn new_headless(pane_id: String, pty_tab_id: String) -> Self {
+        Self::with_optional_focus(pane_id, pty_tab_id, None)
     }
 }
 
 /// Recursive pure-GPUI binary split tree for terminal panes inside a terminal workspace tab.
 #[derive(Clone)]
-pub(crate) enum TerminalSplitNode {
+pub enum TerminalSplitNode {
     Pane(TerminalPaneRuntime),
     Split {
         split_id: String,
@@ -72,29 +75,29 @@ pub(crate) enum TerminalSplitNode {
     },
 }
 
-pub(crate) const MIN_SPLIT_RATIO: f32 = 0.18;
-pub(crate) const MAX_SPLIT_RATIO: f32 = 0.82;
+pub const MIN_SPLIT_RATIO: f32 = 0.18;
+pub const MAX_SPLIT_RATIO: f32 = 0.82;
 
 impl TerminalSplitNode {
-    pub(crate) fn single(pane: TerminalPaneRuntime) -> Self {
+    pub fn single(pane: TerminalPaneRuntime) -> Self {
         Self::Pane(pane)
     }
 
-    pub(crate) fn pane_count(&self) -> usize {
+    pub fn pane_count(&self) -> usize {
         match self {
             Self::Pane(_) => 1,
             Self::Split { first, second, .. } => first.pane_count() + second.pane_count(),
         }
     }
 
-    pub(crate) fn first_pane(&self) -> &TerminalPaneRuntime {
+    pub fn first_pane(&self) -> &TerminalPaneRuntime {
         match self {
             Self::Pane(pane) => pane,
             Self::Split { first, .. } => first.first_pane(),
         }
     }
 
-    pub(crate) fn find_pane(&self, target_pane_id: &str) -> Option<&TerminalPaneRuntime> {
+    pub fn find_pane(&self, target_pane_id: &str) -> Option<&TerminalPaneRuntime> {
         match self {
             Self::Pane(pane) => (pane.pane_id == target_pane_id).then_some(pane),
             Self::Split { first, second, .. } => first
@@ -103,7 +106,7 @@ impl TerminalSplitNode {
         }
     }
 
-    pub(crate) fn find_pane_by_tab(&self, pty_tab_id: &str) -> Option<&TerminalPaneRuntime> {
+    pub fn find_pane_by_tab(&self, pty_tab_id: &str) -> Option<&TerminalPaneRuntime> {
         match self {
             Self::Pane(pane) => (pane.pty_tab_id == pty_tab_id).then_some(pane),
             Self::Split { first, second, .. } => first
@@ -112,11 +115,11 @@ impl TerminalSplitNode {
         }
     }
 
-    pub(crate) fn contains_pty_tab(&self, pty_tab_id: &str) -> bool {
+    pub fn contains_pty_tab(&self, pty_tab_id: &str) -> bool {
         self.find_pane_by_tab(pty_tab_id).is_some()
     }
 
-    pub(crate) fn collect_panes<'a>(&'a self, out: &mut Vec<&'a TerminalPaneRuntime>) {
+    pub fn collect_panes<'a>(&'a self, out: &mut Vec<&'a TerminalPaneRuntime>) {
         match self {
             Self::Pane(pane) => out.push(pane),
             Self::Split { first, second, .. } => {
@@ -126,7 +129,7 @@ impl TerminalSplitNode {
         }
     }
 
-    pub(crate) fn collect_pty_tab_ids(&self, out: &mut Vec<String>) {
+    pub fn collect_pty_tab_ids(&self, out: &mut Vec<String>) {
         match self {
             Self::Pane(pane) => out.push(pane.pty_tab_id.clone()),
             Self::Split { first, second, .. } => {
@@ -138,7 +141,7 @@ impl TerminalSplitNode {
 
     /// Splits `target_pane_id` along `axis`, keeping the existing pane as `first` and placing
     /// `new_pane` as `second` with an initial 50/50 ratio.
-    pub(crate) fn split_pane(
+    pub fn split_pane(
         &mut self,
         target_pane_id: &str,
         split_id: String,
@@ -174,7 +177,7 @@ impl TerminalSplitNode {
 
     /// Removes `target_pane_id` from the tree, collapsing its parent `Split` into the surviving sibling.
     /// Returns `None` if the root itself was the closed single pane.
-    pub(crate) fn close_pane(self, target_pane_id: &str) -> Option<Self> {
+    pub fn close_pane(self, target_pane_id: &str) -> Option<Self> {
         match self {
             Self::Pane(pane) => (pane.pane_id != target_pane_id).then_some(Self::Pane(pane)),
             Self::Split {
@@ -204,7 +207,7 @@ impl TerminalSplitNode {
     }
 
     /// Prunes any pane whose `pty_tab_id` is no longer present in `alive_tab_ids`.
-    pub(crate) fn prune_missing_tabs(self, alive_tab_ids: &HashSet<&str>) -> Option<Self> {
+    pub fn prune_missing_tabs(self, alive_tab_ids: &HashSet<&str>) -> Option<Self> {
         match self {
             Self::Pane(pane) => alive_tab_ids
                 .contains(pane.pty_tab_id.as_str())
@@ -236,7 +239,7 @@ impl TerminalSplitNode {
     }
 
     /// Updates `ratio` (clamped to `MIN_SPLIT_RATIO..=MAX_SPLIT_RATIO`) on `target_split_id`.
-    pub(crate) fn set_split_ratio(&mut self, target_split_id: &str, next_ratio: f32) -> bool {
+    pub fn set_split_ratio(&mut self, target_split_id: &str, next_ratio: f32) -> bool {
         match self {
             Self::Pane(_) => false,
             Self::Split {
@@ -258,7 +261,7 @@ impl TerminalSplitNode {
     }
 
     /// Cycles focus forward (`delta = 1`) or backward (`delta = -1`) among leaf panes.
-    pub(crate) fn cycle_pane_id(&self, current_pane_id: &str, delta: isize) -> String {
+    pub fn cycle_pane_id(&self, current_pane_id: &str, delta: isize) -> String {
         let mut panes = Vec::new();
         self.collect_panes(&mut panes);
         if panes.is_empty() {
@@ -275,14 +278,14 @@ impl TerminalSplitNode {
 }
 
 #[derive(Clone)]
-pub(crate) struct TerminalWorkspaceTab {
-    pub(crate) group_id: String,
-    pub(crate) root: TerminalSplitNode,
-    pub(crate) focused_pane_id: String,
+pub struct TerminalWorkspaceTab {
+    pub group_id: String,
+    pub root: TerminalSplitNode,
+    pub focused_pane_id: String,
 }
 
 impl TerminalWorkspaceTab {
-    pub(crate) fn new_single(group_id: String, pane: TerminalPaneRuntime) -> Self {
+    pub fn new_single(group_id: String, pane: TerminalPaneRuntime) -> Self {
         let focused_pane_id = pane.pane_id.clone();
         Self {
             group_id,
@@ -291,19 +294,19 @@ impl TerminalWorkspaceTab {
         }
     }
 
-    pub(crate) fn ensure_valid_focus(&mut self) {
+    pub fn ensure_valid_focus(&mut self) {
         if self.root.find_pane(&self.focused_pane_id).is_none() {
             self.focused_pane_id = self.root.first_pane().pane_id.clone();
         }
     }
 
-    pub(crate) fn focused_pane(&self) -> &TerminalPaneRuntime {
+    pub fn focused_pane(&self) -> &TerminalPaneRuntime {
         self.root
             .find_pane(&self.focused_pane_id)
             .unwrap_or_else(|| self.root.first_pane())
     }
 
-    pub(crate) fn to_persisted(
+    pub fn to_persisted(
         &self,
         lookup_cwd: &dyn Fn(&str) -> Option<String>,
     ) -> cnx_app::desktop_state::PersistedTerminalWorkspaceLayout {
@@ -320,10 +323,10 @@ impl TerminalWorkspaceTab {
     }
 }
 
-pub(crate) const MAX_PERSISTED_SPLIT_DEPTH: usize = 6;
+pub const MAX_PERSISTED_SPLIT_DEPTH: usize = 6;
 
 impl TerminalSplitNode {
-    pub(crate) fn to_persisted(
+    pub fn to_persisted(
         &self,
         depth: usize,
         lookup_cwd: &dyn Fn(&str) -> Option<String>,
@@ -359,7 +362,7 @@ impl TerminalSplitNode {
         }
     }
 
-    pub(crate) fn from_persisted(
+    pub fn from_persisted(
         layout: &cnx_app::desktop_state::PersistedTerminalSplitLayout,
         depth: usize,
         next_seq: &mut usize,
@@ -411,7 +414,7 @@ impl TerminalSplitNode {
 }
 
 /// Computes `(rows, cols)` for `TIOCSWINSZ` from actual GPUI pixel bounds of a terminal pane.
-pub(crate) fn compute_pty_grid_dims(
+pub fn compute_pty_grid_dims(
     width_px: f32,
     height_px: f32,
     pad_x_px: f32,
@@ -436,8 +439,8 @@ pub(crate) fn compute_pty_grid_dims(
     (rows, cols)
 }
 
-/// Extracts a clean auxiliary shell name (`zsh`, `bash`, `fish`, `pwsh`, `cmd`) for the
-pub(crate) fn detect_shell_short_name(preferred_shell: Option<&str>) -> String {
+/// Extracts a clean auxiliary shell name (`zsh`, `bash`, `fish`, `pwsh`, `cmd`) for the header badge.
+pub fn detect_shell_short_name(preferred_shell: Option<&str>) -> String {
     let candidate = preferred_shell
         .map(str::trim)
         .filter(|s| !s.is_empty())
@@ -472,7 +475,21 @@ pub(crate) fn detect_shell_short_name(preferred_shell: Option<&str>) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{compute_pty_grid_dims, detect_shell_short_name};
+    use super::{
+        compute_pty_grid_dims, detect_shell_short_name, effective_terminal_drawer_height,
+        DEFAULT_TERMINAL_HEIGHT_PX,
+    };
+    use gpui_kit::gpui::px;
+
+    #[test]
+    fn effective_drawer_height_clamps_to_sixty_five_percent_with_160_floor() {
+        assert_eq!(
+            effective_terminal_drawer_height(px(800.), DEFAULT_TERMINAL_HEIGHT_PX),
+            px(240.)
+        );
+        assert_eq!(effective_terminal_drawer_height(px(800.), 900), px(520.));
+        assert_eq!(effective_terminal_drawer_height(px(200.), 80), px(160.));
+    }
 
     #[test]
     fn compute_pty_grid_dims_scales_and_clamps_bounds() {
@@ -514,12 +531,12 @@ mod tests {
 
         assert!(ws
             .root
-            .split_pane("pane-1", "split-h".into(), SplitAxis::Horizontal, p2,));
+            .split_pane("pane-1", "split-h".into(), SplitAxis::Horizontal, p2));
         assert_eq!(ws.root.pane_count(), 2);
 
         assert!(ws
             .root
-            .split_pane("pane-2", "split-v".into(), SplitAxis::Vertical, p3,));
+            .split_pane("pane-2", "split-v".into(), SplitAxis::Vertical, p3));
         assert_eq!(ws.root.pane_count(), 3);
 
         assert_eq!(ws.root.cycle_pane_id("pane-1", 1), "pane-2");

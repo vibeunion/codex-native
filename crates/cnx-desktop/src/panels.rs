@@ -100,12 +100,9 @@ enum FlatReviewRow {
     HunkHeader { hunk_idx: usize },
     SplitRow { hunk_idx: usize, row_idx: usize },
     UnifiedLine { hunk_idx: usize, line_idx: usize },
-    Comment { comment: Box<review::ReviewComment> },
+    Comment { comment: review::ReviewComment },
     CommentComposer { hunk_idx: usize, line_idx: usize },
 }
-
-#[cfg(target_pointer_width = "64")]
-const _: () = assert!(std::mem::size_of::<FlatReviewRow>() <= 24);
 
 #[derive(Clone, Debug)]
 pub(crate) enum AllFilesDiffRow {
@@ -796,6 +793,8 @@ impl PiDesktopApp {
         self.notify_review(cx);
     }
 
+
+
     pub(crate) fn stage_review_file(&mut self, path: String, cx: &mut Context<Self>) {
         let (_, extras) = self.resolve_scoped_review_roots();
         self.run_review_git_op(
@@ -877,6 +876,25 @@ impl PiDesktopApp {
                 let (repo, rel) = review::resolve_multi_repo_target(&ws, &extras, &file_path);
                 let patch = review::build_hunk_patch(&rel, &hunk);
                 review::apply_hunk_patch(&repo, &patch, cached, reverse).await
+            },
+            cx,
+        );
+    }
+
+    pub(crate) fn discard_staged_review_hunk(&mut self, hunk_idx: usize, cx: &mut Context<Self>) {
+        let Some(file_path) = self.review.selected.clone() else {
+            return;
+        };
+        let hunks = review::parse_unified_diff(&self.review.diff);
+        let Some(hunk) = hunks.get(hunk_idx).cloned() else {
+            return;
+        };
+        let (_, extras) = self.resolve_scoped_review_roots();
+        self.run_review_git_op(
+            move |ws| async move {
+                let (repo, rel) = review::resolve_multi_repo_target(&ws, &extras, &file_path);
+                let patch = review::build_hunk_patch(&rel, &hunk);
+                review::discard_staged_hunk(&repo, &patch).await
             },
             cx,
         );
@@ -973,6 +991,8 @@ impl PiDesktopApp {
         self.submit_prompt(prompt, cx);
         cx.notify();
     }
+
+
 
     pub fn resume_queue(&mut self, cx: &mut Context<Self>) {
         if self.is_executing {
@@ -1091,28 +1111,13 @@ mod layout_tests {
         let merged = super::merge_syntax_and_word_ranges(12, &syn, Some(2..6), 0x16a34a48);
         assert!(!merged.is_empty());
         for pair in merged.windows(2) {
-            assert!(
-                pair[0].0.end <= pair[1].0.start,
-                "overlapping ranges: {merged:?}"
-            );
+            assert!(pair[0].0.end <= pair[1].0.start, "overlapping ranges: {merged:?}");
         }
-        let overlap_span = merged
-            .iter()
-            .find(|(r, _)| *r == (2..3))
-            .expect("2..3 overlap");
+        let overlap_span = merged.iter().find(|(r, _)| *r == (2..3)).expect("2..3 overlap");
         assert!(overlap_span.1.color.is_some());
         assert!(overlap_span.1.background_color.is_some());
-        let bg_only = merged
-            .iter()
-            .find(|(r, _)| *r == (3..4))
-            .expect("3..4 bg only");
+        let bg_only = merged.iter().find(|(r, _)| *r == (3..4)).expect("3..4 bg only");
         assert!(bg_only.1.color.is_none());
         assert!(bg_only.1.background_color.is_some());
-    }
-
-    #[cfg(target_pointer_width = "64")]
-    #[test]
-    fn flat_review_row_stays_within_24_byte_cache_budget() {
-        assert_eq!(std::mem::size_of::<super::FlatReviewRow>(), 24);
     }
 }

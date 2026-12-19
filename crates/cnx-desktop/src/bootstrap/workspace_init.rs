@@ -388,6 +388,23 @@ impl PiDesktopApp {
             window,
             cx,
         );
+        let kernel_bridge = kernel_host::KernelBridgeState::new(
+            cnx_desktop_kernel::ShellSnapshot {
+                workspace_dir: workspace_dir.clone(),
+                package_scope: session.package_scope.clone(),
+                active_session_id: session.id.clone(),
+                chinese: language == Language::Chinese,
+                theme_preference: preferences.theme,
+                dark_mode: Theme::global(cx).is_dark(),
+                interface_font_px: preferences.ui_font_size_px,
+                code_font_px: preferences.code_font_size_px,
+                terminal_font_px: preferences.terminal_font_size_px,
+                reduced_motion: preferences.reduced_motion,
+                is_executing: false,
+                epochs: cnx_desktop_kernel::DomainRenderEpochs::default(),
+            },
+            cx,
+        );
 
         let mut app = Self {
             identity,
@@ -553,6 +570,7 @@ impl PiDesktopApp {
             dev_preview,
             codex_eco,
             aux_ui,
+            kernel_bridge,
         };
         app._subscriptions = app.wire_subscriptions(window, cx);
         app.spawn_background_channels(

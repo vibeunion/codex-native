@@ -132,6 +132,291 @@ impl PiDesktopApp {
         c: &ThemeColors,
         cx: &mut Context<Self>,
     ) -> Div {
+        let dock = if self.overlay_ui.background_close_banner_visible
+            && !self.preferences.background_close_notice_shown
+        {
+            dock.child(
+                div()
+                    .id("bg-close-daemon-notice-banner")
+                    .w(target_width)
+                    .max_w_full()
+                    .mb(px(8.))
+                    .px(px(12.))
+                    .py(px(8.))
+                    .rounded(px(10.))
+                    .border_1()
+                    .border_color(rgba(c.card_border))
+                    .bg(rgb(c.card_bg))
+                    .h_flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(8.))
+                    .child(
+                        div()
+                            .min_w_0()
+                            .flex_1()
+                            .text_size(self.ui_text(12.))
+                            .text_color(rgb(c.text_primary))
+                            .child(self.tr(
+                                "已启用后台自动化守护：关闭主窗口后定时任务仍会在后台按期执行。",
+                                "Background automation daemon is enabled: scheduled tasks keep running after window close.",
+                            )),
+                    )
+                    .child(
+                        Button::new("bg-close-daemon-ack-btn")
+                            .ghost()
+                            .xsmall()
+                            .child(self.tr("知道了", "Got it"))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.preferences.background_close_notice_shown = true;
+                                this.overlay_ui.background_close_banner_visible = false;
+                                this.persist_active_session();
+                                this.notify_composer(cx);
+                                cx.notify();
+                            })),
+                    ),
+            )
+        } else {
+            dock
+        };
+
+        let dock = if self.overlay_ui.crash_sentinel.safe_mode_recommended
+            || self.overlay_ui.crash_sentinel.safe_mode_active
+        {
+            let active_safe = self.overlay_ui.crash_sentinel.safe_mode_active;
+            let crashes = self.overlay_ui.crash_sentinel.consecutive_unclean_starts;
+            let msg = if active_safe {
+                self.tr(
+                    "当前处于安全恢复模式：已临时跳过外部重型 MCP 自启与非信任钩子。",
+                    "Safe Mode active: heavy external MCP auto-launch and untrusted hooks are paused.",
+                )
+                .to_string()
+            } else if self.language == Language::Chinese {
+                format!("检测到连续 {crashes} 次异常退出，建议一键进入安全恢复模式自救。")
+            } else {
+                format!("Detected {crashes} consecutive unclean startups; Safe Mode recovery is available.")
+            };
+            dock.child(
+                div()
+                    .id("safe-mode-recovery-banner")
+                    .w(target_width)
+                    .max_w_full()
+                    .mb(px(8.))
+                    .px(px(12.))
+                    .py(px(8.))
+                    .rounded(px(10.))
+                    .border_1()
+                    .border_color(rgb(c.workflow_error))
+                    .bg(rgb(c.card_bg))
+                    .h_flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(8.))
+                    .child(
+                        div()
+                            .min_w_0()
+                            .flex_1()
+                            .text_size(self.ui_text(12.))
+                            .text_color(rgb(c.text_primary))
+                            .child(msg),
+                    )
+                    .child(
+                        div()
+                            .h_flex()
+                            .items_center()
+                            .gap(px(6.))
+                            .when(!active_safe, |row| {
+                                row.child(
+                                    Button::new("safe-mode-enter-btn")
+                                        .primary()
+                                        .xsmall()
+                                        .child(self.tr("启用安全模式", "Enter Safe Mode"))
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.enter_crash_safe_mode_action(cx);
+                                        })),
+                                )
+                            })
+                            .child(
+                                Button::new("safe-mode-dismiss-btn")
+                                    .ghost()
+                                    .xsmall()
+                                    .child(self.tr("退出提示", "Dismiss"))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.dismiss_crash_safe_mode_banner_action(cx);
+                                    })),
+                            ),
+                    ),
+            )
+        } else {
+            dock
+        };
+
+        let dock = if let Some(qp) = self
+            .task_states
+            .get(&self.session.id)
+            .and_then(|st| st.quota_pause.clone())
+        {
+            let now_ms = desktop_state::now().saturating_mul(1000);
+            let countdown = qp.format_countdown(now_ms);
+            let sid_toggle = self.session.id.clone();
+            let sid_resume = self.session.id.clone();
+            let sid_dismiss = self.session.id.clone();
+            let headline = if self.language == Language::Chinese {
+                if qp.auto_resumable {
+                    format!("{} · 倒计时 {countdown} 后可续跑", qp.summary_zh)
+                } else {
+                    qp.summary_zh.clone()
+                }
+            } else if qp.auto_resumable {
+                format!("{} · resets in {countdown}", qp.summary_en)
+            } else {
+                qp.summary_en.clone()
+            };
+            let auto_lbl = if qp.auto_resume_enabled {
+                self.tr("到点自动续跑：开启", "Auto-Resume: ON")
+            } else {
+                self.tr("到点自动续跑：关闭", "Auto-Resume: OFF")
+            };
+            dock.child(
+                div()
+                    .id("quota-pause-countdown-card")
+                    .w(target_width)
+                    .max_w_full()
+                    .mb(px(8.))
+                    .px(px(12.))
+                    .py(px(8.))
+                    .rounded(px(10.))
+                    .border_1()
+                    .border_color(rgb(c.link))
+                    .bg(rgb(c.card_bg))
+                    .h_flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(8.))
+                    .child(
+                        div()
+                            .min_w_0()
+                            .flex_1()
+                            .text_size(self.ui_text(12.))
+                            .font_medium()
+                            .text_color(rgb(c.text_primary))
+                            .child(headline),
+                    )
+                    .child(
+                        div()
+                            .h_flex()
+                            .items_center()
+                            .gap(px(6.))
+                            .when(qp.auto_resumable, |row| {
+                                row.child(
+                                    Button::new("quota-auto-resume-toggle")
+                                        .ghost()
+                                        .xsmall()
+                                        .selected(qp.auto_resume_enabled)
+                                        .child(auto_lbl)
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.toggle_quota_auto_resume_action(&sid_toggle, cx);
+                                        })),
+                                )
+                            })
+                            .child(
+                                Button::new("quota-resume-now-btn")
+                                    .primary()
+                                    .xsmall()
+                                    .child(self.tr("立即续跑", "Resume Now"))
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.resume_quota_paused_session_now_action(
+                                            &sid_resume,
+                                            cx,
+                                        );
+                                    })),
+                            )
+                            .child(
+                                Button::new("quota-dismiss-btn")
+                                    .ghost()
+                                    .xsmall()
+                                    .child(self.tr("忽略", "Dismiss"))
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.dismiss_quota_pause_card_action(&sid_dismiss, cx);
+                                    })),
+                            ),
+                    ),
+            )
+        } else {
+            dock
+        };
+
+        let dock = if let Some(audit) = self
+            .overlay_ui
+            .last_design_audit
+            .as_ref()
+            .filter(|r| !r.findings.is_empty())
+        {
+            let count = audit.findings.len();
+            let summary = if self.language == Language::Chinese {
+                format!("设计规范与无障碍巡检发现 {count} 项问题（硬编码色值 / 间距脱网 / 对比度或标签缺失）")
+            } else {
+                format!("Design-system & a11y audit found {count} issue(s) (tokens, grid spacing, contrast, or labels)")
+            };
+            dock.child(
+                div()
+                    .id("design-audit-summary-banner")
+                    .w(target_width)
+                    .max_w_full()
+                    .mb(px(8.))
+                    .px(px(12.))
+                    .py(px(8.))
+                    .rounded(px(10.))
+                    .border_1()
+                    .border_color(rgba(c.card_border))
+                    .bg(rgb(c.card_bg))
+                    .h_flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(8.))
+                    .child(
+                        div()
+                            .min_w_0()
+                            .flex_1()
+                            .text_size(self.ui_text(12.))
+                            .text_color(rgb(c.text_primary))
+                            .child(summary),
+                    )
+                    .child(
+                        div()
+                            .h_flex()
+                            .items_center()
+                            .gap(px(6.))
+                            .child(
+                                Button::new("design-audit-autofix-btn")
+                                    .primary()
+                                    .xsmall()
+                                    .child(self.tr("一键填入修复提示", "Prefill Fix Prompt"))
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.run_workspace_design_audit_action(
+                                            true,
+                                            Some(window),
+                                            cx,
+                                        );
+                                    })),
+                            )
+                            .child(
+                                Button::new("design-audit-dismiss-btn")
+                                    .ghost()
+                                    .xsmall()
+                                    .child(self.tr("关闭", "Dismiss"))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.overlay_ui.last_design_audit = None;
+                                        this.notify_composer(cx);
+                                        cx.notify();
+                                    })),
+                            ),
+                    ),
+            )
+        } else {
+            dock
+        };
+
         dock.when_some(
             self.overlay_ui.handoff_preflight_notice.clone(),
             |dock, notice| {

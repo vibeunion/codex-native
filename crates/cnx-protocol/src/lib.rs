@@ -31,13 +31,14 @@ pub use relay_api::{
     WS_CLOSE_LICENSE_EXPIRED, WS_CLOSE_QUOTA_EXCEEDED,
 };
 pub use sandbox_api::{CreateRemoteSandboxRequest, RemoteSandboxDiffSnapshot, RemoteSandboxInfo};
-pub use session::{MessageBranchPoint, Session};
+pub use session::{next_numbered_fork_title, strip_fork_title_suffix, MessageBranchPoint, Session};
 pub use tool::{Tool, ToolExecutionOutput, ToolRegistry};
 pub use types::{
     AgentEvent, AgentPersonality, AutomationTriggerKind, DlpRedactedEvent, EngineKind,
     HookExecutedEvent, ImageAttachment, LoopGuardTriggeredEvent, Message, ModelConfig,
-    ProviderRateLimitInfo, ProviderRetryEvent, ReasoningEffort, Role, SessionSource, ToolCall,
-    ToolCallFinishedEvent, ToolCallStartedEvent, ToolOutputDeltaEvent, ToolResult, WireApi,
+    ProviderRateLimitInfo, ProviderRetryEvent, ReasoningEffort, ReplyLanguage, Role,
+    SessionSource, ThemePreference, ToolCall, ToolCallFinishedEvent, ToolCallStartedEvent,
+    ToolOutputDeltaEvent, ToolResult, WireApi, WorkbenchMode,
 };
 pub use util::{
     clean_session_title_text, contains_ignore_case, new_task_id, unix_timestamp_now,
