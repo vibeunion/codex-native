@@ -834,6 +834,43 @@ mod tests {
     }
 
     #[test]
+    fn fresh_empty_registry_with_baked_seed_does_not_leak_legacy_placeholder_models() {
+        let temp = tempfile::tempdir().unwrap();
+        let creds = CredentialStore::new(temp.path().join("credentials.json"));
+        let mut reg = ProviderRegistry::default();
+        // Mirrors bootstrap_provider_state on a fresh OEM install where user_explicit_api_base is None
+        // and user_has_env_api_key is false.
+        reg.migrate_from_legacy(
+            None,
+            "qwen3-coder",
+            None,
+            false,
+            &creds,
+            &[
+                ("SenseNova 6.8 Flash Lite", "sensenova-6.8-flash-lite"),
+                ("GPT-4o", "gpt-4o"),
+            ],
+        );
+        assert!(reg.channels.is_empty());
+        assert!(reg.models.is_empty());
+
+        let seed = BakedProviderSeed {
+            name: "Acme Model Gateway".into(),
+            base_url: "http://10.0.0.10:9010/v1".into(),
+            wire_api: WireApi::ChatCompletions,
+            model: Some("qwen3-coder".into()),
+            api_key: Some("sk-baked".into()),
+        };
+        assert!(reg.ensure_baked_provider_channel(&seed, &creds));
+        assert_eq!(reg.channels.len(), 1);
+        assert_eq!(reg.models.len(), 1);
+        assert_eq!(reg.models[0].model_id, "qwen3-coder");
+        let resolved = reg.resolve_active_target(&creds, None).unwrap();
+        assert_eq!(resolved.model_id, "qwen3-coder");
+        assert_eq!(resolved.bearer_token.as_deref(), Some("sk-baked"));
+    }
+
+    #[test]
     fn migrate_from_legacy_migrates_when_legacy_key_or_explicit_base_present() {
         let temp = tempfile::tempdir().unwrap();
         let creds = CredentialStore::new(temp.path().join("credentials.json"));
