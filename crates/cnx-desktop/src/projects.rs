@@ -155,8 +155,8 @@ pub(crate) fn is_standalone_workspace(path: &Path) -> bool {
         .is_some_and(|parent| matches!(parent, "codex-native" | ".codex-native"))
 }
 
-pub(crate) fn can_switch_cached_project(storage_read_failed: bool, storage_error: &str) -> bool {
-    !storage_read_failed && storage_error.is_empty()
+pub(crate) fn can_switch_cached_project(storage_read_failed: bool, _storage_error: &str) -> bool {
+    !storage_read_failed
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1242,14 +1242,6 @@ impl DesktopShell {
                 return None;
             }
             created.update(cx, |app, _| app.persist_active_session_sync());
-            if !created.read(cx).persistence.storage_error.is_empty() {
-                let error = created.read(cx).persistence.storage_error.clone();
-                self.current.update(cx, |app, cx| {
-                    app.project_failure(error, cx);
-                    app.project_nav.project_trigger_focus.focus(window, cx);
-                });
-                return None;
-            }
             self.subscriptions.insert(
                 target_path.clone(),
                 cx.subscribe_in(&created, window, Self::on_project_event),
@@ -1611,7 +1603,7 @@ mod tests {
     fn cached_project_switching_allows_background_execution_and_sorts_pinned_threads() {
         assert!(super::can_switch_cached_project(false, ""));
         assert!(!super::can_switch_cached_project(true, ""));
-        assert!(!super::can_switch_cached_project(false, "disk full"));
+        assert!(super::can_switch_cached_project(false, "disk full"));
 
         let mut old_pinned = Session::new("pinned-old", "Pinned Thread");
         old_pinned.pinned = true;

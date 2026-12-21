@@ -570,11 +570,7 @@ impl Store {
         }
     }
 
-    pub fn for_workspace(workspace: &Path) -> Self {
-        Self::for_workspace_in_root(&state_root(), workspace)
-    }
-
-    pub fn for_workspace_in_root(root: &Path, workspace: &Path) -> Self {
+    pub fn workspace_hash_hex(workspace: &Path) -> String {
         // Fixed FNV-1a isolates workspaces without storing chat history inside Git repositories.
         let hash = workspace
             .to_string_lossy()
@@ -582,13 +578,39 @@ impl Store {
             .fold(0xcbf29ce484222325u64, |hash, byte| {
                 (hash ^ u64::from(byte)).wrapping_mul(0x100000001b3)
             });
-        Self {
-            path: root.join(format!("{hash:016x}/desktop.json")),
-            observed_revision: Mutex::new(None),
-            #[cfg(unix)]
-            observed_file_stamp: Mutex::new(None),
-            last_written_meta_hash: Mutex::new(None),
+        format!("{hash:016x}")
+    }
+
+    pub fn for_workspace(workspace: &Path) -> Self {
+        let root = state_root();
+        let fallback_root = cnx_protocol::paths::default_fallback_managed_data_dir(&root);
+        Self::for_workspace_with_fallback(&root, fallback_root.as_deref(), workspace)
+    }
+
+    pub fn for_workspace_with_fallback(
+        root: &Path,
+        fallback_root: Option<&Path>,
+        workspace: &Path,
+    ) -> Self {
+        let hash_hex = Self::workspace_hash_hex(workspace);
+        let primary_ws_dir = root.join(&hash_hex);
+        if !cnx_protocol::paths::is_workspace_state_dir_writable(&primary_ws_dir) {
+            if let Some(fb_root) = fallback_root.filter(|fb| *fb != root) {
+                let fallback_ws_dir = fb_root.join(&hash_hex);
+                if cnx_protocol::paths::migrate_workspace_state_dir(
+                    &primary_ws_dir,
+                    &fallback_ws_dir,
+                ) {
+                    return Self::for_path(fallback_ws_dir.join("desktop.json"));
+                }
+            }
         }
+        Self::for_path(primary_ws_dir.join("desktop.json"))
+    }
+
+    pub fn for_workspace_in_root(root: &Path, workspace: &Path) -> Self {
+        let hash_hex = Self::workspace_hash_hex(workspace);
+        Self::for_path(root.join(format!("{hash_hex}/desktop.json")))
     }
 
     pub fn path(&self) -> &Path {
@@ -1217,14 +1239,53 @@ fn clear_readonly_if_set(path: &Path) {
     }
 }
 
-fn fallback_temp_lock_path(lock_path: &Path) -> PathBuf {
+fn sanitized_user_lock_tag() -> String {
+    let raw = std::env::var("USERNAME")
+        .or_else(|_| std::env::var("USER"))
+        .unwrap_or_else(|_| "user".to_string());
+    let clean: String = raw
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
+        .take(24)
+        .collect();
+    if clean.is_empty() {
+        "user".to_string()
+    } else {
+        clean
+    }
+}
+
+fn fallback_lock_candidates(lock_path: &Path) -> Vec<PathBuf> {
     let hash = lock_path
         .to_string_lossy()
         .bytes()
         .fold(0xcbf29ce484222325u64, |hash, byte| {
             (hash ^ u64::from(byte)).wrapping_mul(0x100000001b3)
         });
-    std::env::temp_dir().join(format!("cnx-state-lock-{hash:016x}.lock"))
+    let user_tag = sanitized_user_lock_tag();
+    let file_name = format!("cnx-state-lock-{user_tag}-{hash:016x}.lock");
+    let mut candidates = Vec::with_capacity(4);
+    if let Some(local_app_data) = std::env::var_os("LOCALAPPDATA")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| {
+            std::env::var_os("XDG_DATA_HOME")
+                .filter(|v| !v.is_empty())
+                .map(PathBuf::from)
+        })
+    {
+        candidates.push(local_app_data.join("codex-native/locks").join(&file_name));
+    }
+    if let Some(home) = cnx_protocol::paths::user_home_dir() {
+        candidates.push(home.join(".cache/codex-native-locks").join(&file_name));
+    }
+    let temp = std::env::temp_dir();
+    candidates.push(temp.join(&file_name));
+    candidates.push(temp.join(format!(
+        "cnx-state-lock-pid-{}-{hash:016x}.lock",
+        std::process::id()
+    )));
+    candidates
 }
 
 fn open_state_lock_file(lock_path: &Path) -> anyhow::Result<fs::File> {
@@ -1235,110 +1296,40 @@ fn open_state_lock_file(lock_path: &Path) -> anyhow::Result<fs::File> {
         use std::os::unix::fs::OpenOptionsExt;
         options.mode(0o600);
     }
+    if let Some(parent) = lock_path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        let _ = fs::create_dir_all(parent);
+    }
+    clear_readonly_if_set(lock_path);
     match options.open(lock_path) {
         Ok(file) => Ok(file),
-        Err(err) if err.kind() == std::io::ErrorKind::PermissionDenied => {
+        Err(primary_err) => {
             clear_readonly_if_set(lock_path);
             if let Ok(file) = options.open(lock_path) {
                 return Ok(file);
             }
-            let fallback = fallback_temp_lock_path(lock_path);
-            options
-                .open(&fallback)
+            for candidate in fallback_lock_candidates(lock_path) {
+                if let Some(parent) = candidate.parent().filter(|p| !p.as_os_str().is_empty()) {
+                    let _ = fs::create_dir_all(parent);
+                }
+                clear_readonly_if_set(&candidate);
+                if let Ok(file) = options.open(&candidate) {
+                    return Ok(file);
+                }
+            }
+            Err(primary_err)
                 .with_context(|| format!("failed opening state lock {}", lock_path.display()))
         }
-        Err(err) => {
-            Err(err).with_context(|| format!("failed opening state lock {}", lock_path.display()))
-        }
     }
-}
-
-fn is_retryable_replace_error(err: &std::io::Error) -> bool {
-    err.kind() == std::io::ErrorKind::PermissionDenied
-        || matches!(err.raw_os_error(), Some(5 | 32 | 33))
-}
-
-fn replace_atomic_target(
-    temp: &Path,
-    target: &Path,
-    bytes: &[u8],
-    sync: bool,
-) -> anyhow::Result<()> {
-    const RETRY_DELAYS_MS: [u64; 6] = [5, 10, 20, 40, 80, 120];
-
-    let mut last_err = match fs::rename(temp, target) {
-        Ok(()) => return Ok(()),
-        Err(err) => err,
-    };
-
-    if is_retryable_replace_error(&last_err) {
-        clear_readonly_if_set(target);
-        for delay_ms in RETRY_DELAYS_MS {
-            std::thread::sleep(std::time::Duration::from_millis(delay_ms));
-            clear_readonly_if_set(target);
-            match fs::rename(temp, target) {
-                Ok(()) => return Ok(()),
-                Err(err) => {
-                    last_err = err;
-                    if !is_retryable_replace_error(&last_err) {
-                        break;
-                    }
-                }
-            }
-        }
-        // Windows MoveFileExW can fail with ERROR_ACCESS_DENIED (5) when security filters block
-        // atomic replace even though the target file itself is writable in-place.
-        if last_err.kind() == std::io::ErrorKind::PermissionDenied {
-            let mut direct_opts = OpenOptions::new();
-            direct_opts.write(true).create(true).truncate(true);
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::OpenOptionsExt;
-                direct_opts.mode(0o600);
-            }
-            if let Ok(mut direct) = direct_opts.open(target) {
-                if direct.write_all(bytes).is_ok() && (!sync || direct.sync_all().is_ok()) {
-                    drop(direct);
-                    let _ = fs::remove_file(temp);
-                    return Ok(());
-                }
-            }
-        }
-    }
-
-    Err(last_err).with_context(|| format!("failed replacing {}", target.display()))
 }
 
 fn write_atomic_file(dir: &Path, target: &Path, bytes: &[u8], sync: bool) -> anyhow::Result<()> {
-    let temp = dir.join(format!("{}.tmp", new_id()));
-    let mut options = OpenOptions::new();
-    options.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.mode(0o600);
+    let _ = new_id;
+    cnx_protocol::paths::write_atomic_file_secure(target, bytes, sync)
+        .with_context(|| format!("failed writing {}", target.display()))?;
+    if sync {
+        sync_parent_dir(dir);
     }
-    let mut file = options
-        .open(&temp)
-        .with_context(|| format!("failed creating temp file in {}", dir.display()))?;
-    let written = (|| -> anyhow::Result<()> {
-        file.write_all(bytes)
-            .with_context(|| format!("failed writing temp file for {}", target.display()))?;
-        if sync {
-            file.sync_all()
-                .with_context(|| format!("failed syncing temp file for {}", target.display()))?;
-        }
-        drop(file);
-        replace_atomic_target(&temp, target, bytes, sync)?;
-        if sync {
-            sync_parent_dir(dir);
-        }
-        Ok(())
-    })();
-    if written.is_err() {
-        let _ = fs::remove_file(temp);
-    }
-    written
+    Ok(())
 }
 pub fn validate_endpoint(endpoint: &str) -> bool {
     reqwest::Url::parse(endpoint).is_ok_and(|url| {
@@ -1594,4 +1585,56 @@ pub(super) fn resolve_state_root(
         .filter(|path| !path.as_os_str().is_empty())
         .unwrap_or_default()
         .join(".local/share/codex-native")
+}
+
+#[cfg(test)]
+mod lock_recovery_tests {
+    use super::{open_state_lock_file, SavedDesktop, Store};
+    use tempfile::tempdir;
+
+    #[test]
+    fn open_state_lock_file_falls_back_on_non_permission_denied_lock_collision() {
+        let dir = tempdir().unwrap();
+        let bad_lock = dir.path().join("desktop.lock");
+        // Simulate a corrupted directory at desktop.lock (triggers IsADirectory, not PermissionDenied).
+        std::fs::create_dir_all(&bad_lock).unwrap();
+        let lock_file = open_state_lock_file(&bad_lock).expect("fallback lock must succeed");
+        lock_file
+            .try_lock()
+            .expect("fallback lock must be lockable");
+        let _ = lock_file.unlock();
+    }
+
+    #[test]
+    fn store_for_workspace_with_fallback_migrates_only_poisoned_workspace() {
+        let dir = tempdir().unwrap();
+        let primary_root = dir.path().join("primary");
+        let fallback_root = dir.path().join("fallback");
+        let ws_poisoned = dir.path().join("repo-poisoned");
+        let ws_healthy = dir.path().join("repo-healthy");
+        std::fs::create_dir_all(&primary_root).unwrap();
+
+        let healthy_store =
+            Store::for_workspace_with_fallback(&primary_root, Some(&fallback_root), &ws_healthy);
+        assert!(healthy_store.path().starts_with(&primary_root));
+        healthy_store.save(&SavedDesktop::default()).unwrap();
+
+        let poisoned_hash = Store::workspace_hash_hex(&ws_poisoned);
+        let poisoned_dir = primary_root.join(&poisoned_hash);
+        std::fs::create_dir_all(&poisoned_dir).unwrap();
+        // Directory occupying desktop.lock makes is_workspace_state_dir_writable return false on all OSes.
+        std::fs::create_dir_all(poisoned_dir.join("desktop.lock")).unwrap();
+        std::fs::write(
+            poisoned_dir.join("desktop.json"),
+            br#"{"store_revision":2,"active_id":"migrated-session"}"#,
+        )
+        .unwrap();
+
+        let migrated_store =
+            Store::for_workspace_with_fallback(&primary_root, Some(&fallback_root), &ws_poisoned);
+        assert!(migrated_store.path().starts_with(&fallback_root));
+        let loaded = migrated_store.load().unwrap();
+        assert_eq!(loaded.active_id, "migrated-session");
+        migrated_store.save(&loaded).unwrap();
+    }
 }

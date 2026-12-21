@@ -67,16 +67,28 @@ impl PiDesktopApp {
             ))
             .child(div().h(px(1.)).bg(rgba(c.settings_border)))
             .child(setting_row(
-                self.tr("防止系统休眠 (Keep this Mac awake)", "Keep this Mac awake"),
-                self.tr(
-                    "通过 PID 绑定的 caffeinate 阻止系统空闲休眠，确保远程控制或后台长任务不中断。",
-                    "Prevent idle OS sleep via PID-bound caffeinate while remote control or long tasks run.",
-                ),
+                self.tr("防止系统休眠", "Prevent system sleep"),
+                if cfg!(target_os = "windows") {
+                    self.tr(
+                        "通过系统电源状态断言 (SetThreadExecutionState) 阻止系统空闲休眠，确保远程控制或后台长任务不中断。",
+                        "Prevent idle OS sleep via Windows power execution state while remote control or long tasks run.",
+                    )
+                } else if cfg!(target_os = "macos") {
+                    self.tr(
+                        "通过 PID 绑定的 caffeinate 阻止系统空闲休眠，确保远程控制或后台长任务不中断。",
+                        "Prevent idle OS sleep via PID-bound caffeinate while remote control or long tasks run.",
+                    )
+                } else {
+                    self.tr(
+                        "通过 systemd-inhibit 阻止系统空闲休眠，确保远程控制或后台长任务不中断。",
+                        "Prevent idle OS sleep via systemd-inhibit while remote control or long tasks run.",
+                    )
+                },
                 SettingsSwitch::new(
                     "keep-mac-awake",
                     self.preferences.keep_awake_enabled,
                     self.preferences.reduced_motion,
-                    self.tr("防止系统休眠", "Keep this Mac awake").into(),
+                    self.tr("防止系统休眠", "Prevent system sleep").into(),
                     cx.listener(|this, checked: &bool, _, cx| {
                         this.toggle_keep_awake_enabled(*checked, cx);
                     }),
@@ -3275,7 +3287,53 @@ impl PiDesktopApp {
                         .into_any_element(),
                         false,
                         c,
-                    )),
+                    ))
+                    .child(div().h(px(1.)).bg(rgba(c.settings_border)))
+                    .child({
+                        let crash_summary = crate::diagnostics::inspect_recent_crash_artifacts();
+                        let dump_count = crash_summary.crash_dumps.len();
+                        let desc = if crash_summary.has_last_crash_log || dump_count > 0 {
+                            if self.language == Language::Chinese {
+                                format!(
+                                    "检测到近期异常退出记录（崩溃日志：{}，系统 CrashDumps 转储：{dump_count} 份）。点击右侧按钮可一键复制包含崩溃摘要与最近日志的脱敏报告。",
+                                    if crash_summary.has_last_crash_log { "存在" } else { "无" }
+                                )
+                            } else {
+                                format!(
+                                    "Recent crash artifacts detected (panic log: {}, OS CrashDumps: {dump_count}). Copy a redacted crash report for troubleshooting.",
+                                    if crash_summary.has_last_crash_log { "present" } else { "none" }
+                                )
+                            }
+                        } else {
+                            self.tr(
+                                "未检测到近期应用 Panic 崩溃日志或系统 CrashDump 转储；如遇闪退或异常退出，可一键复制完整脱敏诊断包。",
+                                "No recent panic crash log or OS CrashDump files detected. Copy a full redacted diagnostic bundle if an unexpected exit occurs.",
+                            )
+                            .to_string()
+                        };
+                        setting_row(
+                            self.tr("崩溃与异常退出诊断", "Crash & Abnormal Exit Diagnostics"),
+                            desc,
+                            SettingsCommand::new(
+                                "copy-crash-diagnostics",
+                                settings_secondary_button(
+                                    "copy-crash-diagnostics",
+                                    self.tr("复制崩溃诊断", "Copy Crash Report"),
+                                    Glyph::Copy,
+                                    self.ui_text(14.),
+                                )
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.copy_local_diagnostic_report_action(window, cx);
+                                })),
+                                CommandKind::Neutral,
+                                c,
+                                self.preferences.reduced_motion,
+                            )
+                            .into_any_element(),
+                            false,
+                            c,
+                        )
+                    }),
             )
             .into_any_element()
     }

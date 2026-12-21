@@ -2865,11 +2865,7 @@ impl PiDesktopApp {
                 } else {
                     "Navigation & Panels"
                 },
-                if is_zh {
-                    "新建线程任务"
-                } else {
-                    "New Task"
-                },
+                if is_zh { "新建对话" } else { "New Task" },
                 active("new_task", primary_key!("n")),
             ),
             (

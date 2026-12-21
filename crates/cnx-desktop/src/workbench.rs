@@ -1314,8 +1314,73 @@ pub(super) fn extract_first_markdown_table_delimited(md: &str, delimiter: char) 
     None
 }
 
+impl PiDesktopApp {
+    fn render_storage_error_banner(
+        &self,
+        colors: &ThemeColors,
+        cx: &mut Context<Self>,
+    ) -> Option<gpui::AnyElement> {
+        if self.persistence.storage_error.is_empty() {
+            return None;
+        }
+        let read_failed = self.persistence.storage_read_failed;
+        Some(
+            div()
+                .id("workbench-storage-error-banner")
+                .px_3()
+                .py_1p5()
+                .h_flex()
+                .items_center()
+                .justify_between()
+                .gap_2()
+                .border_b_1()
+                .border_color(rgba(colors.card_border))
+                .text_size(px(12.))
+                .text_color(rgb(colors.workflow_error))
+                .child(
+                    div()
+                        .min_w_0()
+                        .flex_1()
+                        .truncate()
+                        .child(self.persistence.storage_error.clone()),
+                )
+                .when(!read_failed, |row| {
+                    row.child(
+                        div()
+                            .h_flex()
+                            .items_center()
+                            .gap_1()
+                            .flex_shrink_0()
+                            .child(
+                                Button::new("retry-storage-save-btn")
+                                    .outline()
+                                    .xsmall()
+                                    .accessibility_label(self.tr("重试保存", "Retry Save"))
+                                    .child(self.tr("重试保存", "Retry"))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.retry_persist_active_session_action(cx);
+                                    })),
+                            )
+                            .child(
+                                Button::new("dismiss-storage-warn-btn")
+                                    .ghost()
+                                    .xsmall()
+                                    .accessibility_label(self.tr("忽略保存提示", "Dismiss"))
+                                    .child(self.tr("忽略", "Dismiss"))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.dismiss_storage_warning_action(cx);
+                                    })),
+                            ),
+                    )
+                })
+                .into_any_element(),
+        )
+    }
+}
+
 impl Render for PiDesktopApp {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.sync_save_worker_error();
         let dark = match self.theme_preference {
             ThemePreference::Dark => true,
             ThemePreference::Light => false,
@@ -1745,15 +1810,10 @@ impl Render for PiDesktopApp {
                         } else {
                             colors.root_bg
                         }))
-                        .when(!self.persistence.storage_error.is_empty(), |root| {
-                            root.child(
-                                div()
-                                    .p_2()
-                                    .text_size(px(12.))
-                                    .text_color(rgb(colors.workflow_error))
-                                    .child(self.persistence.storage_error.clone()),
-                            )
-                        })
+                        .when_some(
+                            self.render_storage_error_banner(&colors, cx),
+                            |root, banner| root.child(banner),
+                        )
                         .child(
                             div()
                                 .h_flex()
@@ -1803,15 +1863,10 @@ impl Render for PiDesktopApp {
                             }),
                         )
                         .child(self.header(window, compact, viewport_width, &colors, cx))
-                        .when(!self.persistence.storage_error.is_empty(), |root| {
-                            root.child(
-                                div()
-                                    .p_2()
-                                    .text_size(px(12.))
-                                    .text_color(rgb(colors.workflow_error))
-                                    .child(self.persistence.storage_error.clone()),
-                            )
-                        })
+                        .when_some(
+                            self.render_storage_error_banner(&colors, cx),
+                            |root, banner| root.child(banner),
+                        )
                         .child(
                             div()
                                 .h_flex()

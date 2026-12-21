@@ -709,14 +709,14 @@ impl PiDesktopApp {
                                                     .text_color(rgba(c.foreground_subtle))
                                                     .child(self.tr(
                                                         "合盖或离开工位前建议开启常驻防休眠（任务运行期亦会自动保活）。",
-                                                        "Enable Keep Mac Awake when away from desk (active runs also inhibit idle sleep).",
+                                                        "Enable Prevent System Sleep when away from desk (active runs also inhibit idle sleep).",
                                                     )),
                                             )
                                             .child(SettingsSwitch::new(
                                                 "remote-ctrl-keep-awake-inline",
                                                 keep_awake,
                                                 self.preferences.reduced_motion,
-                                                self.tr("常驻防休眠", "Keep Mac awake").into(),
+                                                self.tr("常驻防休眠", "Prevent system sleep").into(),
                                                 cx.listener(|this, checked: &bool, _, cx| {
                                                     this.toggle_keep_awake_enabled(*checked, cx);
                                                 }),

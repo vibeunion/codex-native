@@ -801,7 +801,7 @@ function startNewThread() {
   document.getElementById("view-toggle-btn").classList.remove("active");
   render();
   document.getElementById("prompt-in").focus();
-  showToast("已切换至新线程草稿，可拍照、传图或语音输入后发送", false, 3000);
+  showToast("已切换至新对话草稿，可拍照、传图或语音输入后发送", false, 3000);
 }
 
 // ── Multimodal Image Compression & Staging ──────────────────────────────────
@@ -1279,7 +1279,7 @@ function render() {
 
   const running = th ? th.running : false;
   document.getElementById("run-badge").textContent = isNewThreadDraft
-    ? "新线程草稿"
+    ? "新对话草稿"
     : (running ? "执行中 (可发送纠偏)" : "就绪");
   document.getElementById("send-btn").textContent = running ? "纠偏" : "发送";
   document.getElementById("stop-btn").classList.toggle("hidden", !running);

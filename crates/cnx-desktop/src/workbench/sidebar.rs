@@ -402,7 +402,7 @@ impl PiDesktopApp {
                                         div()
                                             .min_w_0()
                                             .truncate()
-                                            .child(self.tr("新线程", "New thread")),
+                                            .child(self.tr("新对话", "New thread")),
                                     )
                                     .child(
                                         div()
@@ -418,7 +418,7 @@ impl PiDesktopApp {
                                             }),
                                     ),
                             )
-                            .accessibility_label(self.tr("新线程", "New thread"))
+                            .accessibility_label(self.tr("新对话", "New thread"))
                             .on_click(
                                 cx.listener(|this, _, window, cx| {
                                     this.new_conversation(window, cx)

@@ -258,7 +258,7 @@ impl PiDesktopApp {
             let batch_mode = self.sidebar.sidebar_batch_mode;
             let is_zh = self.language == Language::Chinese;
 
-            let all_label = self.tr("全部线程", "All threads");
+            let all_label = self.tr("全部对话", "All threads");
             let running_label = self.tr("运行中", "Running");
             let approval_label = self.tr("待审批", "Awaiting approval");
             let pending_label = self.tr(
@@ -270,7 +270,7 @@ impl PiDesktopApp {
 
             let changes_label = self.tr("有文件变更", "With file changes");
             let goal_label = self.tr("含持续目标", "With active goal");
-            let errors_label = self.tr("出错线程", "With errors");
+            let errors_label = self.tr("出错对话", "With errors");
 
             let sort_recent_lbl = self.tr("排序：最近活跃", "Sort: Updated");
             let sort_created_lbl = self.tr("排序：创建时间", "Sort: Created");
@@ -1038,12 +1038,12 @@ impl PiDesktopApp {
                         }
 
                         let app = cx.entity().downgrade();
-                        let new_thread_lbl = self.tr("新建线程", "New Thread");
+                        let new_thread_lbl = self.tr("新建对话", "New Thread");
                         let new_wt_lbl =
-                            self.tr("新建 Worktree 隔离线程", "New Worktree Thread");
+                            self.tr("新建 Worktree 隔离对话", "New Worktree Thread");
                         let remote_enabled = self.remote_sandbox_plugin_enabled();
                         let new_remote_lbl =
-                            self.tr("新建远程容器线程", "New Remote Sandbox Thread");
+                            self.tr("新建远程容器对话", "New Remote Sandbox Thread");
                         let active_eff_remote = active_group.then(|| self.effective_direct_remote().clone());
                         let ssh_hosts_for_menu: Vec<(String, String)> = if active_group {
                             self.sync_remote
@@ -1447,9 +1447,9 @@ impl PiDesktopApp {
                                 if unpinned_active.is_empty() {
                                     if pinned_active.is_empty() {
                                         let empty_lbl = if !query.is_empty() || has_active_filter {
-                                            self.tr("无匹配线程", "No matching threads")
+                                            self.tr("无匹配对话", "No matching threads")
                                         } else {
-                                            self.tr("暂无线程", "No threads")
+                                            self.tr("暂无对话", "No threads")
                                         };
                                         group_col = group_col.child(
                                             div()
@@ -2148,7 +2148,7 @@ impl PiDesktopApp {
             )
             .child({
                 let app = cx.entity().downgrade();
-                let open_lbl = self.tr("打开线程", "Open thread");
+                let open_lbl = self.tr("打开对话", "Open thread");
                 let split_lbl = self.tr("分屏并排打开", "Open in Split Pane");
                 let r_open = project_root.to_path_buf();
                 let tid_open = pop_tid.clone();

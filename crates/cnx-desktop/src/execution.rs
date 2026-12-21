@@ -761,7 +761,7 @@ impl PiDesktopApp {
         if !needs_async_mentions {
             self.persist_active_session();
             cx.emit(projects::ProjectEvent::RefreshTree);
-            if !self.persistence.storage_error.is_empty() {
+            if self.persistence.storage_read_failed {
                 self.fail_unsaved_run_for_session(&session_id, cx);
                 return;
             }
@@ -856,7 +856,7 @@ impl PiDesktopApp {
                 }
                 this.sync_active_run_view();
                 this.persist_active_session();
-                if !this.persistence.storage_error.is_empty() {
+                if this.persistence.storage_read_failed {
                     this.fail_unsaved_run_for_session(&session_id, cx);
                     return;
                 }

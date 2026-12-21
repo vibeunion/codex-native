@@ -49,7 +49,7 @@ impl PiDesktopApp {
             target.messages.push(call);
         }
         self.persist_active_session();
-        if !self.persistence.storage_error.is_empty() {
+        if self.persistence.storage_read_failed {
             let err_msg = self
                 .tr(
                     "历史记录无法保存，命令未启动。",

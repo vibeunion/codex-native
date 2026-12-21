@@ -360,7 +360,7 @@ impl PiDesktopApp {
                         .p_0()
                         .rounded(px(6.))
                         .disabled(busy)
-                        .tooltip(self.tr("从此节点分叉新线程", "Fork thread from here"))
+                        .tooltip(self.tr("从此节点分叉新对话", "Fork thread from here"))
                         .child(
                             Icon::new(Glyph::Blocks)
                                 .size(px(13.))

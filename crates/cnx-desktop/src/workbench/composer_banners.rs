@@ -232,6 +232,9 @@ impl PiDesktopApp {
                                     Button::new("safe-mode-enter-btn")
                                         .primary()
                                         .xsmall()
+                                        .accessibility_label(
+                                            self.tr("启用安全模式", "Enter Safe Mode"),
+                                        )
                                         .child(self.tr("启用安全模式", "Enter Safe Mode"))
                                         .on_click(cx.listener(|this, _, _, cx| {
                                             this.enter_crash_safe_mode_action(cx);
@@ -239,9 +242,22 @@ impl PiDesktopApp {
                                 )
                             })
                             .child(
+                                Button::new("safe-mode-copy-diag-btn")
+                                    .outline()
+                                    .xsmall()
+                                    .accessibility_label(
+                                        self.tr("复制崩溃诊断", "Copy Crash Report"),
+                                    )
+                                    .child(self.tr("复制崩溃诊断", "Copy Crash Report"))
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.copy_local_diagnostic_report_action(window, cx);
+                                    })),
+                            )
+                            .child(
                                 Button::new("safe-mode-dismiss-btn")
                                     .ghost()
                                     .xsmall()
+                                    .accessibility_label(self.tr("退出提示", "Dismiss"))
                                     .child(self.tr("退出提示", "Dismiss"))
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.dismiss_crash_safe_mode_banner_action(cx);
@@ -639,6 +655,7 @@ impl PiDesktopApp {
                                         Button::new("resume-interrupted-24h-btn")
                                             .primary()
                                             .xsmall()
+                                            .accessibility_label(self.tr("继续执行", "Resume"))
                                             .child(self.tr("继续执行", "Resume"))
                                             .on_click(cx.listener(|this, _, _, cx| {
                                                 this.resume_interrupted_24h_session(cx);
@@ -648,6 +665,7 @@ impl PiDesktopApp {
                                         Button::new("dismiss-interrupted-24h-btn")
                                             .ghost()
                                             .xsmall()
+                                            .accessibility_label(self.tr("忽略", "Dismiss"))
                                             .child(self.tr("忽略", "Dismiss"))
                                             .on_click(cx.listener(move |this, _, _, cx| {
                                                 this.aux_ui

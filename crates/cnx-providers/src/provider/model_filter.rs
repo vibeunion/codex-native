@@ -375,11 +375,7 @@ pub fn is_superseded_gateway_model(model_id: &str, peer_ids: &[&str]) -> bool {
     let has_kimi_k2_or_newer = peer_slugs
         .iter()
         .any(|p| p.starts_with("kimi-k2") || p.starts_with("kimi-k3"));
-    if has_kimi_k2_or_newer && slug.starts_with("moonshot-v1-") {
-        return true;
-    }
-
-    false
+    has_kimi_k2_or_newer && slug.starts_with("moonshot-v1-")
 }
 
 /// Computes a descending priority score so flagship latest-generation models sort first

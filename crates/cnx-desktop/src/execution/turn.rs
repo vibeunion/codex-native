@@ -1058,7 +1058,7 @@ impl PiDesktopApp {
                                 }
                                 this.capture_tool_baseline_for_session(&session_id, &checkpoint.call);
                                 this.persist_active_session_sync();
-                                if !this.persistence.storage_error.is_empty() {
+                                if this.persistence.storage_read_failed {
                                     anyhow::bail!("{}", this.persistence.storage_error);
                                 }
                                 Ok(())

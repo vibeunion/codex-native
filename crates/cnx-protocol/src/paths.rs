@@ -7,6 +7,30 @@ pub fn user_home_dir() -> Option<PathBuf> {
         .map(PathBuf::from)
 }
 
+fn default_fallback_parent_dir() -> Option<PathBuf> {
+    std::env::var_os("LOCALAPPDATA")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| {
+            std::env::var_os("XDG_DATA_HOME")
+                .filter(|v| !v.is_empty())
+                .map(PathBuf::from)
+        })
+        .or_else(|| Some(std::env::temp_dir()))
+}
+
+/// Returns a user-writable fallback managed state root (e.g. `%LOCALAPPDATA%\codex-native`)
+/// distinct from `current_root`, used when an individual workspace state subdirectory under
+/// `current_root` has broken or Administrator-owned permissions.
+pub fn default_fallback_managed_data_dir(current_root: &Path) -> Option<PathBuf> {
+    let parent = default_fallback_parent_dir().filter(|p| !p.as_os_str().is_empty())?;
+    let mut fallback = parent.join("codex-native");
+    if fallback == current_root {
+        fallback = parent.join("codex-native-user");
+    }
+    Some(fallback)
+}
+
 pub fn default_managed_data_dir() -> Option<PathBuf> {
     let explicit = std::env::var_os("APP_STATE_DIR")
         .or_else(|| std::env::var_os("CODEX_NATIVE_STATE_DIR"))
@@ -19,16 +43,10 @@ pub fn default_managed_data_dir() -> Option<PathBuf> {
     DEFAULT_DIR
         .get_or_init(|| {
             let primary = resolve_managed_data_dir(None, user_home_dir())?;
-            let fallback_parent = std::env::var_os("LOCALAPPDATA")
-                .filter(|v| !v.is_empty())
-                .map(PathBuf::from)
-                .or_else(|| {
-                    std::env::var_os("XDG_DATA_HOME")
-                        .filter(|v| !v.is_empty())
-                        .map(PathBuf::from)
-                })
-                .or_else(|| Some(std::env::temp_dir()));
-            Some(ensure_writable_managed_data_dir(primary, fallback_parent))
+            Some(ensure_writable_managed_data_dir(
+                primary,
+                default_fallback_parent_dir(),
+            ))
         })
         .clone()
 }
@@ -95,12 +113,53 @@ fn file_denies_write(path: &Path) -> bool {
     )
 }
 
+/// Verifies that a per-workspace state directory (`<root>/<ws_hash>`) and its lock/metadata files
+/// are writable by the current user process.
+pub fn is_workspace_state_dir_writable(sub: &Path) -> bool {
+    if sub.exists() {
+        if !sub.is_dir() {
+            return false;
+        }
+        let lock_path = sub.join("desktop.lock");
+        let json_path = sub.join("desktop.json");
+        clear_readonly_attr(&lock_path);
+        if !probe_dir_write(sub)
+            || file_denies_write(&lock_path)
+            || file_denies_write(&json_path)
+            || lock_path.is_dir()
+        {
+            return false;
+        }
+        let sessions_dir = sub.join("sessions");
+        if sessions_dir.is_dir() && !probe_dir_write(&sessions_dir) {
+            return false;
+        }
+        return true;
+    }
+    sub.parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .is_some_and(|parent| fs::create_dir_all(parent).is_ok() && probe_dir_write(parent))
+}
+
+/// Copies readable workspace history (excluding `.lock` / `.tmp` files) from `src_ws_dir` to
+/// `dst_ws_dir` when isolating an unwritable workspace folder into a user-writable fallback root.
+pub fn migrate_workspace_state_dir(src_ws_dir: &Path, dst_ws_dir: &Path) -> bool {
+    if fs::create_dir_all(dst_ws_dir).is_err() || !probe_dir_write(dst_ws_dir) {
+        return false;
+    }
+    if src_ws_dir.is_dir() {
+        copy_readable_state_tree(src_ws_dir, dst_ws_dir, 0);
+    }
+    true
+}
+
 fn is_state_tree_writable(root: &Path) -> bool {
     if fs::create_dir_all(root).is_err() || !probe_dir_write(root) {
         return false;
     }
     clear_readonly_attr(&root.join("projects.lock"));
-    if file_denies_write(&root.join("projects.json"))
+    if file_denies_write(&root.join("projects.lock"))
+        || file_denies_write(&root.join("projects.json"))
         || file_denies_write(&root.join("providers.json"))
         || file_denies_write(&root.join("credentials.json"))
         || file_denies_write(&root.join(".dpapi_master_key"))
@@ -114,12 +173,7 @@ fn is_state_tree_writable(root: &Path) -> bool {
             if !sub.is_dir() {
                 continue;
             }
-            let desktop_json = sub.join("desktop.json");
-            if !desktop_json.exists() {
-                continue;
-            }
-            clear_readonly_attr(&sub.join("desktop.lock"));
-            if !probe_dir_write(&sub) || file_denies_write(&desktop_json) {
+            if !is_workspace_state_dir_writable(&sub) {
                 return false;
             }
         }
@@ -570,5 +624,46 @@ mod tests {
         super::remove_file_clearing_readonly(&target).unwrap();
         assert!(!target.exists());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn workspace_subdir_with_only_lock_is_probed_and_migrated_cleanly() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let base = std::env::temp_dir().join(format!("cnx_lock_only_subdir_{nanos}"));
+        let primary = base.join("primary");
+        let fallback_parent = base.join("localappdata");
+        let poisoned_sub = primary.join("a530c399c9109bce");
+        std::fs::create_dir_all(&poisoned_sub).unwrap();
+        // No desktop.json exists here, only an elevated-run residual desktop.lock.
+        std::fs::write(poisoned_sub.join("desktop.lock"), b"").unwrap();
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&poisoned_sub, std::fs::Permissions::from_mode(0o555))
+                .unwrap();
+            assert!(!super::is_workspace_state_dir_writable(&poisoned_sub));
+            let chosen = super::ensure_writable_managed_data_dir(
+                primary.clone(),
+                Some(fallback_parent.clone()),
+            );
+            std::fs::set_permissions(&poisoned_sub, std::fs::Permissions::from_mode(0o755))
+                .unwrap();
+            assert_eq!(chosen, fallback_parent.join("codex-native"));
+        }
+
+        let dst_ws = fallback_parent.join("codex-native/a530c399c9109bce");
+        std::fs::write(
+            poisoned_sub.join("desktop.json"),
+            br#"{"store_revision":3}"#,
+        )
+        .unwrap();
+        assert!(super::migrate_workspace_state_dir(&poisoned_sub, &dst_ws));
+        assert!(dst_ws.join("desktop.json").is_file());
+        assert!(!dst_ws.join("desktop.lock").exists());
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

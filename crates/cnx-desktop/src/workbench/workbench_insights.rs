@@ -888,7 +888,13 @@ impl PiDesktopApp {
                 s.contains("ok") || s.contains("complete") || s.contains("success")
             })
             .count();
-        let rate_pct = (ok_runs * 100).checked_div(total_runs).unwrap_or(100);
+        let telemetry_summary = format_automation_telemetry_summary(
+            wt_isolated,
+            total_rules,
+            ok_runs,
+            total_runs,
+            is_zh,
+        );
 
         div()
             .v_flex()
@@ -913,15 +919,7 @@ impl PiDesktopApp {
                                 div()
                                     .text_size(px(12.))
                                     .text_color(rgb(c.text_primary))
-                                    .child(if is_zh {
-                                        format!(
-                                            "工程自动化健康度：Worktree 隔离 {wt_isolated}/{total_rules} · 历史运行 {total_runs} 次（成功率 {rate_pct}%）"
-                                        )
-                                    } else {
-                                        format!(
-                                            "Automation Telemetry: {wt_isolated}/{total_rules} worktree-isolated · {total_runs} runs ({rate_pct}% success)"
-                                        )
-                                    }),
+                                    .child(telemetry_summary),
                             )
                             .when(total_runs > 0, |row| {
                                 row.child(
@@ -1202,9 +1200,45 @@ impl PiDesktopApp {
     }
 }
 
+pub(crate) fn format_automation_telemetry_summary(
+    wt_isolated: usize,
+    total_rules: usize,
+    ok_runs: usize,
+    total_runs: usize,
+    is_zh: bool,
+) -> String {
+    match ok_runs.saturating_mul(100).checked_div(total_runs) {
+        None => {
+            if is_zh {
+                format!(
+                    "工程自动化健康度：Worktree 隔离 {wt_isolated}/{total_rules} · 历史运行 0 次（暂无运行记录）"
+                )
+            } else {
+                format!(
+                    "Automation Telemetry: {wt_isolated}/{total_rules} worktree-isolated · 0 runs (no run history)"
+                )
+            }
+        }
+        Some(rate_pct) => {
+            if is_zh {
+                format!(
+                    "工程自动化健康度：Worktree 隔离 {wt_isolated}/{total_rules} · 历史运行 {total_runs} 次（成功率 {rate_pct}%）"
+                )
+            } else {
+                format!(
+                    "Automation Telemetry: {wt_isolated}/{total_rules} worktree-isolated · {total_runs} runs ({rate_pct}% success)"
+                )
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{compute_diff_architecture_hotspots, is_readonly_safe_tool_name};
+    use super::{
+        compute_diff_architecture_hotspots, format_automation_telemetry_summary,
+        is_readonly_safe_tool_name,
+    };
 
     #[core::prelude::v1::test]
     fn architecture_hotspots_rank_public_api_and_flag_test_coverage() {
@@ -1226,5 +1260,19 @@ mod tests {
         assert_eq!(rep.hotspots[0].risk_level, "HIGH");
         assert!(is_readonly_safe_tool_name("read_file"));
         assert!(!is_readonly_safe_tool_name("bash"));
+    }
+
+    #[core::prelude::v1::test]
+    fn automation_telemetry_summary_avoids_misleading_100_percent_when_zero_runs() {
+        let zh_zero = format_automation_telemetry_summary(1, 2, 0, 0, true);
+        assert!(zh_zero.contains("历史运行 0 次（暂无运行记录）"));
+        assert!(!zh_zero.contains("100%"));
+
+        let en_zero = format_automation_telemetry_summary(1, 2, 0, 0, false);
+        assert!(en_zero.contains("0 runs (no run history)"));
+        assert!(!en_zero.contains("100%"));
+
+        let zh_non_zero = format_automation_telemetry_summary(2, 2, 3, 4, true);
+        assert!(zh_non_zero.contains("历史运行 4 次（成功率 75%）"));
     }
 }

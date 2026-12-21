@@ -422,6 +422,34 @@ impl PiDesktopApp {
         };
     }
 
+    pub fn sync_save_worker_error(&mut self) {
+        if self.persistence.storage_read_failed {
+            return;
+        }
+        self.persistence.storage_error = match self.persistence.save_worker.last_error() {
+            Some(error) => format!("保存失败 / Save failed: {error}"),
+            None => String::new(),
+        };
+    }
+
+    pub fn retry_persist_active_session_action(&mut self, cx: &mut Context<Self>) {
+        if self.persistence.storage_read_failed {
+            return;
+        }
+        self.persistence.save_worker.clear_last_error();
+        self.persist_active_session_sync();
+        cx.notify();
+    }
+
+    pub fn dismiss_storage_warning_action(&mut self, cx: &mut Context<Self>) {
+        if self.persistence.storage_read_failed {
+            return;
+        }
+        self.persistence.save_worker.clear_last_error();
+        self.persistence.storage_error.clear();
+        cx.notify();
+    }
+
     pub fn persist_active_session_sync(&mut self) {
         if self.persistence.storage_read_failed {
             return;

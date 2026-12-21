@@ -150,7 +150,7 @@ impl SaveWorker {
                                 locked.save_session_ops_only(&merged_dirty, &merged_removed)
                             }
                         }
-                        .map_err(|e| e.to_string());
+                        .map_err(|e| format!("{e:#}"));
                         match &outcome {
                             Ok(()) => {
                                 *err_slot.lock().unwrap_or_else(|e| e.into_inner()) = None;
@@ -360,6 +360,10 @@ impl SaveWorker {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .clone()
+    }
+
+    pub fn clear_last_error(&self) {
+        *self.last_error.lock().unwrap_or_else(|e| e.into_inner()) = None;
     }
 }
 
