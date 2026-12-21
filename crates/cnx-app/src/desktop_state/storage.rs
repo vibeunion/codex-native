@@ -1143,15 +1143,8 @@ impl Store {
     }
 
     pub(super) fn lock_state(&self) -> anyhow::Result<StateLock> {
-        let mut options = OpenOptions::new();
-        options.read(true).write(true).create(true).truncate(false);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            options.mode(0o600);
-        }
         // The lock file remains stable while desktop.json is atomically replaced.
-        let lock = options.open(self.path.with_extension("lock"))?;
+        let lock = open_state_lock_file(&self.path.with_extension("lock"))?;
         lock.try_lock()
             .context("另一个实例正在保存 / Another instance is saving")?;
         Ok(StateLock(lock))
@@ -1202,6 +1195,120 @@ fn sync_parent_dir(dir: &Path) {
     }
 }
 
+fn clear_readonly_if_set(path: &Path) {
+    let Ok(meta) = fs::metadata(path) else {
+        return;
+    };
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = meta.permissions().mode();
+        if mode & 0o200 == 0 {
+            let _ = fs::set_permissions(path, fs::Permissions::from_mode(mode | 0o200));
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let mut perms = meta.permissions();
+        if perms.readonly() {
+            perms.set_readonly(false);
+            let _ = fs::set_permissions(path, perms);
+        }
+    }
+}
+
+fn fallback_temp_lock_path(lock_path: &Path) -> PathBuf {
+    let hash = lock_path
+        .to_string_lossy()
+        .bytes()
+        .fold(0xcbf29ce484222325u64, |hash, byte| {
+            (hash ^ u64::from(byte)).wrapping_mul(0x100000001b3)
+        });
+    std::env::temp_dir().join(format!("cnx-state-lock-{hash:016x}.lock"))
+}
+
+fn open_state_lock_file(lock_path: &Path) -> anyhow::Result<fs::File> {
+    let mut options = OpenOptions::new();
+    options.read(true).write(true).create(true).truncate(false);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    match options.open(lock_path) {
+        Ok(file) => Ok(file),
+        Err(err) if err.kind() == std::io::ErrorKind::PermissionDenied => {
+            clear_readonly_if_set(lock_path);
+            if let Ok(file) = options.open(lock_path) {
+                return Ok(file);
+            }
+            let fallback = fallback_temp_lock_path(lock_path);
+            options
+                .open(&fallback)
+                .with_context(|| format!("failed opening state lock {}", lock_path.display()))
+        }
+        Err(err) => {
+            Err(err).with_context(|| format!("failed opening state lock {}", lock_path.display()))
+        }
+    }
+}
+
+fn is_retryable_replace_error(err: &std::io::Error) -> bool {
+    err.kind() == std::io::ErrorKind::PermissionDenied
+        || matches!(err.raw_os_error(), Some(5 | 32 | 33))
+}
+
+fn replace_atomic_target(
+    temp: &Path,
+    target: &Path,
+    bytes: &[u8],
+    sync: bool,
+) -> anyhow::Result<()> {
+    const RETRY_DELAYS_MS: [u64; 6] = [5, 10, 20, 40, 80, 120];
+
+    let mut last_err = match fs::rename(temp, target) {
+        Ok(()) => return Ok(()),
+        Err(err) => err,
+    };
+
+    if is_retryable_replace_error(&last_err) {
+        clear_readonly_if_set(target);
+        for delay_ms in RETRY_DELAYS_MS {
+            std::thread::sleep(std::time::Duration::from_millis(delay_ms));
+            clear_readonly_if_set(target);
+            match fs::rename(temp, target) {
+                Ok(()) => return Ok(()),
+                Err(err) => {
+                    last_err = err;
+                    if !is_retryable_replace_error(&last_err) {
+                        break;
+                    }
+                }
+            }
+        }
+        // Windows MoveFileExW can fail with ERROR_ACCESS_DENIED (5) when security filters block
+        // atomic replace even though the target file itself is writable in-place.
+        if last_err.kind() == std::io::ErrorKind::PermissionDenied {
+            let mut direct_opts = OpenOptions::new();
+            direct_opts.write(true).create(true).truncate(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                direct_opts.mode(0o600);
+            }
+            if let Ok(mut direct) = direct_opts.open(target) {
+                if direct.write_all(bytes).is_ok() && (!sync || direct.sync_all().is_ok()) {
+                    drop(direct);
+                    let _ = fs::remove_file(temp);
+                    return Ok(());
+                }
+            }
+        }
+    }
+
+    Err(last_err).with_context(|| format!("failed replacing {}", target.display()))
+}
+
 fn write_atomic_file(dir: &Path, target: &Path, bytes: &[u8], sync: bool) -> anyhow::Result<()> {
     let temp = dir.join(format!("{}.tmp", new_id()));
     let mut options = OpenOptions::new();
@@ -1211,14 +1318,18 @@ fn write_atomic_file(dir: &Path, target: &Path, bytes: &[u8], sync: bool) -> any
         use std::os::unix::fs::OpenOptionsExt;
         options.mode(0o600);
     }
-    let mut file = options.open(&temp)?;
+    let mut file = options
+        .open(&temp)
+        .with_context(|| format!("failed creating temp file in {}", dir.display()))?;
     let written = (|| -> anyhow::Result<()> {
-        file.write_all(bytes)?;
+        file.write_all(bytes)
+            .with_context(|| format!("failed writing temp file for {}", target.display()))?;
         if sync {
-            file.sync_all()?;
+            file.sync_all()
+                .with_context(|| format!("failed syncing temp file for {}", target.display()))?;
         }
         drop(file);
-        fs::rename(&temp, target)?;
+        replace_atomic_target(&temp, target, bytes, sync)?;
         if sync {
             sync_parent_dir(dir);
         }
@@ -1241,14 +1352,16 @@ pub fn validate_endpoint(endpoint: &str) -> bool {
 }
 
 pub fn state_root() -> PathBuf {
-    resolve_state_root(
-        std::env::var_os("APP_STATE_DIR")
-            .or_else(|| std::env::var_os("CODEX_NATIVE_STATE_DIR"))
-            .map(PathBuf::from),
-        std::env::var_os("HOME")
-            .or_else(|| std::env::var_os("USERPROFILE"))
-            .map(PathBuf::from),
-    )
+    cnx_protocol::paths::default_managed_data_dir().unwrap_or_else(|| {
+        resolve_state_root(
+            std::env::var_os("APP_STATE_DIR")
+                .or_else(|| std::env::var_os("CODEX_NATIVE_STATE_DIR"))
+                .map(PathBuf::from),
+            std::env::var_os("HOME")
+                .or_else(|| std::env::var_os("USERPROFILE"))
+                .map(PathBuf::from),
+        )
+    })
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -1460,18 +1573,7 @@ impl ProjectRegistryStore {
             use std::os::unix::fs::PermissionsExt;
             fs::set_permissions(parent, fs::Permissions::from_mode(0o700))?;
         }
-        let mut lock_options = OpenOptions::new();
-        lock_options
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            lock_options.mode(0o600);
-        }
-        let lock_file = lock_options.open(parent.join("projects.lock"))?;
+        let lock_file = open_state_lock_file(&parent.join("projects.lock"))?;
         lock_file
             .lock()
             .context("Failed locking project registry for save")?;

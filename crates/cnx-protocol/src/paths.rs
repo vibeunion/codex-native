@@ -8,12 +8,29 @@ pub fn user_home_dir() -> Option<PathBuf> {
 }
 
 pub fn default_managed_data_dir() -> Option<PathBuf> {
-    resolve_managed_data_dir(
-        std::env::var_os("APP_STATE_DIR")
-            .or_else(|| std::env::var_os("CODEX_NATIVE_STATE_DIR"))
-            .map(PathBuf::from),
-        user_home_dir(),
-    )
+    let explicit = std::env::var_os("APP_STATE_DIR")
+        .or_else(|| std::env::var_os("CODEX_NATIVE_STATE_DIR"))
+        .map(PathBuf::from)
+        .filter(|path| !path.as_os_str().is_empty());
+    if explicit.is_some() {
+        return explicit;
+    }
+    static DEFAULT_DIR: std::sync::OnceLock<Option<PathBuf>> = std::sync::OnceLock::new();
+    DEFAULT_DIR
+        .get_or_init(|| {
+            let primary = resolve_managed_data_dir(None, user_home_dir())?;
+            let fallback_parent = std::env::var_os("LOCALAPPDATA")
+                .filter(|v| !v.is_empty())
+                .map(PathBuf::from)
+                .or_else(|| {
+                    std::env::var_os("XDG_DATA_HOME")
+                        .filter(|v| !v.is_empty())
+                        .map(PathBuf::from)
+                })
+                .or_else(|| Some(std::env::temp_dir()));
+            Some(ensure_writable_managed_data_dir(primary, fallback_parent))
+        })
+        .clone()
 }
 
 pub fn resolve_managed_data_dir(
@@ -26,6 +43,138 @@ pub fn resolve_managed_data_dir(
     home_dir
         .filter(|path| !path.as_os_str().is_empty())
         .map(|home| home.join(".local/share/codex-native"))
+}
+
+fn clear_readonly_attr(path: &Path) {
+    let Ok(meta) = fs::metadata(path) else {
+        return;
+    };
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = meta.permissions().mode();
+        if mode & 0o200 == 0 {
+            let _ = fs::set_permissions(path, fs::Permissions::from_mode(mode | 0o200));
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let mut perms = meta.permissions();
+        if perms.readonly() {
+            perms.set_readonly(false);
+            let _ = fs::set_permissions(path, perms);
+        }
+    }
+}
+
+fn probe_dir_write(dir: &Path) -> bool {
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    let probe = dir.join(format!(".cnx-write-probe-{}-{nanos}", std::process::id()));
+    let ok = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&probe)
+        .is_ok();
+    if ok {
+        let _ = fs::remove_file(&probe);
+    }
+    ok
+}
+
+fn file_denies_write(path: &Path) -> bool {
+    if !path.is_file() {
+        return false;
+    }
+    clear_readonly_attr(path);
+    matches!(
+        fs::OpenOptions::new().write(true).open(path),
+        Err(err) if err.kind() == std::io::ErrorKind::PermissionDenied
+    )
+}
+
+fn is_state_tree_writable(root: &Path) -> bool {
+    if fs::create_dir_all(root).is_err() || !probe_dir_write(root) {
+        return false;
+    }
+    if file_denies_write(&root.join("projects.json"))
+        || file_denies_write(&root.join("providers.json"))
+    {
+        return false;
+    }
+    if let Ok(entries) = fs::read_dir(root) {
+        for entry in entries.flatten() {
+            let sub = entry.path();
+            if !sub.is_dir() {
+                continue;
+            }
+            let desktop_json = sub.join("desktop.json");
+            if !desktop_json.exists() {
+                continue;
+            }
+            clear_readonly_attr(&sub.join("desktop.lock"));
+            if !probe_dir_write(&sub) || file_denies_write(&desktop_json) {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+fn copy_readable_state_tree(src: &Path, dst: &Path, depth: usize) {
+    if depth > 4 || !src.is_dir() {
+        return;
+    }
+    if fs::create_dir_all(dst).is_err() {
+        return;
+    }
+    let Ok(entries) = fs::read_dir(src) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let src_path = entry.path();
+        let name = entry.file_name();
+        let name_str = name.to_string_lossy();
+        if name_str.ends_with(".lock")
+            || name_str.ends_with(".tmp")
+            || name_str.starts_with(".cnx-write-probe-")
+        {
+            continue;
+        }
+        let dst_path = dst.join(&name);
+        if src_path.is_dir() {
+            copy_readable_state_tree(&src_path, &dst_path, depth + 1);
+        } else if src_path.is_file() && !dst_path.exists() && fs::copy(&src_path, &dst_path).is_ok()
+        {
+            clear_readonly_attr(&dst_path);
+        }
+    }
+}
+
+/// Ensures the managed state directory is writable, falling back to `<fallback_parent>/codex-native`
+/// (e.g. `%LOCALAPPDATA%\codex-native` on Windows) and migrating readable history if the primary
+/// `.local/share/codex-native` tree has broken or Administrator-owned permissions.
+pub fn ensure_writable_managed_data_dir(
+    primary: PathBuf,
+    fallback_parent: Option<PathBuf>,
+) -> PathBuf {
+    if is_state_tree_writable(&primary) {
+        return primary;
+    }
+    let Some(parent) = fallback_parent.filter(|p| !p.as_os_str().is_empty()) else {
+        return primary;
+    };
+    let mut fallback = parent.join("codex-native");
+    if fallback == primary {
+        fallback = parent.join("codex-native-user");
+    }
+    if fs::create_dir_all(&fallback).is_ok() && probe_dir_write(&fallback) {
+        copy_readable_state_tree(&primary, &fallback, 0);
+        return fallback;
+    }
+    primary
 }
 
 /// Strips Windows extended-length verbatim prefixes (`\\?\C:\...` -> `C:\...` and
@@ -222,5 +371,45 @@ mod tests {
         let read = super::read_contained_utf8(&dir, &file, 25).expect("should read");
         assert!(read.ends_with("… [truncated]"));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ensure_writable_managed_data_dir_keeps_writable_or_migrates_to_fallback() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let base = std::env::temp_dir().join(format!("cnx_writable_dir_test_{nanos}"));
+        let primary = base.join("primary");
+        let fallback_parent = base.join("localappdata");
+
+        // Writable primary is kept directly.
+        let chosen =
+            super::ensure_writable_managed_data_dir(primary.clone(), Some(fallback_parent.clone()));
+        assert_eq!(chosen, primary);
+
+        // Seed readable state files, then lock primary directory on Unix to simulate ACL denial.
+        let sub = primary.join("0123456789abcdef");
+        std::fs::create_dir_all(&sub).unwrap();
+        std::fs::write(primary.join("projects.json"), br#"{"entries":[]}"#).unwrap();
+        std::fs::write(sub.join("desktop.json"), br#"{"store_revision":1}"#).unwrap();
+        std::fs::write(sub.join("desktop.lock"), b"").unwrap();
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&sub, std::fs::Permissions::from_mode(0o555)).unwrap();
+            let migrated = super::ensure_writable_managed_data_dir(
+                primary.clone(),
+                Some(fallback_parent.clone()),
+            );
+            std::fs::set_permissions(&sub, std::fs::Permissions::from_mode(0o755)).unwrap();
+            assert_eq!(migrated, fallback_parent.join("codex-native"));
+            assert!(migrated.join("projects.json").is_file());
+            assert!(migrated.join("0123456789abcdef/desktop.json").is_file());
+            assert!(!migrated.join("0123456789abcdef/desktop.lock").exists());
+        }
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

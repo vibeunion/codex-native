@@ -93,9 +93,15 @@ fn is_installed_app_or_system_launch_dir_with_exe(dir: &Path, exe_dir: Option<&P
     if lower.ends_with(r"\windows\system32") || lower.ends_with("/windows/system32") {
         return true;
     }
+    let norm_dir =
+        normalize_workspace_path(dir.canonicalize().unwrap_or_else(|_| dir.to_path_buf()));
+    if !norm_dir.join(".git").exists()
+        && norm_dir.join("unins000.exe").is_file()
+        && (norm_dir.join("AppIcon.ico").is_file() || norm_dir.join("coreutils").is_dir())
+    {
+        return true;
+    }
     if let Some(exe_dir) = exe_dir {
-        let norm_dir =
-            normalize_workspace_path(dir.canonicalize().unwrap_or_else(|_| dir.to_path_buf()));
         let norm_exe = normalize_workspace_path(
             exe_dir
                 .canonicalize()
@@ -122,7 +128,10 @@ pub(crate) fn resolve_default_startup_workspace_dir() -> PathBuf {
     }
     if let Ok(registry) = desktop_state::ProjectRegistryStore::default_store().load() {
         for root in registry.roots() {
-            if !is_standalone_workspace(&root) && root.is_dir() {
+            if !is_standalone_workspace(&root)
+                && !is_installed_app_or_system_launch_dir(&root)
+                && root.is_dir()
+            {
                 return normalize_workspace_path(root);
             }
         }

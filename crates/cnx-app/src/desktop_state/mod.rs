@@ -1274,4 +1274,29 @@ mod tests {
         assert!(img_only.has_attachments());
         assert_eq!(img_only.display_preview(), "[1 image(s)]");
     }
+
+    #[test]
+    fn store_save_recovers_from_readonly_target_and_readonly_lock_files() {
+        let root = std::env::temp_dir().join(format!("readonly-recover-{}", new_id()));
+        fs::create_dir_all(&root).unwrap();
+        let store = Store::for_path(root.join("desktop.json"));
+        let mut saved = SavedDesktop::default();
+        saved.preferences.model = "initial-model".into();
+        store.save(&saved).unwrap();
+
+        let lock_path = root.join("desktop.lock");
+        for path in [&store.path, &lock_path] {
+            let mut perms = fs::metadata(path).unwrap().permissions();
+            perms.set_readonly(true);
+            fs::set_permissions(path, perms).unwrap();
+        }
+
+        saved.preferences.model = "updated-after-readonly".into();
+        store.save(&saved).unwrap();
+        assert_eq!(
+            store.load().unwrap().preferences.model,
+            "updated-after-readonly"
+        );
+        fs::remove_dir_all(root).unwrap();
+    }
 }

@@ -120,7 +120,7 @@ Root: HKCU; Subkey: "Software\Classes\{#AppUrlScheme}\shell\open\command"; Value
 
 [Run]
 Filename: "{app}\coreutils\coreutils.exe"; Parameters: "coreutils-manager refresh"; WorkingDir: "{app}\coreutils"; StatusMsg: "{cm:CoreutilsInitStatus}"; Flags: runhidden waituntilterminated skipifdoesntexist
-Filename: "{app}\{#AppExeName}"; Description: "{cm:LaunchProgram,{#AppName}}"; Flags: nowait postinstall skipifsilent
+Filename: "{app}\{#AppExeName}"; Description: "{cm:LaunchProgram,{#AppName}}"; Flags: nowait postinstall skipifsilent runasoriginaluser
 
 [UninstallDelete]
 Type: files; Name: "{app}\office-cli.exe"
