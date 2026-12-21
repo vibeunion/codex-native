@@ -43,9 +43,7 @@ pub(crate) fn apply_windows_compat_rendering_env() {
             .is_some_and(|path| path.is_file());
         if resolve_disable_direct_composition(explicit, compat, flag_file) {
             std::env::set_var("GPUI_DISABLE_DIRECT_COMPOSITION", "1");
-            tracing::info!(
-                "Windows compatibility rendering enabled: DirectComposition disabled"
-            );
+            tracing::info!("Windows compatibility rendering enabled: DirectComposition disabled");
         }
     }
 }
@@ -346,7 +344,11 @@ mod tests {
 
     #[test]
     fn resolve_disable_direct_composition_respects_explicit_and_fallback_flags() {
-        assert!(!resolve_disable_direct_composition(Some(false), Some(true), true));
+        assert!(!resolve_disable_direct_composition(
+            Some(false),
+            Some(true),
+            true
+        ));
         assert!(resolve_disable_direct_composition(Some(true), None, false));
         assert!(resolve_disable_direct_composition(None, Some(true), false));
         assert!(!resolve_disable_direct_composition(None, Some(false), true));

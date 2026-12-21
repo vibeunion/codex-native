@@ -4,9 +4,9 @@ compile_error!("Enable at least one runtime feature: codex-harness or cnx-native
 pub mod activity_grouping;
 pub mod agent;
 pub mod approval_overrides;
+pub mod branch_fanout;
 #[cfg(feature = "codex-harness")]
 pub mod codex_app_server;
-pub mod branch_fanout;
 pub mod compact;
 pub mod context_breakdown;
 pub mod identity;
@@ -24,8 +24,8 @@ pub mod swarm_bench;
 pub mod turn_runner;
 pub mod types;
 pub mod ui_flow_prefs;
-pub mod window_layout;
 pub mod usage_analytics;
+pub mod window_layout;
 pub mod workflow;
 pub mod workflow_control;
 pub mod workflow_journal;
