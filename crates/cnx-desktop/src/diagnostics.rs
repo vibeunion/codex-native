@@ -15,6 +15,7 @@ const MAX_LOG_BYTES: u64 = 5 * 1024 * 1024;
 const LOG_TAIL_LINES: usize = 80;
 pub(crate) const WINDOWS_DISABLE_DCOMP_FLAG_FILE: &str = "windows-disable-dcomp";
 
+#[cfg(any(target_os = "windows", test))]
 pub(crate) fn resolve_disable_direct_composition(
     explicit_env: Option<bool>,
     compat_env: Option<bool>,
