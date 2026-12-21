@@ -1217,6 +1217,7 @@ fn sync_parent_dir(dir: &Path) {
     }
 }
 
+#[cfg_attr(not(unix), allow(clippy::permissions_set_readonly_false))]
 fn clear_readonly_if_set(path: &Path) {
     let Ok(meta) = fs::metadata(path) else {
         return;

@@ -158,11 +158,10 @@ impl KeepAwakeController {
     pub fn is_active(&self) -> bool {
         #[cfg(target_os = "windows")]
         {
-            return self
-                .win32_guard
+            self.win32_guard
                 .lock()
                 .ok()
-                .is_some_and(|guard| guard.is_some());
+                .is_some_and(|guard| guard.is_some())
         }
         #[cfg(not(target_os = "windows"))]
         {

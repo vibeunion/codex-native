@@ -63,6 +63,7 @@ pub fn resolve_managed_data_dir(
         .map(|home| home.join(".local/share/codex-native"))
 }
 
+#[cfg_attr(not(unix), allow(clippy::permissions_set_readonly_false))]
 fn clear_readonly_attr(path: &Path) {
     let Ok(meta) = fs::metadata(path) else {
         return;
