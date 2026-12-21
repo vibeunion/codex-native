@@ -186,6 +186,18 @@ pub struct CodexProviderImportSummary {
     pub models_added: usize,
 }
 
+/// Build-time default gateway (`oem/brand.toml` `[provider]` + the baked
+/// `APP_PROVIDER_API_KEY`) that every install should expose as a usable
+/// channel, no matter whether a provider registry already exists on disk.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BakedProviderSeed {
+    pub name: String,
+    pub base_url: String,
+    pub wire_api: WireApi,
+    pub model: Option<String>,
+    pub api_key: Option<String>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ProviderRegistry {
@@ -715,6 +727,147 @@ mod tests {
         assert!(reg.channels.is_empty());
         assert!(reg.models.is_empty());
         assert!(reg.active_model_key.is_none());
+    }
+
+    #[test]
+    fn baked_provider_channel_is_seeded_even_when_registry_already_has_channels() {
+        let temp = tempfile::tempdir().unwrap();
+        let creds = CredentialStore::new(temp.path().join("credentials.json"));
+        let mut reg = ProviderRegistry::default();
+
+        let manual_id = reg.add_channel(
+            ChannelProfile {
+                id: String::new(),
+                name: "GLM Coding Plan".into(),
+                base_url: "https://open.bigmodel.cn/api/coding/paas/v4".into(),
+                wire_api: WireApi::ChatCompletions,
+                enabled: true,
+                source: ChannelSource::Manual,
+                created_at: 1,
+            },
+            &[("GLM 5.4", "glm-5.4")],
+        );
+        let manual_key = model_key_for(
+            &ModelSource::Channel {
+                channel_id: manual_id.clone(),
+            },
+            "glm-5.4",
+        );
+        assert!(reg.set_active_model_by_key(&manual_key));
+
+        let seed = BakedProviderSeed {
+            name: "Acme Model Gateway".into(),
+            base_url: "http://10.0.0.10:9010/v1".into(),
+            wire_api: WireApi::ChatCompletions,
+            model: Some("deepseek-v4-flash".into()),
+            api_key: Some("sk-baked".into()),
+        };
+        assert!(reg.ensure_baked_provider_channel(&seed, &creds));
+
+        let channel = reg
+            .channels
+            .iter()
+            .find(|c| c.name == "Acme Model Gateway")
+            .expect("baked gateway channel must exist");
+        assert!(channel.enabled);
+        assert_eq!(channel.base_url, "http://10.0.0.10:9010/v1");
+
+        let seeded_model = reg
+            .enabled_models()
+            .into_iter()
+            .find(|m| m.model_id == "deepseek-v4-flash")
+            .expect("baked model must be listed");
+        assert_eq!(seeded_model.origin, ModelOrigin::Builtin);
+
+        // Existing active model selection is preserved.
+        assert_eq!(reg.active_model_key.as_deref(), Some(manual_key.as_str()));
+
+        let stored = creds.get_channel_key(&channel.id).unwrap().unwrap();
+        assert_eq!(stored.api_key, "sk-baked");
+
+        // Idempotent: a second pass neither duplicates channels nor models.
+        let channels_before = reg.channels.len();
+        let models_before = reg.models.len();
+        assert!(!reg.ensure_baked_provider_channel(&seed, &creds));
+        assert_eq!(reg.channels.len(), channels_before);
+        assert_eq!(reg.models.len(), models_before);
+    }
+
+    #[test]
+    fn baked_provider_channel_adopts_legacy_default_channel_without_duplication() {
+        let temp = tempfile::tempdir().unwrap();
+        let creds = CredentialStore::new(temp.path().join("credentials.json"));
+        let mut reg = ProviderRegistry::default();
+        reg.migrate_from_legacy(
+            Some("http://10.0.0.10:9010/v1"),
+            "deepseek-v4-flash",
+            None,
+            true,
+            &creds,
+            &[("DeepSeek V4 Flash", "deepseek-v4-flash")],
+        );
+        assert_eq!(reg.channels.len(), 1);
+        assert_eq!(reg.channels[0].name, "Default Channel");
+
+        let seed = BakedProviderSeed {
+            name: "Acme Model Gateway".into(),
+            base_url: "http://10.0.0.10:9010/v1/".into(),
+            wire_api: WireApi::Responses,
+            model: Some("deepseek-v4-flash".into()),
+            api_key: Some("sk-baked".into()),
+        };
+        assert!(reg.ensure_baked_provider_channel(&seed, &creds));
+
+        assert_eq!(reg.channels.len(), 1);
+        assert_eq!(reg.channels[0].name, "Acme Model Gateway");
+        assert_eq!(reg.channels[0].wire_api, WireApi::Responses);
+        assert_eq!(
+            reg.models
+                .iter()
+                .filter(|m| m.model_id == "deepseek-v4-flash")
+                .count(),
+            1
+        );
+        let resolved = reg.resolve_active_target(&creds, None).unwrap();
+        assert_eq!(resolved.base_url, "http://10.0.0.10:9010/v1");
+        assert_eq!(resolved.bearer_token.as_deref(), Some("sk-baked"));
+    }
+
+    #[test]
+    fn fresh_empty_registry_with_baked_seed_does_not_leak_legacy_placeholder_models() {
+        let temp = tempfile::tempdir().unwrap();
+        let creds = CredentialStore::new(temp.path().join("credentials.json"));
+        let mut reg = ProviderRegistry::default();
+        // Mirrors bootstrap_provider_state on a fresh OEM install where user_explicit_api_base is None
+        // and user_has_env_api_key is false.
+        reg.migrate_from_legacy(
+            None,
+            "qwen3-coder",
+            None,
+            false,
+            &creds,
+            &[
+                ("SenseNova 6.8 Flash Lite", "sensenova-6.8-flash-lite"),
+                ("GPT-4o", "gpt-4o"),
+            ],
+        );
+        assert!(reg.channels.is_empty());
+        assert!(reg.models.is_empty());
+
+        let seed = BakedProviderSeed {
+            name: "Acme Model Gateway".into(),
+            base_url: "http://10.0.0.10:9010/v1".into(),
+            wire_api: WireApi::ChatCompletions,
+            model: Some("qwen3-coder".into()),
+            api_key: Some("sk-baked".into()),
+        };
+        assert!(reg.ensure_baked_provider_channel(&seed, &creds));
+        assert_eq!(reg.channels.len(), 1);
+        assert_eq!(reg.models.len(), 1);
+        assert_eq!(reg.models[0].model_id, "qwen3-coder");
+        let resolved = reg.resolve_active_target(&creds, None).unwrap();
+        assert_eq!(resolved.model_id, "qwen3-coder");
+        assert_eq!(resolved.bearer_token.as_deref(), Some("sk-baked"));
     }
 
     #[test]

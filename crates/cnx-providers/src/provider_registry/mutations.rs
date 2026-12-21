@@ -197,6 +197,19 @@ impl ProviderRegistry {
             .map(|c| c.id.clone())
     }
 
+    /// Find an existing channel that points at the same normalized base URL.
+    /// Used to keep build-time default channels deduplicated across restarts.
+    pub fn find_channel_id_by_base_url(&self, base_url: &str) -> Option<String> {
+        let clean_base = normalize_base_url(base_url);
+        if clean_base.is_empty() {
+            return None;
+        }
+        self.channels
+            .iter()
+            .find(|c| normalize_base_url(&c.base_url) == clean_base)
+            .map(|c| c.id.clone())
+    }
+
     pub fn upsert_channel(
         &mut self,
         profile: ChannelProfile,

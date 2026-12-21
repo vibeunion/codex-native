@@ -115,6 +115,42 @@ impl AppIdentity {
         )
     }
 
+    pub fn default_provider_name() -> Option<String> {
+        configured_or_baked(
+            "APP_DEFAULT_PROVIDER_NAME",
+            option_env!("CNX_BAKED_APP_DEFAULT_PROVIDER_NAME"),
+        )
+    }
+
+    pub fn default_provider_base_url() -> Option<String> {
+        configured_or_baked(
+            "APP_DEFAULT_PROVIDER_BASE_URL",
+            option_env!("CNX_BAKED_APP_DEFAULT_PROVIDER_BASE_URL"),
+        )
+    }
+
+    pub fn default_provider_wire_api() -> String {
+        configured_or_baked(
+            "APP_DEFAULT_PROVIDER_WIRE_API",
+            option_env!("CNX_BAKED_APP_DEFAULT_PROVIDER_WIRE_API"),
+        )
+        .unwrap_or_else(|| "chat_completions".into())
+    }
+
+    pub fn default_provider_model() -> Option<String> {
+        configured_or_baked(
+            "APP_DEFAULT_PROVIDER_MODEL",
+            option_env!("CNX_BAKED_APP_DEFAULT_PROVIDER_MODEL"),
+        )
+    }
+
+    pub fn default_provider_api_key() -> Option<String> {
+        configured_or_baked(
+            "APP_PROVIDER_API_KEY",
+            option_env!("CNX_BAKED_APP_PROVIDER_API_KEY"),
+        )
+    }
+
     pub fn template(&self, value: &str) -> String {
         value
             .replace("{brand}", &self.brand_name)
