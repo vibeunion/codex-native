@@ -880,9 +880,9 @@ impl SettingsPaneView {
     pub fn new<H: SettingsPaneHost>(
         host: Entity<H>,
         shell_kernel: Entity<ShellKernel>,
+        initial_epochs: (u64, u64),
         cx: &mut Context<Self>,
     ) -> Self {
-        let (_, ep) = host.read(cx).settings_epoch_gate();
         cx.observe(&host, |this, host, cx| {
             let (gate_active, cur) = host.read(cx).settings_epoch_gate();
             let decision = should_wake_sub_view(
@@ -902,7 +902,7 @@ impl SettingsPaneView {
         Self {
             shell_kernel,
             surface: Box::new(TypedSettingsSurface { host }),
-            last_seen_epochs: (ep.root_broadcast, ep.settings),
+            last_seen_epochs: initial_epochs,
         }
     }
 

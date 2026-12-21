@@ -37,8 +37,11 @@ pub(crate) struct ComposerView {
 }
 
 impl ComposerView {
-    pub(crate) fn new(app: Entity<PiDesktopApp>, cx: &mut Context<Self>) -> Self {
-        let ep = app.read(cx).sub_views.epochs.get();
+    pub(crate) fn new(
+        app: Entity<PiDesktopApp>,
+        initial_epochs: (u64, u64),
+        cx: &mut Context<Self>,
+    ) -> Self {
         cx.observe(&app, |this, app, cx| {
             if observe_sub_view_decision(
                 &app,
@@ -53,7 +56,7 @@ impl ComposerView {
         .detach();
         Self {
             app,
-            last_seen_epochs: (ep.root_broadcast, ep.composer),
+            last_seen_epochs: initial_epochs,
         }
     }
 }
@@ -102,8 +105,11 @@ pub(crate) struct SidebarView {
 }
 
 impl SidebarView {
-    pub(crate) fn new(app: Entity<PiDesktopApp>, cx: &mut Context<Self>) -> Self {
-        let ep = app.read(cx).sub_views.epochs.get();
+    pub(crate) fn new(
+        app: Entity<PiDesktopApp>,
+        initial_epochs: (u64, u64),
+        cx: &mut Context<Self>,
+    ) -> Self {
         cx.observe(&app, |this, app, cx| {
             if observe_sub_view_decision(
                 &app,
@@ -118,7 +124,7 @@ impl SidebarView {
         .detach();
         Self {
             app,
-            last_seen_epochs: (ep.root_broadcast, ep.sidebar),
+            last_seen_epochs: initial_epochs,
         }
     }
 }
@@ -152,8 +158,11 @@ pub(crate) struct TranscriptView {
 }
 
 impl TranscriptView {
-    pub(crate) fn new(app: Entity<PiDesktopApp>, cx: &mut Context<Self>) -> Self {
-        let ep = app.read(cx).sub_views.epochs.get();
+    pub(crate) fn new(
+        app: Entity<PiDesktopApp>,
+        initial_epochs: (u64, u64),
+        cx: &mut Context<Self>,
+    ) -> Self {
         cx.observe(&app, |this, app, cx| {
             if observe_sub_view_decision(
                 &app,
@@ -168,7 +177,7 @@ impl TranscriptView {
         .detach();
         Self {
             app,
-            last_seen_epochs: (ep.root_broadcast, ep.transcript),
+            last_seen_epochs: initial_epochs,
         }
     }
 }

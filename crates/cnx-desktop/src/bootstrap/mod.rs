@@ -149,20 +149,55 @@ impl PiDesktopApp {
     pub(crate) fn init_sub_views(&mut self, cx: &mut Context<Self>) {
         let app_entity = cx.entity();
         let shell_kernel = self.kernel_bridge.shell_kernel.clone();
-        self.sub_views.composer_view =
-            Some(cx.new(|cx| sub_views::ComposerView::new(app_entity.clone(), cx)));
+        // Capture the initial epochs while the host is already leased by this
+        // update. Constructors must not read the host entity here: GPUI panics
+        // on a re-entrant read of an entity that is currently being updated.
+        let epochs = self.sub_views.epochs.get();
+        self.sub_views.composer_view = Some(cx.new(|cx| {
+            sub_views::ComposerView::new(
+                app_entity.clone(),
+                (epochs.root_broadcast, epochs.composer),
+                cx,
+            )
+        }));
         self.sub_views.terminal_view = Some(cx.new(|cx| {
-            sub_views::TerminalDrawerView::new(app_entity.clone(), shell_kernel.clone(), cx)
+            sub_views::TerminalDrawerView::new(
+                app_entity.clone(),
+                shell_kernel.clone(),
+                (epochs.root_broadcast, epochs.terminal),
+                cx,
+            )
         }));
         self.sub_views.review_pane_view = Some(cx.new(|cx| {
-            sub_views::ReviewPaneView::new(app_entity.clone(), shell_kernel.clone(), cx)
+            sub_views::ReviewPaneView::new(
+                app_entity.clone(),
+                shell_kernel.clone(),
+                (epochs.root_broadcast, epochs.review),
+                cx,
+            )
         }));
-        self.sub_views.sidebar_view =
-            Some(cx.new(|cx| sub_views::SidebarView::new(app_entity.clone(), cx)));
-        self.sub_views.transcript_view =
-            Some(cx.new(|cx| sub_views::TranscriptView::new(app_entity.clone(), cx)));
-        self.sub_views.settings_view =
-            Some(cx.new(|cx| sub_views::SettingsPaneView::new(app_entity, shell_kernel, cx)));
+        self.sub_views.sidebar_view = Some(cx.new(|cx| {
+            sub_views::SidebarView::new(
+                app_entity.clone(),
+                (epochs.root_broadcast, epochs.sidebar),
+                cx,
+            )
+        }));
+        self.sub_views.transcript_view = Some(cx.new(|cx| {
+            sub_views::TranscriptView::new(
+                app_entity.clone(),
+                (epochs.root_broadcast, epochs.transcript),
+                cx,
+            )
+        }));
+        self.sub_views.settings_view = Some(cx.new(|cx| {
+            sub_views::SettingsPaneView::new(
+                app_entity,
+                shell_kernel,
+                (epochs.root_broadcast, epochs.settings),
+                cx,
+            )
+        }));
     }
 
     pub(crate) fn notify_domains(&self, mask: u8, cx: &mut Context<Self>) {
