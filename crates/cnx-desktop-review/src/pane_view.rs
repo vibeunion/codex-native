@@ -64,9 +64,9 @@ impl ReviewPaneView {
     pub fn new<H: ReviewPaneHost>(
         host: Entity<H>,
         shell_kernel: Entity<ShellKernel>,
+        initial_epochs: (u64, u64),
         cx: &mut Context<Self>,
     ) -> Self {
-        let (_, ep) = host.read(cx).review_epoch_gate();
         cx.observe(&host, |this, host, cx| {
             let (gate_active, cur) = host.read(cx).review_epoch_gate();
             let decision = should_wake_sub_view(
@@ -86,7 +86,7 @@ impl ReviewPaneView {
         Self {
             shell_kernel,
             surface: Box::new(TypedReviewSurface { host }),
-            last_seen_epochs: (ep.root_broadcast, ep.review),
+            last_seen_epochs: initial_epochs,
         }
     }
 

@@ -15,6 +15,7 @@ const MAX_LOG_BYTES: u64 = 5 * 1024 * 1024;
 const LOG_TAIL_LINES: usize = 80;
 pub(crate) const WINDOWS_DISABLE_DCOMP_FLAG_FILE: &str = "windows-disable-dcomp";
 
+#[cfg(any(target_os = "windows", test))]
 pub(crate) fn resolve_disable_direct_composition(
     explicit_env: Option<bool>,
     compat_env: Option<bool>,
@@ -43,9 +44,7 @@ pub(crate) fn apply_windows_compat_rendering_env() {
             .is_some_and(|path| path.is_file());
         if resolve_disable_direct_composition(explicit, compat, flag_file) {
             std::env::set_var("GPUI_DISABLE_DIRECT_COMPOSITION", "1");
-            tracing::info!(
-                "Windows compatibility rendering enabled: DirectComposition disabled"
-            );
+            tracing::info!("Windows compatibility rendering enabled: DirectComposition disabled");
         }
     }
 }
@@ -346,7 +345,11 @@ mod tests {
 
     #[test]
     fn resolve_disable_direct_composition_respects_explicit_and_fallback_flags() {
-        assert!(!resolve_disable_direct_composition(Some(false), Some(true), true));
+        assert!(!resolve_disable_direct_composition(
+            Some(false),
+            Some(true),
+            true
+        ));
         assert!(resolve_disable_direct_composition(Some(true), None, false));
         assert!(resolve_disable_direct_composition(None, Some(true), false));
         assert!(!resolve_disable_direct_composition(None, Some(false), true));

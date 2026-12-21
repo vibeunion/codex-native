@@ -82,9 +82,9 @@ impl TerminalDrawerView {
     pub fn new<H: TerminalDrawerHost>(
         host: Entity<H>,
         shell_kernel: Entity<ShellKernel>,
+        initial_epochs: (u64, u64),
         cx: &mut Context<Self>,
     ) -> Self {
-        let (_, ep) = host.read(cx).terminal_epoch_gate();
         cx.observe(&host, |this, host, cx| {
             let (gate_active, cur) = host.read(cx).terminal_epoch_gate();
             let decision = should_wake_sub_view(
@@ -104,7 +104,7 @@ impl TerminalDrawerView {
         Self {
             shell_kernel,
             surface: Box::new(TypedTerminalSurface { host }),
-            last_seen_epochs: (ep.root_broadcast, ep.terminal),
+            last_seen_epochs: initial_epochs,
         }
     }
 
