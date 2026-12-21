@@ -59,7 +59,7 @@ AppPublisher={#AppPublisher}
 AppPublisherURL={#AppURL}
 AppSupportURL={#AppURL}
 AppUpdatesURL={#AppURL}/releases
-DefaultDirName={localappdata}\Programs\{#AppName}
+DefaultDirName={localappdata}\Programs\{#AppSlug}
 DefaultGroupName={#AppName}
 PrivilegesRequired=lowest
 PrivilegesRequiredOverridesAllowed=dialog
@@ -72,7 +72,7 @@ DisableDirPage=no
 DisableProgramGroupPage=yes
 ShowLanguageDialog=auto
 SetupIconFile=windows\AppIcon.ico
-UninstallDisplayIcon={app}\AppIcon.ico
+UninstallDisplayIcon={app}\{#AppExeName},0
 UninstallDisplayName={#AppName} (AI Coding Assistant)
 Compression=lzma2/max
 SolidCompression=yes
@@ -110,8 +110,8 @@ Source: "{#SourceDir}\coreutils\*"; DestDir: "{app}\coreutils"; Flags: ignorever
 Source: "windows\AppIcon.ico"; DestDir: "{app}"; Flags: ignoreversion
 
 [Icons]
-Name: "{autoprograms}\{#AppName}"; Filename: "{app}\{#AppExeName}"; WorkingDir: "{app}"; IconFilename: "{app}\AppIcon.ico"; Comment: "{#AppName} AI Coding Assistant"
-Name: "{autodesktop}\{#AppName}"; Filename: "{app}\{#AppExeName}"; WorkingDir: "{app}"; IconFilename: "{app}\AppIcon.ico"; Comment: "{#AppName} AI Coding Assistant"; Tasks: desktopicon
+Name: "{autoprograms}\{#AppName}"; Filename: "{app}\{#AppExeName}"; WorkingDir: "{app}"; IconFilename: "{app}\{#AppExeName}"; IconIndex: 0; Comment: "{#AppName} AI Coding Assistant"
+Name: "{autodesktop}\{#AppName}"; Filename: "{app}\{#AppExeName}"; WorkingDir: "{app}"; IconFilename: "{app}\{#AppExeName}"; IconIndex: 0; Comment: "{#AppName} AI Coding Assistant"; Tasks: desktopicon
 
 [Registry]
 Root: HKCU; Subkey: "Software\Classes\{#AppUrlScheme}"; ValueType: string; ValueName: ""; ValueData: "URL:{#AppName} Config Bundle"; Flags: uninsdeletekey; Tasks: registeragentconfig
@@ -240,13 +240,47 @@ begin
   end;
 end;
 
+function HasVcRuntimeInstalled(): Boolean;
+var
+  SysDir: string;
+begin
+  SysDir := ExpandConstant('{sys}');
+  Result := FileExists(AddBackslash(SysDir) + 'vcruntime140.dll') and
+            FileExists(AddBackslash(SysDir) + 'vcruntime140_1.dll');
+end;
+
+function InitializeSetup(): Boolean;
+begin
+  Result := True;
+  if (not WizardSilent()) and (not HasVcRuntimeInstalled()) then
+  begin
+    MsgBox(
+      'Microsoft Visual C++ Redistributable (x64) was not detected on this system.' + #13#10 +
+      'If the app fails to open after installation, please install vc_redist.x64.exe from Microsoft.',
+      mbInformation,
+      MB_OK
+    );
+  end;
+end;
+
 procedure CurStepChanged(CurStep: TSetupStep);
 var
-  OldPath, NewPath, AppDir, CoreutilsBin: string;
+  OldPath, NewPath, AppDir, CoreutilsBin, MainExe: string;
 begin
   if CurStep = ssPostInstall then
   begin
     AppDir := ExpandConstant('{app}');
+    MainExe := AddBackslash(AppDir) + '{#AppExeName}';
+    if (not WizardSilent()) and (not FileExists(MainExe)) then
+    begin
+      MsgBox(
+        'The main executable was missing right after installation: ' + MainExe + #13#10 +
+        'Please check whether security software or Windows Defender quarantined it, then re-run the installer.',
+        mbError,
+        MB_OK
+      );
+      Exit;
+    end;
     EnsureMulticallCompanionLinks(AppDir);
     if WizardIsTaskSelected('addtopath') then
     begin

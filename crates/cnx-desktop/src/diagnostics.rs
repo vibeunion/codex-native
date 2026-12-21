@@ -13,6 +13,42 @@ const LOG_DIR_NAME: &str = "logs";
 const LOG_FILE_NAME: &str = "codex-native.log";
 const MAX_LOG_BYTES: u64 = 5 * 1024 * 1024;
 const LOG_TAIL_LINES: usize = 80;
+pub(crate) const WINDOWS_DISABLE_DCOMP_FLAG_FILE: &str = "windows-disable-dcomp";
+
+pub(crate) fn resolve_disable_direct_composition(
+    explicit_env: Option<bool>,
+    compat_env: Option<bool>,
+    flag_file_present: bool,
+) -> bool {
+    if let Some(explicit) = explicit_env {
+        return explicit;
+    }
+    if let Some(compat) = compat_env {
+        return compat;
+    }
+    flag_file_present
+}
+
+/// Apply Windows DirectComposition compatibility fallback before GPUI creates the platform.
+pub(crate) fn apply_windows_compat_rendering_env() {
+    #[cfg(target_os = "windows")]
+    {
+        let explicit = env_flag("GPUI_DISABLE_DIRECT_COMPOSITION");
+        if explicit.is_some() {
+            return;
+        }
+        let compat = env_flag("CODEX_NATIVE_COMPAT_RENDER");
+        let flag_file = cnx_runtime::default_managed_data_dir()
+            .map(|dir| dir.join(WINDOWS_DISABLE_DCOMP_FLAG_FILE))
+            .is_some_and(|path| path.is_file());
+        if resolve_disable_direct_composition(explicit, compat, flag_file) {
+            std::env::set_var("GPUI_DISABLE_DIRECT_COMPOSITION", "1");
+            tracing::info!(
+                "Windows compatibility rendering enabled: DirectComposition disabled"
+            );
+        }
+    }
+}
 
 pub(crate) fn env_flag(name: &str) -> Option<bool> {
     let raw = std::env::var(name).ok()?;
@@ -226,6 +262,8 @@ pub(crate) fn collect_debug_info(
     let log_path = log_file_path()
         .map(|path| path.display().to_string())
         .unwrap_or_else(|| "(unavailable)".into());
+    let compat_flag_path = cnx_runtime::default_managed_data_dir()
+        .map(|dir| dir.join(WINDOWS_DISABLE_DCOMP_FLAG_FILE));
     let mut out = format!(
         "## Codex Native Debug Info\n\
          - **App**: {} v{}\n\
@@ -237,7 +275,8 @@ pub(crate) fn collect_debug_info(
          - **Log File**: `{}`\n\
          - **Renderer**: {}\n\
          - **Performance HUD**: {}\n\
-         - **Env Switches**: CODEX_NATIVE_DEBUG={} CODEX_NATIVE_PERF_HUD={} RUST_LOG={}\n",
+         - **Env Switches**: CODEX_NATIVE_DEBUG={} CODEX_NATIVE_PERF_HUD={} CODEX_NATIVE_COMPAT_RENDER={} GPUI_DISABLE_DIRECT_COMPOSITION={} RUST_LOG={}\n\
+         - **Compat Flag File**: `{}` (exists={})\n",
         identity.brand_name,
         env!("CARGO_PKG_VERSION"),
         if cfg!(debug_assertions) {
@@ -258,7 +297,14 @@ pub(crate) fn collect_debug_info(
         if performance_hud { "on" } else { "off" },
         std::env::var("CODEX_NATIVE_DEBUG").unwrap_or_else(|_| "(unset)".into()),
         std::env::var("CODEX_NATIVE_PERF_HUD").unwrap_or_else(|_| "(unset)".into()),
+        std::env::var("CODEX_NATIVE_COMPAT_RENDER").unwrap_or_else(|_| "(unset)".into()),
+        std::env::var("GPUI_DISABLE_DIRECT_COMPOSITION").unwrap_or_else(|_| "(unset)".into()),
         std::env::var("RUST_LOG").unwrap_or_else(|_| "(unset)".into()),
+        compat_flag_path
+            .as_ref()
+            .map(|p| p.display().to_string())
+            .unwrap_or_else(|| "(unavailable)".into()),
+        compat_flag_path.as_ref().is_some_and(|p| p.is_file()),
     );
     if let Some(runtime) = runtime {
         out.push_str(&format!(
@@ -292,4 +338,19 @@ pub(crate) fn collect_debug_info(
     }
     append_log_tail(&mut out);
     file_browser::redact_diagnostic_text(&out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::resolve_disable_direct_composition;
+
+    #[test]
+    fn resolve_disable_direct_composition_respects_explicit_and_fallback_flags() {
+        assert!(!resolve_disable_direct_composition(Some(false), Some(true), true));
+        assert!(resolve_disable_direct_composition(Some(true), None, false));
+        assert!(resolve_disable_direct_composition(None, Some(true), false));
+        assert!(!resolve_disable_direct_composition(None, Some(false), true));
+        assert!(resolve_disable_direct_composition(None, None, true));
+        assert!(!resolve_disable_direct_composition(None, None, false));
+    }
 }
