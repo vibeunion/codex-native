@@ -46,7 +46,8 @@ pub use provider::{
     LlmClient, ModelProbeErrorKind, ModelProbeResult, RetryPolicy, WireProvider, WireStreamDecoder,
 };
 pub use provider_registry::{
-    ChannelProfile, ChannelSource, ProviderRegistry, ProviderRegistryStore, ResolvedModelTarget,
+    BakedProviderSeed, ChannelProfile, ChannelSource, ProviderRegistry, ProviderRegistryStore,
+    ResolvedModelTarget,
 };
 pub use proxy::ProxyConfig;
 pub use quota_otel::{

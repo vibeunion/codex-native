@@ -35,3 +35,13 @@ logo_png = ""
 # Optional pre-bound Managed Gateway URL & Ed25519 policy public keys (`k1:<hex-or-base64>,...`).
 default_gateway_url = ""
 policy_public_keys = ""
+
+[provider]
+# Optional default model gateway seeded into the provider registry on every
+# start (channel + default model + credential), so white-label builds ship a
+# usable model out of the box. Leave empty to keep the upstream first-run flow.
+# `APP_PROVIDER_API_KEY` is a build-time secret and must never be committed here.
+name = ""
+base_url = ""
+wire_api = "chat_completions"
+model = ""

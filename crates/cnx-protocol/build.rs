@@ -176,6 +176,15 @@ fn main() {
         .unwrap_or_else(|| toml_get("enterprise.default_gateway_url", ""));
     let policy_public_keys = non_empty_env("APP_POLICY_PUBLIC_KEYS")
         .unwrap_or_else(|| toml_get("enterprise.policy_public_keys", ""));
+    let provider_name =
+        non_empty_env("APP_DEFAULT_PROVIDER_NAME").unwrap_or_else(|| toml_get("provider.name", ""));
+    let provider_base_url = non_empty_env("APP_DEFAULT_PROVIDER_BASE_URL")
+        .unwrap_or_else(|| toml_get("provider.base_url", ""));
+    let provider_wire_api = non_empty_env("APP_DEFAULT_PROVIDER_WIRE_API")
+        .unwrap_or_else(|| toml_get("provider.wire_api", "chat_completions"));
+    let provider_model = non_empty_env("APP_DEFAULT_PROVIDER_MODEL")
+        .unwrap_or_else(|| toml_get("provider.model", ""));
+    let provider_api_key = non_empty_env("APP_PROVIDER_API_KEY").unwrap_or_default();
 
     emit_baked("APP_BRAND_NAME", &brand_name);
     emit_baked("APP_AGENT_NAME", &agent_name);
@@ -190,4 +199,9 @@ fn main() {
     emit_baked("APP_HOMEPAGE_URL", &homepage_url);
     emit_baked("APP_CONTROL_PLANE_URL", &control_plane_url);
     emit_baked("APP_POLICY_PUBLIC_KEYS", &policy_public_keys);
+    emit_baked("APP_DEFAULT_PROVIDER_NAME", &provider_name);
+    emit_baked("APP_DEFAULT_PROVIDER_BASE_URL", &provider_base_url);
+    emit_baked("APP_DEFAULT_PROVIDER_WIRE_API", &provider_wire_api);
+    emit_baked("APP_DEFAULT_PROVIDER_MODEL", &provider_model);
+    emit_baked("APP_PROVIDER_API_KEY", &provider_api_key);
 }

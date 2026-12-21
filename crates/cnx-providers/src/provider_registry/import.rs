@@ -7,8 +7,8 @@ use crate::{
 
 use super::{
     default_endpoint_for_provider, model_key_for, normalize_base_url, unix_now, AccountProfile,
-    ChannelProfile, ChannelSource, CodexProviderImportSummary, ManagedModel, ModelOrigin,
-    ModelSource, ProviderRegistry, WireApi,
+    BakedProviderSeed, ChannelProfile, ChannelSource, CodexProviderImportSummary, ManagedModel,
+    ModelOrigin, ModelSource, ProviderRegistry, WireApi,
 };
 
 impl ProviderRegistry {
@@ -335,4 +335,137 @@ impl ProviderRegistry {
         }
         self.ensure_active_model_valid();
     }
+
+    /// Ensure the build-time baked gateway is present as an enabled channel with
+    /// its default model, and store its credential when the channel has none.
+    ///
+    /// This runs on every start (unlike `migrate_from_legacy`, which only fires
+    /// on an empty registry), so installs that already own channels/models still
+    /// see the built-in gateway in the provider and model lists.
+    ///
+    /// Returns true when the registry changed and must be persisted.
+    pub fn ensure_baked_provider_channel(
+        &mut self,
+        seed: &BakedProviderSeed,
+        creds: &CredentialStore,
+    ) -> bool {
+        let norm_base = normalize_base_url(&seed.base_url);
+        if norm_base.is_empty() {
+            return false;
+        }
+        let channel_name = {
+            let trimmed = seed.name.trim();
+            if trimmed.is_empty() {
+                format!("Built-in Gateway ({})", host_of(&norm_base))
+            } else {
+                trimmed.to_string()
+            }
+        };
+        let wire_api = seed.wire_api;
+        let mut changed = false;
+
+        let channel_id = match self.find_channel_id_by_base_url(&norm_base) {
+            Some(existing_id) => {
+                if let Some(channel) = self.channels.iter_mut().find(|c| c.id == existing_id) {
+                    // Only relabel a channel that clearly came from a default
+                    // seed; never rewrite a channel the user configured by hand.
+                    if channel.source == ChannelSource::Legacy {
+                        if channel.name != channel_name {
+                            channel.name = channel_name;
+                            changed = true;
+                        }
+                        if channel.wire_api != wire_api {
+                            channel.wire_api = wire_api;
+                            changed = true;
+                        }
+                        if !channel.enabled {
+                            channel.enabled = true;
+                            changed = true;
+                        }
+                    }
+                }
+                existing_id
+            }
+            None => {
+                changed = true;
+                self.add_channel(
+                    ChannelProfile {
+                        id: String::new(),
+                        name: channel_name,
+                        base_url: norm_base.clone(),
+                        wire_api,
+                        enabled: true,
+                        source: ChannelSource::Legacy,
+                        created_at: unix_now(),
+                    },
+                    &[],
+                )
+            }
+        };
+
+        let source = ModelSource::Channel {
+            channel_id: channel_id.clone(),
+        };
+        if let Some(model_id) = seed
+            .model
+            .as_deref()
+            .map(str::trim)
+            .filter(|m| !m.is_empty())
+        {
+            let key = model_key_for(&source, model_id);
+            let already_enabled = self.models.iter().any(|m| m.key == key && m.enabled);
+            let known = self.models.iter().any(|m| m.key == key);
+            if let Some(key) = self.add_custom_model(source.clone(), model_id, None) {
+                if !known {
+                    if let Some(model) = self.models.iter_mut().find(|m| m.key == key) {
+                        model.origin = ModelOrigin::Builtin;
+                    }
+                }
+                if !already_enabled {
+                    changed = true;
+                }
+                if self.active_model_key.is_none() {
+                    self.active_model_key = Some(key);
+                    changed = true;
+                }
+            }
+        }
+        self.ensure_active_model_valid();
+
+        if let Some(api_key) = seed
+            .api_key
+            .as_deref()
+            .map(str::trim)
+            .filter(|k| !k.is_empty())
+        {
+            let has_key = creds
+                .get_channel_key(&channel_id)
+                .ok()
+                .flatten()
+                .is_some_and(|stored| !stored.api_key.trim().is_empty());
+            if !has_key {
+                let _ = creds.save_channel_key(
+                    &channel_id,
+                    StoredApiKey {
+                        api_key: api_key.to_string(),
+                        api_base: Some(norm_base),
+                    },
+                );
+            }
+        }
+
+        changed
+    }
+}
+
+fn host_of(normalized_base: &str) -> String {
+    url::Url::parse(normalized_base)
+        .ok()
+        .and_then(|url| {
+            url.host_str().map(|host| match url.port() {
+                Some(port) => format!("{host}:{port}"),
+                None => host.to_string(),
+            })
+        })
+        .unwrap_or_else(|| normalized_base.to_string())
 }

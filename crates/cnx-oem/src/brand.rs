@@ -204,6 +204,27 @@ pub fn resolve_brand_config(
         &toml_str(table, "enterprise", "policy_public_keys", ""),
     );
 
+    let provider_name = env_or(
+        "APP_DEFAULT_PROVIDER_NAME",
+        &toml_str(table, "provider", "name", ""),
+    );
+    let provider_base_url = env_or(
+        "APP_DEFAULT_PROVIDER_BASE_URL",
+        &toml_str(table, "provider", "base_url", ""),
+    );
+    let provider_wire_api = env_or(
+        "APP_DEFAULT_PROVIDER_WIRE_API",
+        &toml_str(table, "provider", "wire_api", "chat_completions"),
+    );
+    let provider_model = env_or(
+        "APP_DEFAULT_PROVIDER_MODEL",
+        &toml_str(table, "provider", "model", ""),
+    );
+    let provider_api_key = std::env::var("APP_PROVIDER_API_KEY")
+        .unwrap_or_default()
+        .trim()
+        .to_string();
+
     let mut resolved = BTreeMap::new();
     resolved.insert("APP_BRAND_NAME".into(), brand_name);
     resolved.insert("APP_AGENT_NAME".into(), agent_name);
@@ -220,6 +241,11 @@ pub fn resolve_brand_config(
     resolved.insert("APP_LOGO_PATH".into(), logo_png);
     resolved.insert("APP_CONTROL_PLANE_URL".into(), gateway_url);
     resolved.insert("APP_POLICY_PUBLIC_KEYS".into(), policy_keys);
+    resolved.insert("APP_DEFAULT_PROVIDER_NAME".into(), provider_name);
+    resolved.insert("APP_DEFAULT_PROVIDER_BASE_URL".into(), provider_base_url);
+    resolved.insert("APP_DEFAULT_PROVIDER_WIRE_API".into(), provider_wire_api);
+    resolved.insert("APP_DEFAULT_PROVIDER_MODEL".into(), provider_model);
+    resolved.insert("APP_PROVIDER_API_KEY".into(), provider_api_key);
     Ok(resolved)
 }
 
