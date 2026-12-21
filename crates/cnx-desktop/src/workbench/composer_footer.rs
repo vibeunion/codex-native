@@ -1515,21 +1515,29 @@ impl PiDesktopApp {
                                                                                     )
                                                                                 })
                                                                                 .collect();
-                                                                            let catalog_models: Vec<(String, String, bool)> = read
-                                                                                .codex_eco
-                                                                                .codex_model_catalog
-                                                                                .iter()
-                                                                                .filter(|m| m.visibility.as_deref() != Some("hide"))
-                                                                                .filter(|m| !existing_ids.contains(&m.slug))
-                                                                                .take(24)
-                                                                                .map(|m| {
-                                                                                    let has_vision = read
-                                                                                        .model_capabilities_for(&m.slug, None)
-                                                                                        .vision
-                                                                                        .is_supported();
-                                                                                    (m.display_name.clone(), m.slug.clone(), has_vision)
-                                                                                })
-                                                                                .collect();
+                                                                            let show_codex_catalog = items.is_empty()
+                                                                                || read
+                                                                                    .provider_ui
+                                                                                    .provider_registry
+                                                                                    .has_codex_catalog_compatible_source();
+                                                                            let catalog_models: Vec<(String, String, bool)> = if show_codex_catalog {
+                                                                                read.codex_eco
+                                                                                    .codex_model_catalog
+                                                                                    .iter()
+                                                                                    .filter(|m| m.visibility.as_deref() != Some("hide"))
+                                                                                    .filter(|m| !existing_ids.contains(&m.slug))
+                                                                                    .take(24)
+                                                                                    .map(|m| {
+                                                                                        let has_vision = read
+                                                                                            .model_capabilities_for(&m.slug, None)
+                                                                                            .vision
+                                                                                            .is_supported();
+                                                                                        (m.display_name.clone(), m.slug.clone(), has_vision)
+                                                                                    })
+                                                                                    .collect()
+                                                                            } else {
+                                                                                Vec::new()
+                                                                            };
                                                                             (
                                                                                 is_zh,
                                                                                 try_in_thread,

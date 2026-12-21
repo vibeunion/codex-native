@@ -845,14 +845,21 @@ impl<H: SettingsPaneHost> ErasedSettingsSurface for TypedSettingsSurface<H> {
                                                 compact,
                                                 shell.ui_text_px(14.),
                                             ))
-                                            .child(content)
                                             .when(!chrome.settings_error.is_empty(), |view| {
                                                 view.child(
                                                     div()
+                                                        .px(px(12.))
+                                                        .py(px(8.))
+                                                        .rounded(px(8.))
+                                                        .border_1()
+                                                        .border_color(rgba(c.workflow_error))
+                                                        .bg(rgba(c.card_user_bg))
+                                                        .text_size(shell.ui_text_px(12.))
                                                         .text_color(rgb(c.workflow_error))
                                                         .child(chrome.settings_error.clone()),
                                                 )
-                                            }),
+                                            })
+                                            .child(content),
                                     ),
                             ),
                     ),

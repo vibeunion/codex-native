@@ -6,6 +6,35 @@ use super::{
 };
 
 impl ProviderRegistry {
+    /// Returns true when at least one enabled account or channel natively serves the OpenAI/Codex catalog.
+    pub fn has_codex_catalog_compatible_source(&self) -> bool {
+        if self
+            .accounts
+            .iter()
+            .any(|a| a.enabled && a.provider == AuthProvider::ChatGpt)
+        {
+            return true;
+        }
+        let chatgpt_pool = ModelSource::ProviderPool {
+            provider: AuthProvider::ChatGpt,
+        };
+        if self.is_source_enabled(&chatgpt_pool) {
+            return true;
+        }
+        self.channels.iter().any(|c| {
+            if !c.enabled {
+                return false;
+            }
+            if c.wire_api == WireApi::Responses {
+                return true;
+            }
+            let lower = c.base_url.to_ascii_lowercase();
+            lower.contains("api.openai.com")
+                || lower.contains("chatgpt.com")
+                || lower.contains("/codex")
+        })
+    }
+
     pub fn ensure_and_activate_catalog_model(
         &mut self,
         model_id: &str,

@@ -6,8 +6,7 @@ use cnx_runtime::skills::{DiskSkillEntry, Skill, SkillRegistry};
 use cnx_runtime::Message;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
-use std::fs::{self, OpenOptions};
-use std::io::Write;
+use std::fs;
 use std::path::{Path, PathBuf};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -84,39 +83,12 @@ impl SkillTranslationCache {
     }
 
     pub fn save_to_path(&self, path: &Path) -> anyhow::Result<()> {
-        let parent = path
+        let _parent = path
             .parent()
             .context("skill_i18n cache path has no parent")?;
-        fs::create_dir_all(parent)?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            fs::set_permissions(parent, fs::Permissions::from_mode(0o700))?;
-        }
         let encoded = serde_json::to_vec_pretty(self)?;
-        let temp = parent.join(format!(
-            "skill_i18n_cache.{}.tmp",
-            crate::desktop_state::new_id()
-        ));
-        let mut options = OpenOptions::new();
-        options.write(true).create_new(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            options.mode(0o600);
-        }
-        let mut file = options.open(&temp)?;
-        let written = (|| -> anyhow::Result<()> {
-            file.write_all(&encoded)?;
-            file.sync_all()?;
-            drop(file);
-            fs::rename(&temp, path)?;
-            Ok(())
-        })();
-        if written.is_err() {
-            let _ = fs::remove_file(temp);
-        }
-        written
+        cnx_protocol::paths::write_atomic_file_secure(path, &encoded, true)
+            .with_context(|| format!("failed saving skill_i18n cache {}", path.display()))
     }
 
     pub fn apply_to_registry(&self, registry: &mut SkillRegistry) {

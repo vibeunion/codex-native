@@ -468,42 +468,9 @@ impl Session {
     }
 
     pub fn save_to_file(&self, path: &Path) -> Result<()> {
-        use std::io::Write as _;
-        use std::sync::atomic::{AtomicU64, Ordering};
-        static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
-
-        let parent = path
-            .parent()
-            .filter(|p| !p.as_os_str().is_empty())
-            .unwrap_or_else(|| Path::new("."));
-        std::fs::create_dir_all(parent)?;
         let json = serde_json::to_string_pretty(self)?;
-        let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-        let file_name = path
-            .file_name()
-            .and_then(|n| n.to_str())
-            .unwrap_or("session.json");
-        let tmp_path = parent.join(format!(".{file_name}.tmp-{}-{seq}", std::process::id()));
-
-        let write_result = (|| -> Result<()> {
-            let mut file = std::fs::OpenOptions::new()
-                .create_new(true)
-                .write(true)
-                .open(&tmp_path)?;
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt as _;
-                let _ = file.set_permissions(std::fs::Permissions::from_mode(0o600));
-            }
-            file.write_all(json.as_bytes())?;
-            file.sync_data()?;
-            std::fs::rename(&tmp_path, path)?;
-            Ok(())
-        })();
-        if write_result.is_err() {
-            let _ = std::fs::remove_file(&tmp_path);
-        }
-        write_result
+        crate::paths::write_atomic_file_secure(path, json.as_bytes(), true)
+            .with_context(|| format!("failed saving session file {}", path.display()))
     }
 
     pub fn load_from_file(path: &Path) -> Result<Self> {

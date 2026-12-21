@@ -50,7 +50,6 @@ pub const CHANNEL_PRESETS: &[ChannelPreset] = &[
             ("GPT-6.2 Astra", "gpt-6.2-astra"),
             ("GPT-5.4", "gpt-5.4"),
             ("GPT-5.3 Codex", "gpt-5.3-codex"),
-            ("GPT-4o", "gpt-4o"),
             ("o3", "o3"),
         ],
     },
@@ -95,8 +94,8 @@ pub const CHANNEL_PRESETS: &[ChannelPreset] = &[
         wire_api: WireApi::ChatCompletions,
         api_key_url: Some("https://openrouter.ai/settings/keys"),
         default_models: &[
-            ("Claude Sonnet 4", "anthropic/claude-sonnet-4"),
-            ("GPT-4o", "openai/gpt-4o"),
+            ("Claude Sonnet 4.5", "anthropic/claude-sonnet-4-5"),
+            ("GPT-5.4", "openai/gpt-5.4"),
         ],
     },
     ChannelPreset {
@@ -105,7 +104,11 @@ pub const CHANNEL_PRESETS: &[ChannelPreset] = &[
         base_url: "https://open.bigmodel.cn/api/coding/paas/v4",
         wire_api: WireApi::ChatCompletions,
         api_key_url: Some("https://open.bigmodel.cn/usercenter/proj-mgmt/apikeys"),
-        default_models: &[("GLM-4.7", "glm-4.7"), ("GLM-5", "glm-5")],
+        default_models: &[
+            ("GLM-5.4", "glm-5.4"),
+            ("GLM-5.3", "glm-5.3"),
+            ("GLM-5.3 Flash", "glm-5.3-flash"),
+        ],
     },
     ChannelPreset {
         id: "kimi",
@@ -115,7 +118,7 @@ pub const CHANNEL_PRESETS: &[ChannelPreset] = &[
         api_key_url: Some("https://platform.moonshot.cn/console/api-keys"),
         default_models: &[
             ("Kimi K2.5", "kimi-k2.5"),
-            ("Moonshot v1 32k", "moonshot-v1-32k"),
+            ("Kimi K2 Thinking", "kimi-k2-thinking"),
         ],
     },
     ChannelPreset {
@@ -135,7 +138,7 @@ pub const CHANNEL_PRESETS: &[ChannelPreset] = &[
         base_url: "https://YOUR-RESOURCE.openai.azure.com/openai/v1",
         wire_api: WireApi::ChatCompletions,
         api_key_url: None,
-        default_models: &[("GPT-4o (Azure)", "gpt-4o"), ("o3-mini (Azure)", "o3-mini")],
+        default_models: &[("GPT-5.4 (Azure)", "gpt-5.4"), ("o3 (Azure)", "o3")],
     },
     ChannelPreset {
         id: "aws_bedrock",
@@ -213,12 +216,16 @@ pub fn default_models_for_provider(
             ("Gemini 2.5 Pro", "gemini-2.5-pro"),
             ("Gemini 2.5 Flash", "gemini-2.5-flash"),
         ],
-        AuthProvider::AzureOpenAi => &[("GPT-4o (Azure)", "gpt-4o")],
+        AuthProvider::AzureOpenAi => &[("GPT-5.4 (Azure)", "gpt-5.4")],
         AuthProvider::AwsBedrock => &[(
             "Claude Sonnet 4 (Bedrock)",
             "anthropic.claude-sonnet-4-20250514-v1:0",
         )],
-        AuthProvider::Provider => &[("GLM-4.7", "glm-4.7"), ("GLM-5", "glm-5")],
-        AuthProvider::Pi | AuthProvider::Custom => &[("GPT-4o", "gpt-4o")],
+        AuthProvider::Provider => &[
+            ("GLM-5.4", "glm-5.4"),
+            ("GLM-5.3", "glm-5.3"),
+            ("GLM-5.3 Flash", "glm-5.3-flash"),
+        ],
+        AuthProvider::Pi | AuthProvider::Custom => &[("GPT-5.4", "gpt-5.4")],
     }
 }

@@ -41,8 +41,9 @@ pub use provider::wire::{
     endpoint_supports_persistent_prompt_cache,
 };
 pub use provider::{
-    resolve_wire_provider, ChatRequestContext, FetchedModelInfo, LlmClient, ModelProbeErrorKind,
-    ModelProbeResult, RetryPolicy, WireProvider, WireStreamDecoder,
+    filter_active_gateway_models, is_non_chat_utility_model_id, is_superseded_gateway_model,
+    resolve_wire_provider, should_exclude_raw_model_entry, ChatRequestContext, FetchedModelInfo,
+    LlmClient, ModelProbeErrorKind, ModelProbeResult, RetryPolicy, WireProvider, WireStreamDecoder,
 };
 pub use provider_registry::{
     ChannelProfile, ChannelSource, ProviderRegistry, ProviderRegistryStore, ResolvedModelTarget,

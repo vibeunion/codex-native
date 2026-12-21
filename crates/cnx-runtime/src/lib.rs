@@ -212,8 +212,9 @@ pub use output_spool::{spool_large_tool_output, SpooledOutput, DEFAULT_TOOL_OUTP
 pub use process_manager::{ExecCommandOutput, ProcessManager, ProcessSnapshot};
 pub use project_tasks::{discover_project_tasks, ProjectTaskKind, ProjectTaskSpec};
 pub use provider::{
-    resolve_wire_provider, ChatRequestContext, FetchedModelInfo, LlmClient, ModelProbeErrorKind,
-    ModelProbeResult, RetryPolicy, WireProvider, WireStreamDecoder,
+    filter_active_gateway_models, is_non_chat_utility_model_id, is_superseded_gateway_model,
+    resolve_wire_provider, should_exclude_raw_model_entry, ChatRequestContext, FetchedModelInfo,
+    LlmClient, ModelProbeErrorKind, ModelProbeResult, RetryPolicy, WireProvider, WireStreamDecoder,
 };
 pub use proxy::{clear_mirror_health_cache, probe_github_mirrors, MirrorProbeResult, ProxyConfig};
 pub use remote_control::{

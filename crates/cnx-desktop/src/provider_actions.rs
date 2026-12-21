@@ -16,6 +16,15 @@ fn is_local_keyless_endpoint(base_url: &str) -> bool {
         || lower.contains(":1234")
 }
 
+fn fallback_preset_models_for_base_url(base_url: &str) -> &'static [(&'static str, &'static str)] {
+    let clean = normalize_base_url(base_url);
+    cnx_runtime::provider_registry::CHANNEL_PRESETS
+        .iter()
+        .find(|p| normalize_base_url(p.base_url) == clean)
+        .map(|p| p.default_models)
+        .unwrap_or(&[])
+}
+
 impl PiDesktopApp {
     pub(crate) fn has_active_model_credential(&self) -> bool {
         let creds = CredentialStore::new(CredentialStore::default_path());
@@ -251,13 +260,27 @@ impl PiDesktopApp {
                 if outcome.activated {
                     status.push_str(self.tr("，并已切换到该模型", ", activated its model"));
                 }
+                let should_probe_gateway = (!provider.api_key.trim().is_empty()
+                    || is_local_keyless_endpoint(&provider.base_url))
+                    && !provider.base_url.contains("YOUR-RESOURCE");
                 if provider.models.is_empty() {
-                    status.push_str(self.tr(
-                        "；链接未指定模型，请手动添加模型。",
-                        "; no model in link, add one manually.",
-                    ));
+                    if should_probe_gateway {
+                        status.push_str(self.tr(
+                            "；正在从网关同步可用模型…",
+                            "; syncing active models from gateway...",
+                        ));
+                    } else {
+                        status.push_str(self.tr(
+                            "；链接未指定模型，请手动添加模型。",
+                            "; no model in link, add one manually.",
+                        ));
+                    }
                 }
                 self.status_message = status;
+                if should_probe_gateway {
+                    self.fetch_channel_models(outcome.channel_id.clone(), true, window, cx);
+                    return;
+                }
                 cx.notify();
             }
             Err(err) => {
@@ -467,6 +490,13 @@ impl PiDesktopApp {
             {
                 existing_id
             } else {
+                // Seed static placeholders only for unconfigured template URLs (`YOUR-RESOURCE`);
+                // live gateways populate their active model list via `/models` once a key is saved.
+                let initial_models = if p.base_url.contains("YOUR-RESOURCE") {
+                    p.default_models
+                } else {
+                    &[]
+                };
                 self.provider_ui.provider_registry.add_channel(
                     ChannelProfile {
                         id: String::new(),
@@ -477,7 +507,7 @@ impl PiDesktopApp {
                         source: ChannelSource::Preset,
                         created_at: desktop_state::now(),
                     },
-                    p.default_models,
+                    initial_models,
                 )
             }
         } else {
@@ -592,14 +622,19 @@ impl PiDesktopApp {
             .map(|k| k.api_key)
             .unwrap_or_default();
 
-        let metadata_changed = prev_channel.name != name
-            || prev_channel.base_url != base_url
-            || prev_channel.wire_api != wire_api;
+        let endpoint_changed =
+            prev_channel.base_url != base_url || prev_channel.wire_api != wire_api;
+        let metadata_changed = prev_channel.name != name || endpoint_changed;
         let key_changed = prev_key != api_key;
         if !metadata_changed && !key_changed {
             return;
         }
 
+        if endpoint_changed {
+            self.provider_ui
+                .provider_registry
+                .clear_channel_auto_models(&channel_id);
+        }
         self.provider_ui.provider_registry.update_channel(
             &channel_id,
             name.clone(),
@@ -661,15 +696,17 @@ impl PiDesktopApp {
             Language::English => format!("Auto-saved \"{name}\""),
         };
 
-        // Automatic remote model discovery right after configuring a valid API Key (or local endpoint)
-        // when this provider has no remotely fetched models yet.
+        // Automatically sync active models from the gateway whenever credentials or endpoint change,
+        // or when the channel has not yet synced any models from the gateway.
         let has_fetched_models = self.provider_ui.provider_registry.models.iter().any(|m| {
             m.origin == ModelOrigin::Fetched
                 && matches!(&m.source, ModelSource::Channel { channel_id: cid } if cid == &channel_id)
         });
-        let can_auto_probe = (!api_key.is_empty() && (key_changed || metadata_changed))
-            || (is_local_keyless_endpoint(&base_url) && metadata_changed);
-        if can_auto_probe && !has_fetched_models && !base_url.contains("YOUR-RESOURCE") {
+        let can_auto_probe = !base_url.contains("YOUR-RESOURCE")
+            && ((!api_key.is_empty() && (key_changed || endpoint_changed || !has_fetched_models))
+                || (is_local_keyless_endpoint(&base_url)
+                    && (endpoint_changed || !has_fetched_models)));
+        if can_auto_probe {
             self.fetch_channel_models(channel_id, true, window, cx);
             return;
         }
@@ -1520,6 +1557,7 @@ impl PiDesktopApp {
 
         let wire_api = channel.wire_api;
         let base_url = channel.base_url.clone();
+        let fallback_base_url = base_url.clone();
         let worker = self.runtime.spawn(async move {
             cnx_runtime::LlmClient::new()
                 .fetch_models_for_wire_api(&base_url, key.as_deref(), wire_api)
@@ -1529,71 +1567,115 @@ impl PiDesktopApp {
             let result = worker.await;
             let _ = this.update_in(cx, |this, window, cx| {
                 this.provider_ui.channel_fetching_id = None;
+                let source = ModelSource::Channel {
+                    channel_id: channel_id.clone(),
+                };
+                let seed_preset_fallback_if_empty = |this: &mut Self,
+                                                     window: &mut Window,
+                                                     cx: &mut Context<Self>|
+                 -> bool {
+                    let has_any = this
+                        .provider_ui
+                        .provider_registry
+                        .models
+                        .iter()
+                        .any(|m| m.source == source);
+                    if has_any {
+                        return false;
+                    }
+                    let defaults = fallback_preset_models_for_base_url(&fallback_base_url);
+                    if defaults.is_empty() {
+                        return false;
+                    }
+                    let fallback_infos: Vec<cnx_runtime::FetchedModelInfo> = defaults
+                        .iter()
+                        .map(|(disp, id)| cnx_runtime::FetchedModelInfo {
+                            id: (*id).to_string(),
+                            display_name: Some((*disp).to_string()),
+                            ..Default::default()
+                        })
+                        .collect();
+                    this.provider_ui
+                        .provider_registry
+                        .merge_fetched_models_with_metadata(source.clone(), &fallback_infos, true);
+                    this.save_provider_registry();
+                    this.sync_active_target_to_fields(window, cx);
+                    true
+                };
+
                 match result {
                     Ok(Ok(models)) => {
                         let total = models.len();
-                        let source = ModelSource::Channel {
-                            channel_id: channel_id.clone(),
-                        };
-
-                        // Refresh detected metadata on any models already belonging to this channel.
-                        let existing_ids: HashSet<String> = this
-                            .provider_ui
-                            .provider_registry
-                            .models
-                            .iter()
-                            .filter(|m| m.source == source)
-                            .map(|m| m.model_id.clone())
-                            .collect();
-                        let already_present: Vec<_> = models
-                            .iter()
-                            .filter(|m| existing_ids.contains(&m.id))
-                            .cloned()
-                            .collect();
-                        if !already_present.is_empty() {
-                            this.provider_ui
-                                .provider_registry
-                                .merge_fetched_models_with_metadata(
-                                    source.clone(),
-                                    &already_present,
-                                    true,
-                                );
-                        }
-
-                        let unadded_count = models
-                            .iter()
-                            .filter(|m| !existing_ids.contains(&m.id))
-                            .count();
+                        let active_models = cnx_runtime::filter_active_gateway_models(&models);
+                        let active_total = active_models.len();
+                        let legacy_hidden = total.saturating_sub(active_total);
 
                         this.provider_ui.discovery_channel_id = Some(channel_id.clone());
                         this.provider_ui.discovered_models = models.clone();
                         this.provider_ui.discovery_vendor_filter = None;
+                        this.provider_ui.discovery_hide_legacy = true;
                         this.provider_ui.discovery_selected_ids.clear();
 
-                        if total == 0 {
-                            this.status_message = this
-                                .tr(
-                                    "远端接口未返回可用模型列表，可手动输入模型 ID 添加。",
-                                    "Endpoint returned 0 models; you can add model IDs manually.",
-                                )
-                                .into();
-                        } else if total <= AUTO_IMPORT_REMOTE_MODELS_THRESHOLD {
+                        if active_total == 0 {
+                            if !seed_preset_fallback_if_empty(this, window, cx) {
+                                this.status_message = this
+                                    .tr(
+                                        "远端接口未返回可用模型列表，可手动输入模型 ID 添加。",
+                                        "Endpoint returned 0 models; you can add model IDs manually.",
+                                    )
+                                    .into();
+                            }
+                        } else if active_total <= AUTO_IMPORT_REMOTE_MODELS_THRESHOLD {
                             let added = this
                                 .provider_ui
                                 .provider_registry
-                                .merge_fetched_models_with_metadata(source, &models, true);
+                                .sync_fetched_models_with_metadata(source, &active_models, true);
                             this.provider_ui.discovery_open = false;
                             this.save_provider_registry();
                             this.sync_active_target_to_fields(window, cx);
-                            this.status_message = match this.language {
-                                Language::Chinese => {
-                                    format!("已自动获取 {total} 个模型（新增 {added} 个）")
+                            this.status_message = match (this.language, legacy_hidden > 0) {
+                                (Language::Chinese, true) => format!(
+                                    "已从网关同步 {active_total} 个当前可用模型（已自动过滤 {legacy_hidden} 个旧版模型）"
+                                ),
+                                (Language::Chinese, false) => {
+                                    format!("已从网关同步 {active_total} 个可用模型（新增 {added} 个）")
                                 }
-                                Language::English => {
-                                    format!("Auto-fetched {total} model(s) ({added} new)")
+                                (Language::English, true) => format!(
+                                    "Synced {active_total} active model(s) from gateway (filtered {legacy_hidden} legacy)"
+                                ),
+                                (Language::English, false) => {
+                                    format!("Synced {active_total} model(s) from gateway ({added} new)")
                                 }
                             };
                         } else {
+                            // Refresh detected metadata on any models already belonging to this channel.
+                            let existing_ids: HashSet<String> = this
+                                .provider_ui
+                                .provider_registry
+                                .models
+                                .iter()
+                                .filter(|m| m.source == source)
+                                .map(|m| m.model_id.clone())
+                                .collect();
+                            let already_present: Vec<_> = models
+                                .iter()
+                                .filter(|m| existing_ids.contains(&m.id))
+                                .cloned()
+                                .collect();
+                            if !already_present.is_empty() {
+                                this.provider_ui
+                                    .provider_registry
+                                    .merge_fetched_models_with_metadata(
+                                        source.clone(),
+                                        &already_present,
+                                        true,
+                                    );
+                            }
+                            let unadded_count = active_models
+                                .iter()
+                                .filter(|m| !existing_ids.contains(&m.id))
+                                .count();
+
                             // Large catalog (e.g. OpenRouter / NewAPI / CliRelay): open interactive picker!
                             this.provider_ui.discovery_open = true;
                             this.provider_ui.discovery_unadded_only = unadded_count > 0;
@@ -1604,16 +1686,18 @@ impl PiDesktopApp {
                             this.sync_active_target_to_fields(window, cx);
                             this.status_message = match this.language {
                                 Language::Chinese => format!(
-                                    "发现远端 {total} 个模型（{unadded_count} 个未添加），请搜索并勾选需要启用的模型"
+                                    "网关返回 {active_total} 个当前模型（{unadded_count} 个未添加），请搜索并勾选需要启用的模型"
                                 ),
                                 Language::English => format!(
-                                    "Discovered {total} remote models ({unadded_count} unadded); filter and pick models below"
+                                    "Gateway returned {active_total} active models ({unadded_count} unadded); filter and pick models below"
                                 ),
                             };
                         }
                     }
                     Ok(Err(err)) => {
-                        if !auto_triggered {
+                        if auto_triggered {
+                            let _ = seed_preset_fallback_if_empty(this, window, cx);
+                        } else {
                             this.settings_ui.settings_error = format!(
                                 "{}: {err:#}",
                                 this.tr("自动获取模型列表失败", "Failed to fetch models")
@@ -1621,7 +1705,9 @@ impl PiDesktopApp {
                         }
                     }
                     Err(err) => {
-                        if !auto_triggered {
+                        if auto_triggered {
+                            let _ = seed_preset_fallback_if_empty(this, window, cx);
+                        } else {
                             this.settings_ui.settings_error =
                                 format!("Model fetch task failed: {err}");
                         }
@@ -1673,6 +1759,12 @@ impl PiDesktopApp {
         if self.provider_ui.discovery_selected_ids.is_empty() {
             return;
         }
+        let all_discovered_ids: Vec<&str> = self
+            .provider_ui
+            .discovered_models
+            .iter()
+            .map(|m| m.id.as_str())
+            .collect();
         let chosen: Vec<_> = self
             .provider_ui
             .discovered_models
@@ -1680,10 +1772,23 @@ impl PiDesktopApp {
             .filter(|m| self.provider_ui.discovery_selected_ids.contains(&m.id))
             .cloned()
             .collect();
+        let explicit_legacy_ids: HashSet<String> = chosen
+            .iter()
+            .filter(|m| cnx_runtime::is_superseded_gateway_model(&m.id, &all_discovered_ids))
+            .map(|m| m.id.clone())
+            .collect();
+        let source = ModelSource::Channel { channel_id };
         let added = self
             .provider_ui
             .provider_registry
-            .merge_fetched_models_with_metadata(ModelSource::Channel { channel_id }, &chosen, true);
+            .merge_fetched_models_with_metadata(source.clone(), &chosen, true);
+        if !explicit_legacy_ids.is_empty() {
+            for m in &mut self.provider_ui.provider_registry.models {
+                if m.source == source && explicit_legacy_ids.contains(&m.model_id) {
+                    m.origin = ModelOrigin::Manual;
+                }
+            }
+        }
         self.provider_ui.discovery_selected_ids.clear();
         self.provider_ui.discovery_open = false;
         self.save_provider_registry();
@@ -2007,8 +2112,11 @@ impl PiDesktopApp {
             let ch_id = if let Some(id) = existing {
                 id
             } else {
-                let model_refs =
-                    cnx_runtime::provider_registry::default_models_for_provider(cred.provider);
+                let model_refs = if resolved_base.contains("YOUR-RESOURCE") {
+                    cnx_runtime::provider_registry::default_models_for_provider(cred.provider)
+                } else {
+                    &[]
+                };
                 self.provider_ui.provider_registry.add_channel(
                     ChannelProfile {
                         id: String::new(),
@@ -2036,14 +2144,29 @@ impl PiDesktopApp {
         }
         self.save_provider_registry();
         self.sync_active_target_to_fields(window, cx);
-        if let Some(cid) = first_channel_id {
-            self.select_provider_nav_node(settings::ProviderNavSelection::Channel(cid), window, cx);
-        }
         self.status_message = if self.language == Language::Chinese {
             format!("已发现并导入 {imported} 个本地 CLI/环境变量供应商")
         } else {
             format!("Discovered & imported {imported} local CLI/env provider(s)")
         };
+        if let Some(cid) = first_channel_id {
+            self.select_provider_nav_node(
+                settings::ProviderNavSelection::Channel(cid.clone()),
+                window,
+                cx,
+            );
+            let should_probe = self
+                .provider_ui
+                .provider_registry
+                .channels
+                .iter()
+                .find(|c| c.id == cid)
+                .is_some_and(|c| !c.base_url.contains("YOUR-RESOURCE"));
+            if should_probe {
+                self.fetch_channel_models(cid, true, window, cx);
+                return;
+            }
+        }
         cx.notify();
     }
 

@@ -99,8 +99,12 @@ fn is_state_tree_writable(root: &Path) -> bool {
     if fs::create_dir_all(root).is_err() || !probe_dir_write(root) {
         return false;
     }
+    clear_readonly_attr(&root.join("projects.lock"));
     if file_denies_write(&root.join("projects.json"))
         || file_denies_write(&root.join("providers.json"))
+        || file_denies_write(&root.join("credentials.json"))
+        || file_denies_write(&root.join(".dpapi_master_key"))
+        || file_denies_write(&root.join("skill_i18n_cache.json"))
     {
         return false;
     }
@@ -121,6 +125,136 @@ fn is_state_tree_writable(root: &Path) -> bool {
         }
     }
     true
+}
+
+fn is_retryable_replace_error(err: &std::io::Error) -> bool {
+    err.kind() == std::io::ErrorKind::PermissionDenied
+        || matches!(err.raw_os_error(), Some(5 | 32 | 33))
+}
+
+fn write_target_in_place(target: &Path, payload: &[u8], sync: bool) -> std::io::Result<()> {
+    clear_readonly_attr(target);
+    let mut direct_opts = fs::OpenOptions::new();
+    direct_opts.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        direct_opts.mode(0o600);
+    }
+    let mut direct = direct_opts.open(target)?;
+    use std::io::Write as _;
+    direct.write_all(payload)?;
+    if sync {
+        direct.sync_all()?;
+    }
+    Ok(())
+}
+
+/// Removes `path` if it exists, clearing any read-only attribute first so Windows
+/// `ERROR_ACCESS_DENIED (os error 5)` on read-only state/credential files does not fail cleanup.
+pub fn remove_file_clearing_readonly(path: &Path) -> std::io::Result<()> {
+    clear_readonly_attr(path);
+    match fs::remove_file(path) {
+        Ok(()) => Ok(()),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(err) => Err(err),
+    }
+}
+
+/// Atomically writes `payload` to `target` with private permissions (`0o700` dir / `0o600` file
+/// on Unix), automatic read-only attribute clearing, exponential backoff retries across Windows
+/// `os error 5` / `32` / `33` (antivirus / indexer transient locks), and in-place write+sync
+/// fallback when `MoveFileExW` atomic replace is blocked by endpoint security filters.
+pub fn write_atomic_file_secure(target: &Path, payload: &[u8], sync: bool) -> std::io::Result<()> {
+    use std::io::Write as _;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+    const RETRY_DELAYS_MS: [u64; 6] = [5, 10, 20, 40, 80, 120];
+
+    let parent = target
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    fs::create_dir_all(parent)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(parent, fs::Permissions::from_mode(0o700));
+    }
+
+    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .subsec_nanos();
+    let stem = target
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("state");
+    let temp = parent.join(format!(".{stem}.{}.{seq}.{nanos}.tmp", std::process::id()));
+
+    let mut options = fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+
+    let mut temp_file = match options.open(&temp) {
+        Ok(f) => f,
+        Err(err) if err.kind() == std::io::ErrorKind::PermissionDenied => {
+            if write_target_in_place(target, payload, sync).is_ok() {
+                return Ok(());
+            }
+            return Err(err);
+        }
+        Err(err) => return Err(err),
+    };
+
+    let write_stage = (|| -> std::io::Result<()> {
+        temp_file.write_all(payload)?;
+        if sync {
+            temp_file.sync_all()?;
+        }
+        Ok(())
+    })();
+    drop(temp_file);
+    if let Err(err) = write_stage {
+        let _ = fs::remove_file(&temp);
+        return Err(err);
+    }
+
+    let mut last_err = match fs::rename(&temp, target) {
+        Ok(()) => return Ok(()),
+        Err(err) => err,
+    };
+
+    if is_retryable_replace_error(&last_err) {
+        clear_readonly_attr(target);
+        for delay_ms in RETRY_DELAYS_MS {
+            std::thread::sleep(std::time::Duration::from_millis(delay_ms));
+            clear_readonly_attr(target);
+            match fs::rename(&temp, target) {
+                Ok(()) => return Ok(()),
+                Err(err) => {
+                    last_err = err;
+                    if !is_retryable_replace_error(&last_err) {
+                        break;
+                    }
+                }
+            }
+        }
+        if last_err.kind() == std::io::ErrorKind::PermissionDenied
+            && write_target_in_place(target, payload, sync).is_ok()
+        {
+            let _ = fs::remove_file(&temp);
+            return Ok(());
+        }
+    }
+
+    let _ = fs::remove_file(&temp);
+    Err(last_err)
 }
 
 fn copy_readable_state_tree(src: &Path, dst: &Path, depth: usize) {
@@ -411,5 +545,30 @@ mod tests {
         }
 
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn write_atomic_file_secure_recovers_from_readonly_target_and_remove_clears_readonly() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("cnx_atomic_write_test_{nanos}"));
+        std::fs::create_dir_all(&dir).unwrap();
+        let target = dir.join("providers.json");
+        std::fs::write(&target, br#"{"v":1}"#).unwrap();
+        let mut perms = std::fs::metadata(&target).unwrap().permissions();
+        perms.set_readonly(true);
+        std::fs::set_permissions(&target, perms).unwrap();
+
+        super::write_atomic_file_secure(&target, br#"{"v":2}"#, true).unwrap();
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), r#"{"v":2}"#);
+
+        let mut perms2 = std::fs::metadata(&target).unwrap().permissions();
+        perms2.set_readonly(true);
+        std::fs::set_permissions(&target, perms2).unwrap();
+        super::remove_file_clearing_readonly(&target).unwrap();
+        assert!(!target.exists());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

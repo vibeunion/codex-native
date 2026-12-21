@@ -682,6 +682,40 @@ impl PiDesktopApp {
             .provider_registry_store
             .save(&self.provider_ui.provider_registry);
         self.sync_active_target_to_fields(window, cx);
+        let probe_channel_id = self
+            .provider_ui
+            .provider_registry
+            .active_model()
+            .and_then(|m| match &m.source {
+                cnx_runtime::provider_registry::ModelSource::Channel { channel_id } => {
+                    Some(channel_id.clone())
+                }
+                _ => None,
+            })
+            .or_else(|| {
+                self.provider_ui
+                    .provider_registry
+                    .channels
+                    .iter()
+                    .find(|c| c.enabled && !c.base_url.contains("YOUR-RESOURCE"))
+                    .map(|c| c.id.clone())
+            })
+            .filter(|cid| {
+                self.provider_ui
+                    .provider_registry
+                    .channels
+                    .iter()
+                    .find(|c| c.id == *cid)
+                    .is_some_and(|c| !c.base_url.contains("YOUR-RESOURCE"))
+                    && store
+                        .get_channel_key(cid)
+                        .ok()
+                        .flatten()
+                        .is_some_and(|k| !k.api_key.trim().is_empty())
+            });
+        if let Some(cid) = probe_channel_id {
+            self.fetch_channel_models(cid, true, window, cx);
+        }
 
         let shell_env = cnx_runtime::load_shell_environment_policy(&bundle.source_dir);
         if !shell_env.is_default() {

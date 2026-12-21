@@ -105,7 +105,8 @@ pub(super) fn bootstrap_provider_state(
         let pruned = provider_registry
             .prune_unconfigured_legacy_default_channel(&channel_keys, has_legacy_sensenova_key);
         let deduped = provider_registry.deduplicate_channels(&channel_keys);
-        if pruned || deduped > 0 {
+        let pruned_superseded = provider_registry.prune_superseded_channel_auto_models();
+        if pruned || deduped > 0 || pruned_superseded > 0 {
             let _ = provider_registry_store.save(&provider_registry);
         }
     }

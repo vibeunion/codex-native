@@ -1,5 +1,6 @@
 mod anthropic;
 mod gemini;
+pub mod model_filter;
 mod responses;
 mod stream;
 #[cfg(test)]
@@ -18,6 +19,10 @@ use tokio::sync::mpsc;
 use cnx_protocol::types::{
     AgentEvent, ImageAttachment, Message, ModelConfig, ProviderRateLimitInfo, ReasoningEffort,
     ReasoningSummaryMode, Role, WireApi,
+};
+pub use model_filter::{
+    filter_active_gateway_models, is_non_chat_utility_model_id, is_superseded_gateway_model,
+    should_exclude_raw_model_entry,
 };
 pub use wire::{resolve_wire_provider, ChatRequestContext, WireProvider, WireStreamDecoder};
 
@@ -204,7 +209,7 @@ pub fn parse_fetched_model_info(item: &Value) -> Option<FetchedModelInfo> {
     } else {
         raw_id.to_string()
     };
-    if id.is_empty() {
+    if id.is_empty() || should_exclude_raw_model_entry(item, &id) {
         return None;
     }
 

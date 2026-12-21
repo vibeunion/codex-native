@@ -3,14 +3,13 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::{
     collections::HashMap,
-    fs::{self, OpenOptions},
-    io::Write,
+    fs,
     path::{Path, PathBuf},
     sync::LazyLock,
     time::SystemTime,
 };
 
-use super::{extract_jwt_exp, extract_jwt_profile, random_urlsafe, AuthProvider, OAuthToken};
+use super::{extract_jwt_exp, extract_jwt_profile, AuthProvider, OAuthToken};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AccountCredential {
@@ -191,10 +190,18 @@ pub struct CredentialStore {
 
 impl CredentialStore {
     pub fn default_path() -> PathBuf {
+        if let Some(explicit) = std::env::var_os("CODEX_NATIVE_CREDENTIALS_FILE")
+            .or_else(|| std::env::var_os("APP_CREDENTIALS_FILE"))
+            .map(PathBuf::from)
+            .filter(|path| !path.as_os_str().is_empty())
+        {
+            return explicit;
+        }
+        if let Some(managed_dir) = cnx_protocol::paths::default_managed_data_dir() {
+            return managed_dir.join("credentials.json");
+        }
         resolve_default_credentials_path(
-            std::env::var_os("CODEX_NATIVE_CREDENTIALS_FILE")
-                .or_else(|| std::env::var_os("APP_CREDENTIALS_FILE"))
-                .map(PathBuf::from),
+            None,
             std::env::var_os("HOME")
                 .or_else(|| std::env::var_os("USERPROFILE"))
                 .map(PathBuf::from),
@@ -298,11 +305,7 @@ impl CredentialStore {
             && file.channel_keys.is_empty()
             && file.named_secrets.is_empty()
         {
-            match fs::remove_file(&self.path) {
-                Ok(()) => {}
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-                Err(error) => return Err(error.into()),
-            }
+            cnx_protocol::paths::remove_file_clearing_readonly(&self.path)?;
             store_cache_entry(
                 &self.path,
                 CachedCredentialFile {
@@ -316,16 +319,6 @@ impl CredentialStore {
                 },
             );
             return Ok(());
-        }
-        let parent = self
-            .path
-            .parent()
-            .context("credential store has no parent directory")?;
-        fs::create_dir_all(parent)?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            fs::set_permissions(parent, fs::Permissions::from_mode(0o700))?;
         }
         let normalized = CredentialFile {
             version: 1,
@@ -346,25 +339,8 @@ impl CredentialStore {
         } else {
             (raw_payload, false)
         };
-        let temp = parent.join(format!(".credentials-{}.tmp", random_urlsafe(12)));
-        let mut options = OpenOptions::new();
-        options.write(true).create_new(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            options.mode(0o600);
-        }
-        let mut temp_file = options.open(&temp)?;
-        let written = (|| -> Result<()> {
-            temp_file.write_all(&payload)?;
-            temp_file.sync_all()?;
-            drop(temp_file);
-            fs::rename(&temp, &self.path)?;
-            Ok(())
-        })();
-        if written.is_err() {
-            let _ = fs::remove_file(&temp);
-        } else if let Ok(stamp) = probe_file_stamp(&self.path) {
+        cnx_protocol::paths::write_atomic_file_secure(&self.path, &payload, true)?;
+        if let Ok(stamp) = probe_file_stamp(&self.path) {
             store_cache_entry(
                 &self.path,
                 CachedCredentialFile {
@@ -374,7 +350,7 @@ impl CredentialStore {
                 },
             );
         }
-        written
+        Ok(())
     }
 
     pub fn load(&self) -> Result<HashMap<AuthProvider, CredentialRecord>> {
@@ -556,5 +532,33 @@ mod cache_tests {
 
         store.remove_api_key().unwrap();
         assert_eq!(store.load_api_key().unwrap(), None);
+
+        // Read-only target file must self-heal on save and remove.
+        store
+            .save_channel_key(
+                "ch_glm",
+                StoredApiKey {
+                    api_key: "sk-readonly-before".into(),
+                    api_base: None,
+                },
+            )
+            .unwrap();
+        let mut perms = fs::metadata(&cred_path).unwrap().permissions();
+        perms.set_readonly(true);
+        fs::set_permissions(&cred_path, perms).unwrap();
+
+        store
+            .save_channel_key(
+                "ch_glm",
+                StoredApiKey {
+                    api_key: "sk-readonly-after".into(),
+                    api_base: None,
+                },
+            )
+            .unwrap();
+        assert_eq!(
+            store.get_channel_key("ch_glm").unwrap().unwrap().api_key,
+            "sk-readonly-after"
+        );
     }
 }

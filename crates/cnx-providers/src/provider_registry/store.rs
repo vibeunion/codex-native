@@ -1,11 +1,10 @@
 use anyhow::{Context, Result};
 use std::{
-    fs::{self, OpenOptions},
-    io::Write,
+    fs,
     path::{Path, PathBuf},
 };
 
-use super::{random_suffix, ProviderRegistry};
+use super::ProviderRegistry;
 
 pub struct ProviderRegistryStore {
     path: PathBuf,
@@ -37,36 +36,12 @@ impl ProviderRegistryStore {
     }
 
     pub fn save(&self, registry: &ProviderRegistry) -> Result<()> {
-        let parent = self
+        let _parent = self
             .path
             .parent()
             .context("provider registry has no parent directory")?;
-        fs::create_dir_all(parent)?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            fs::set_permissions(parent, fs::Permissions::from_mode(0o700))?;
-        }
         let payload = serde_json::to_vec_pretty(registry)?;
-        let temp = parent.join(format!(".providers-{}.tmp", random_suffix()));
-        let mut options = OpenOptions::new();
-        options.write(true).create_new(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            options.mode(0o600);
-        }
-        let mut temp_file = options.open(&temp)?;
-        let written = (|| -> Result<()> {
-            temp_file.write_all(&payload)?;
-            temp_file.sync_all()?;
-            drop(temp_file);
-            fs::rename(&temp, &self.path)?;
-            Ok(())
-        })();
-        if written.is_err() {
-            let _ = fs::remove_file(&temp);
-        }
-        written
+        cnx_protocol::paths::write_atomic_file_secure(&self.path, &payload, true)
+            .with_context(|| format!("failed saving provider registry {}", self.path.display()))
     }
 }

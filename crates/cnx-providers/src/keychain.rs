@@ -461,10 +461,11 @@ fn platform_read_or_store_key(create_if_missing: bool) -> Result<Option<[u8; 32]
     rand::rng().fill_bytes(&mut key);
     let encrypted = win_dpapi::protect_current_user(&key)
         .context("Windows DPAPI failed to protect master key")?;
-    if let Some(parent) = key_file.parent() {
-        let _ = std::fs::create_dir_all(parent);
-    }
-    std::fs::write(&key_file, B64.encode(encrypted))?;
+    cnx_protocol::paths::write_atomic_file_secure(
+        &key_file,
+        B64.encode(encrypted).as_bytes(),
+        true,
+    )?;
     Ok(Some(key))
 }
 

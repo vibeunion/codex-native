@@ -8,6 +8,10 @@ use super::{
     ModelOrigin, ModelSource, ProviderRegistry, WireApi,
 };
 
+fn has_explicit_capability_overrides(m: &ManagedModel) -> bool {
+    m.supports_vision.is_some() || m.context_window.is_some() || m.max_output_tokens.is_some()
+}
+
 impl ProviderRegistry {
     pub fn add_account(&mut self, mut profile: AccountProfile) -> String {
         if profile.id.trim().is_empty() {
@@ -488,6 +492,181 @@ impl ProviderRegistry {
             added += 1;
         }
         added
+    }
+
+    /// Reconciles a source's model list with the active chat/coding models returned by its gateway.
+    /// Replaces static `Builtin` placeholders and prunes stale or superseded `Fetched` entries,
+    /// while preserving `Manual` models, personal overrides, and existing enabled/disabled toggles.
+    pub fn sync_fetched_models_with_metadata(
+        &mut self,
+        source: ModelSource,
+        active_fetched: &[crate::provider::FetchedModelInfo],
+        enable_new: bool,
+    ) -> usize {
+        let valid_fetched: Vec<&crate::provider::FetchedModelInfo> = active_fetched
+            .iter()
+            .filter(|info| !info.id.trim().is_empty())
+            .collect();
+        if valid_fetched.is_empty() {
+            return 0;
+        }
+
+        let active_ids: HashSet<&str> = valid_fetched.iter().map(|info| info.id.trim()).collect();
+        let active_was_on_source = self
+            .active_model_key
+            .as_deref()
+            .and_then(|k| self.models.iter().find(|m| m.key == k))
+            .is_some_and(|m| m.source == source);
+
+        self.models.retain(|m| {
+            if m.source != source {
+                return true;
+            }
+            if m.origin == ModelOrigin::Manual || has_explicit_capability_overrides(m) {
+                return true;
+            }
+            match m.origin {
+                ModelOrigin::Builtin | ModelOrigin::Fetched => {
+                    active_ids.contains(m.model_id.trim())
+                }
+                ModelOrigin::Manual | ModelOrigin::Imported => true,
+            }
+        });
+
+        for m in &mut self.models {
+            if m.source == source
+                && m.origin == ModelOrigin::Builtin
+                && active_ids.contains(m.model_id.trim())
+            {
+                m.origin = ModelOrigin::Fetched;
+            }
+        }
+
+        let owned_fetched: Vec<crate::provider::FetchedModelInfo> =
+            valid_fetched.into_iter().cloned().collect();
+        let added =
+            self.merge_fetched_models_with_metadata(source.clone(), &owned_fetched, enable_new);
+
+        // Order auto-managed models on this source to match the gateway's flagship-first ranking.
+        let rank_by_id: HashMap<&str, usize> = owned_fetched
+            .iter()
+            .enumerate()
+            .map(|(idx, info)| (info.id.trim(), idx))
+            .collect();
+        let indices: Vec<usize> = self
+            .models
+            .iter()
+            .enumerate()
+            .filter_map(|(i, m)| (m.source == source).then_some(i))
+            .collect();
+        if indices.len() > 1 {
+            let mut extracted: Vec<ManagedModel> = Vec::with_capacity(indices.len());
+            for &idx in indices.iter().rev() {
+                extracted.push(self.models.remove(idx));
+            }
+            extracted.reverse();
+            extracted.sort_by_key(|m| {
+                rank_by_id
+                    .get(m.model_id.trim())
+                    .copied()
+                    .unwrap_or(usize::MAX)
+            });
+            let insert_at = indices[0].min(self.models.len());
+            for (offset, m) in extracted.into_iter().enumerate() {
+                self.models.insert(insert_at + offset, m);
+            }
+        }
+
+        let active_still_valid = self.active_model_key.as_deref().is_some_and(|k| {
+            self.models
+                .iter()
+                .any(|m| m.key == k && m.enabled && self.is_source_enabled(&m.source))
+        });
+        if !active_still_valid && active_was_on_source {
+            if let Some(first_on_source) = self
+                .models
+                .iter()
+                .find(|m| m.source == source && m.enabled && self.is_source_enabled(&m.source))
+                .map(|m| m.key.clone())
+            {
+                self.active_model_key = Some(first_on_source);
+            }
+        }
+        self.ensure_active_model_valid();
+        added
+    }
+
+    /// Clears non-manual models without personal overrides on a channel (e.g. when Base URL changes).
+    pub fn clear_channel_auto_models(&mut self, channel_id: &str) -> usize {
+        let before = self.models.len();
+        self.models.retain(|m| {
+            if !matches!(&m.source, ModelSource::Channel { channel_id: owner } if owner == channel_id)
+            {
+                return true;
+            }
+            m.origin == ModelOrigin::Manual || has_explicit_capability_overrides(m)
+        });
+        let removed = before.saturating_sub(self.models.len());
+        if removed > 0 {
+            self.ensure_active_model_valid();
+        }
+        removed
+    }
+
+    /// Prunes superseded legacy generations from auto-populated (`Builtin` / `Fetched`) channel
+    /// model lists during startup self-healing, preserving manual additions and overrides.
+    pub fn prune_superseded_channel_auto_models(&mut self) -> usize {
+        let channel_ids: Vec<String> = self.channels.iter().map(|c| c.id.clone()).collect();
+        let mut total_removed = 0usize;
+
+        for cid in channel_ids {
+            let source = ModelSource::Channel {
+                channel_id: cid.clone(),
+            };
+            let peer_ids: Vec<String> = self
+                .models
+                .iter()
+                .filter(|m| m.source == source)
+                .map(|m| m.model_id.clone())
+                .collect();
+            if peer_ids.len() <= 1 {
+                continue;
+            }
+            let peer_refs: Vec<&str> = peer_ids.iter().map(String::as_str).collect();
+            let surviving_count = self
+                .models
+                .iter()
+                .filter(|m| {
+                    m.source == source
+                        && (m.origin == ModelOrigin::Manual
+                            || has_explicit_capability_overrides(m)
+                            || !crate::provider::is_superseded_gateway_model(
+                                &m.model_id,
+                                &peer_refs,
+                            ))
+                })
+                .count();
+            if surviving_count == 0 {
+                continue;
+            }
+
+            let before = self.models.len();
+            self.models.retain(|m| {
+                if m.source != source {
+                    return true;
+                }
+                if m.origin == ModelOrigin::Manual || has_explicit_capability_overrides(m) {
+                    return true;
+                }
+                !crate::provider::is_superseded_gateway_model(&m.model_id, &peer_refs)
+            });
+            total_removed += before.saturating_sub(self.models.len());
+        }
+
+        if total_removed > 0 {
+            self.ensure_active_model_valid();
+        }
+        total_removed
     }
 
     pub fn set_model_vision_override(&mut self, key: &str, supports_vision: Option<bool>) -> bool {

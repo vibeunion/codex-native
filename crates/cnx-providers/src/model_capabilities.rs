@@ -406,7 +406,16 @@ pub fn builtin_model_capabilities(model_id: &str) -> ModelCapabilities {
         );
     }
 
-    // GLM
+    // GLM / Z.ai Coding Plan
+    if contains_any(&id, &["glm-5.4", "glm-5.3-flash"]) {
+        return caps(
+            VisionSupport::Supported,
+            L_M_H,
+            Some(ReasoningEffort::Medium),
+            Some(200_000),
+            Some(128_000),
+        );
+    }
     if contains_any(&id, &["glm-4v", "glm-4.5v", "glm-4.6v"]) {
         return caps(
             VisionSupport::Supported,

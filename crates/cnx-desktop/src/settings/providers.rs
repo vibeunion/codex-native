@@ -411,8 +411,19 @@ impl PiDesktopApp {
                 ),
         );
 
+        let is_generic_turn_status = matches!(
+            self.status_message.trim(),
+            "执行失败"
+                | "Failed"
+                | "就绪"
+                | "Ready"
+                | "已停止"
+                | "Stopped"
+                | "正在思考..."
+                | "Thinking..."
+        );
         let mut root = div().v_flex().gap(px(12.)).child(active_bar);
-        if !self.status_message.is_empty() {
+        if !self.status_message.is_empty() && !is_generic_turn_status {
             root = root.child(
                 div()
                     .px(px(12.))
@@ -2729,6 +2740,13 @@ impl PiDesktopApp {
 
         let active_vendor = self.provider_ui.discovery_vendor_filter.clone();
         let unadded_only = self.provider_ui.discovery_unadded_only;
+        let hide_legacy = self.provider_ui.discovery_hide_legacy;
+        let all_discovered_ids: Vec<&str> = self
+            .provider_ui
+            .discovered_models
+            .iter()
+            .map(|m| m.id.as_str())
+            .collect();
 
         let filtered: Vec<&cnx_runtime::FetchedModelInfo> = self
             .provider_ui
@@ -2737,6 +2755,11 @@ impl PiDesktopApp {
             .filter(|info| {
                 let is_added = existing_ids.contains(info.id.as_str());
                 if unadded_only && is_added {
+                    return false;
+                }
+                if hide_legacy
+                    && cnx_runtime::is_superseded_gateway_model(&info.id, &all_discovered_ids)
+                {
                     return false;
                 }
                 if let Some(ref vf) = active_vendor {
@@ -2868,6 +2891,21 @@ impl PiDesktopApp {
                             c,
                             self.preferences.reduced_motion,
                         )),
+                    )
+                    .child(
+                        chip_button(
+                            "disc-hide-legacy-toggle",
+                            hide_legacy,
+                            self.tr("隐藏旧版", "Hide legacy"),
+                            px(11.),
+                            primary,
+                            c,
+                        )
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.provider_ui.discovery_hide_legacy =
+                                !this.provider_ui.discovery_hide_legacy;
+                            cx.notify();
+                        })),
                     )
                     .child(
                         chip_button(

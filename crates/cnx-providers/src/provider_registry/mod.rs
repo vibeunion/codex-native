@@ -993,4 +993,125 @@ mod tests {
         assert_eq!(reg.channels.len(), 1);
         assert_eq!(reg.models.len(), 2);
     }
+
+    #[test]
+    fn sync_fetched_models_replaces_builtin_placeholders_and_prunes_superseded_glm_models() {
+        let mut reg = ProviderRegistry::default();
+        let cid = reg.add_channel(
+            ChannelProfile {
+                id: String::new(),
+                name: "GLM Coding Plan".into(),
+                base_url: "https://open.bigmodel.cn/api/coding/paas/v4".into(),
+                wire_api: WireApi::ChatCompletions,
+                enabled: true,
+                source: ChannelSource::Preset,
+                created_at: 1,
+            },
+            &[("GLM-4.7", "glm-4.7"), ("GLM-5", "glm-5")],
+        );
+        let source = ModelSource::Channel {
+            channel_id: cid.clone(),
+        };
+        let manual_key = reg
+            .add_custom_model(source.clone(), "glm-custom-private", None)
+            .unwrap();
+
+        // Simulate previous 13/13 auto-fetched legacy models plus a fresh filtered gateway sync.
+        reg.merge_fetched_models(
+            source.clone(),
+            &[
+                "glm-4.5".into(),
+                "glm-4.6".into(),
+                "glm-5.1".into(),
+                "glm-5.2".into(),
+            ],
+            true,
+        );
+        assert!(!reg.has_codex_catalog_compatible_source());
+
+        let gateway_raw: Vec<crate::provider::FetchedModelInfo> = [
+            "glm-4.5",
+            "glm-4.5-air",
+            "glm-4.5-flash",
+            "glm-4.5v",
+            "glm-4.6",
+            "glm-4.7",
+            "glm-5",
+            "glm-5-turbo",
+            "glm-5.1",
+            "glm-5.2",
+            "glm-5.3",
+            "glm-5.3-flash",
+            "glm-5.4",
+        ]
+        .iter()
+        .map(|id| crate::provider::FetchedModelInfo {
+            id: (*id).into(),
+            ..Default::default()
+        })
+        .collect();
+        let active = crate::provider::filter_active_gateway_models(&gateway_raw);
+        reg.sync_fetched_models_with_metadata(source.clone(), &active, true);
+
+        let ids: Vec<&str> = reg
+            .models
+            .iter()
+            .filter(|m| m.source == source)
+            .map(|m| m.model_id.as_str())
+            .collect();
+        assert_eq!(
+            ids,
+            vec!["glm-5.4", "glm-5.3", "glm-5.3-flash", "glm-custom-private"]
+        );
+        assert!(reg.models.iter().any(|m| m.key == manual_key));
+        assert_eq!(reg.active_model().unwrap().model_id, "glm-5.4");
+    }
+
+    #[test]
+    fn startup_prune_superseded_channel_auto_models_cleans_existing_13_of_13_glm_channel() {
+        let mut reg = ProviderRegistry::default();
+        let cid = reg.add_channel(
+            ChannelProfile {
+                id: String::new(),
+                name: "GLM Coding Plan".into(),
+                base_url: "https://open.bigmodel.cn/api/coding/paas/v4".into(),
+                wire_api: WireApi::ChatCompletions,
+                enabled: true,
+                source: ChannelSource::Preset,
+                created_at: 1,
+            },
+            &[],
+        );
+        let source = ModelSource::Channel { channel_id: cid };
+        let all_13: Vec<String> = [
+            "glm-4.5",
+            "glm-4.5-air",
+            "glm-4.5-flash",
+            "glm-4.5v",
+            "glm-4.6",
+            "glm-4.7",
+            "glm-5",
+            "glm-5-turbo",
+            "glm-5.1",
+            "glm-5.2",
+            "glm-5.3",
+            "glm-5.3-flash",
+            "glm-5.4",
+        ]
+        .iter()
+        .map(|s| (*s).to_string())
+        .collect();
+        reg.merge_fetched_models(source.clone(), &all_13, true);
+        assert_eq!(reg.models.len(), 13);
+
+        let removed = reg.prune_superseded_channel_auto_models();
+        assert_eq!(removed, 10);
+        let remaining: Vec<&str> = reg
+            .models
+            .iter()
+            .filter(|m| m.source == source)
+            .map(|m| m.model_id.as_str())
+            .collect();
+        assert_eq!(remaining, vec!["glm-5.3", "glm-5.3-flash", "glm-5.4"]);
+    }
 }
