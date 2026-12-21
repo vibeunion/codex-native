@@ -22,4 +22,4 @@ mimalloc = { workspace = true }
 
 [dev-dependencies]
 cnx-runtime = { path = "../cnx-runtime" }
-tempfile = "3.27.0"
+tempfile = { workspace = true }

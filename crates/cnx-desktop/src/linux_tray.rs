@@ -11,9 +11,8 @@ use std::io::{BufRead, Write};
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
-use zbus::blocking::Connection;
-use zbus::interface;
-use zbus::zvariant::{OwnedObjectPath, OwnedValue, Type, Value};
+use zbus::zvariant::Type;
+use zbus::{interface, Connection, OwnedObjectPath, OwnedVariant, Structure, Variant};
 
 const SNI_PATH: &str = "/StatusNotifierItem";
 const MENU_PATH: &str = "/MenuBar";
@@ -107,15 +106,15 @@ fn emit_action(action: &str) {
 #[zvariant(crate = "zbus::zvariant")]
 struct MenuNode {
     id: i32,
-    properties: HashMap<String, Value<'static>>,
-    children: Vec<Value<'static>>,
+    properties: HashMap<String, Variant<'static>>,
+    children: Vec<Variant<'static>>,
 }
 
-fn string_value(value: impl Into<String>) -> Value<'static> {
-    Value::from(value.into())
+fn string_value(value: impl Into<String>) -> Variant<'static> {
+    Variant::from(value.into())
 }
 
-fn props(pairs: Vec<(&str, Value<'static>)>) -> HashMap<String, Value<'static>> {
+fn props(pairs: Vec<(&str, Variant<'static>)>) -> HashMap<String, Variant<'static>> {
     pairs
         .into_iter()
         .map(|(key, value)| (key.to_string(), value))
@@ -124,12 +123,12 @@ fn props(pairs: Vec<(&str, Value<'static>)>) -> HashMap<String, Value<'static>> 
 
 fn menu_node(
     id: i32,
-    properties: HashMap<String, Value<'static>>,
+    properties: HashMap<String, Variant<'static>>,
     children: Vec<MenuNode>,
 ) -> MenuNode {
     let children = children
         .into_iter()
-        .map(|node| Value::new(node.into_value()))
+        .map(|node| Variant::new(node.into_value()))
         .collect();
     MenuNode {
         id,
@@ -139,12 +138,12 @@ fn menu_node(
 }
 
 impl MenuNode {
-    fn into_value(self) -> Value<'static> {
-        let mut builder = zbus::zvariant::StructureBuilder::new();
-        builder.push_value(Value::I32(self.id));
-        builder.push_value(Value::from(self.properties));
-        builder.push_value(Value::from(self.children));
-        Value::Structure(
+    fn into_value(self) -> Variant<'static> {
+        let mut builder = Structure::builder();
+        builder.push_value(Variant::I32(self.id));
+        builder.push_value(Variant::from(self.properties));
+        builder.push_value(Variant::from(self.children));
+        Variant::Structure(
             builder
                 .build()
                 .expect("DBusMenu node with three fields must build"),
@@ -157,8 +156,8 @@ fn menu_parts(tray: &SharedTray) -> (MenuNode, Vec<MenuNode>) {
         id: MENU_STATUS_ID,
         properties: props(vec![
             ("label", string_value(tray.title())),
-            ("enabled", Value::Bool(false)),
-            ("visible", Value::Bool(true)),
+            ("enabled", Variant::Bool(false)),
+            ("visible", Variant::Bool(true)),
             ("type", string_value("standard")),
         ]),
         children: Vec::new(),
@@ -167,7 +166,7 @@ fn menu_parts(tray: &SharedTray) -> (MenuNode, Vec<MenuNode>) {
         id,
         properties: props(vec![
             ("type", string_value("separator")),
-            ("visible", Value::Bool(true)),
+            ("visible", Variant::Bool(true)),
         ]),
         children: Vec::new(),
     };
@@ -175,8 +174,8 @@ fn menu_parts(tray: &SharedTray) -> (MenuNode, Vec<MenuNode>) {
         id,
         properties: props(vec![
             ("label", string_value(label)),
-            ("enabled", Value::Bool(true)),
-            ("visible", Value::Bool(true)),
+            ("enabled", Variant::Bool(true)),
+            ("visible", Variant::Bool(true)),
             ("type", string_value("standard")),
         ]),
         children: Vec::new(),
@@ -196,7 +195,7 @@ fn menu_parts(tray: &SharedTray) -> (MenuNode, Vec<MenuNode>) {
         0,
         props(vec![
             ("children-display", string_value("submenu")),
-            ("visible", Value::Bool(true)),
+            ("visible", Variant::Bool(true)),
         ]),
         children,
     );
@@ -364,7 +363,7 @@ impl TrayMenu {
         &self,
         ids: Vec<i32>,
         _property_names: Vec<String>,
-    ) -> Vec<(i32, HashMap<String, Value<'static>>)> {
+    ) -> Vec<(i32, HashMap<String, Variant<'static>>)> {
         let (root, flat) = menu_parts(&self.tray);
         let all = std::iter::once(root).chain(flat);
         all.filter(|node| ids.is_empty() || ids.contains(&node.id))
@@ -372,7 +371,7 @@ impl TrayMenu {
             .collect()
     }
 
-    fn get_property(&self, id: i32, name: String) -> zbus::fdo::Result<OwnedValue> {
+    fn get_property(&self, id: i32, name: String) -> zbus::fdo::Result<OwnedVariant> {
         let (root, flat) = menu_parts(&self.tray);
         let node = std::iter::once(root)
             .chain(flat)
@@ -382,11 +381,11 @@ impl TrayMenu {
             .properties
             .get(&name)
             .ok_or_else(|| zbus::fdo::Error::UnknownProperty(name.clone()))?;
-        OwnedValue::try_from(value)
+        OwnedVariant::try_from(value)
             .map_err(|err| zbus::fdo::Error::Failed(format!("convert property: {err}")))
     }
 
-    fn event(&self, id: i32, event_id: String, _data: OwnedValue, _timestamp: u32) {
+    fn event(&self, id: i32, event_id: String, _data: OwnedVariant, _timestamp: u32) {
         if event_id != "clicked" {
             return;
         }
@@ -412,33 +411,41 @@ impl TrayMenu {
     }
 }
 
-fn emit_status_changed(connection: &Connection, revision: u32) {
-    let _ = connection.emit_signal(None::<()>, SNI_PATH, SNI_INTERFACE, "NewTitle", &());
-    let _ = connection.emit_signal(None::<()>, SNI_PATH, SNI_INTERFACE, "NewToolTip", &());
-    let _ = connection.emit_signal(
-        None::<()>,
-        MENU_PATH,
-        MENU_INTERFACE,
-        "LayoutUpdated",
-        &(revision, 0_i32),
-    );
+async fn emit_status_changed(connection: &Connection, revision: u32) {
+    let _ = connection
+        .emit_signal(None::<()>, SNI_PATH, SNI_INTERFACE, "NewTitle", &())
+        .await;
+    let _ = connection
+        .emit_signal(None::<()>, SNI_PATH, SNI_INTERFACE, "NewToolTip", &())
+        .await;
+    let _ = connection
+        .emit_signal(
+            None::<()>,
+            MENU_PATH,
+            MENU_INTERFACE,
+            "LayoutUpdated",
+            &(revision, 0_i32),
+        )
+        .await;
 }
 
-fn register_with_watcher(connection: Connection, service_name: String) {
-    std::thread::spawn(move || {
+fn spawn_watcher_registration(connection: Connection, service_name: String) {
+    tokio::spawn(async move {
         for attempt in 0..30 {
-            let result = connection.call_method(
-                Some(WATCHER_SERVICE),
-                WATCHER_PATH,
-                Some(WATCHER_INTERFACE),
-                "RegisterStatusNotifierItem",
-                &(service_name.as_str()),
-            );
+            let result = connection
+                .call_method(
+                    Some(WATCHER_SERVICE),
+                    WATCHER_PATH,
+                    Some(WATCHER_INTERFACE),
+                    "RegisterStatusNotifierItem",
+                    &(service_name.as_str()),
+                )
+                .await;
             if result.is_ok() {
                 return;
             }
             if attempt + 1 < 30 {
-                std::thread::sleep(Duration::from_secs(1));
+                tokio::time::sleep(Duration::from_secs(1)).await;
             }
         }
     });
@@ -446,49 +453,54 @@ fn register_with_watcher(connection: Connection, service_name: String) {
 
 /// Runs the hidden Linux tray helper until stdin closes.
 pub fn run_linux_tray_daemon() -> Result<()> {
-    let pid = std::process::id();
-    let service_name = format!("org.kde.StatusNotifierItem-{pid}-1");
-    let tray = SharedTray::new();
-    let connection = zbus::blocking::connection::Builder::session()
-        .context("connect to session D-Bus")?
-        .name(service_name.clone())
-        .context("own StatusNotifierItem bus name")?
-        .serve_at(
-            SNI_PATH,
-            StatusNotifierItem {
-                tray: Arc::clone(&tray),
-            },
-        )
-        .context("serve StatusNotifierItem")?
-        .serve_at(
-            MENU_PATH,
-            TrayMenu {
-                tray: Arc::clone(&tray),
-            },
-        )
-        .context("serve DBusMenu")?
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
         .build()
-        .context("build D-Bus service")?;
-    register_with_watcher(connection.clone(), service_name);
+        .context("build Linux tray Tokio runtime")?;
 
-    let reader_connection = connection;
-    let reader_tray = Arc::clone(&tray);
-    std::thread::spawn(move || {
-        let stdin = std::io::stdin();
-        for line in stdin.lock().lines().map_while(Result::ok) {
-            let trimmed = line.trim();
-            if trimmed.is_empty() {
-                continue;
+    rt.block_on(async move {
+        let pid = std::process::id();
+        let service_name = format!("org.kde.StatusNotifierItem-{pid}-1");
+        let tray = SharedTray::new();
+        let connection = zbus::connection::Builder::session()
+            .name(service_name.clone())
+            .serve_at(
+                SNI_PATH,
+                StatusNotifierItem {
+                    tray: Arc::clone(&tray),
+                },
+            )
+            .serve_at(
+                MENU_PATH,
+                TrayMenu {
+                    tray: Arc::clone(&tray),
+                },
+            )
+            .build()
+            .await
+            .context("build D-Bus service")?;
+        spawn_watcher_registration(connection.clone(), service_name);
+
+        let (rev_tx, mut rev_rx) = tokio::sync::mpsc::unbounded_channel::<u32>();
+        let reader_tray = Arc::clone(&tray);
+        std::thread::spawn(move || {
+            let stdin = std::io::stdin();
+            for line in stdin.lock().lines().map_while(Result::ok) {
+                let trimmed = line.trim();
+                if trimmed.is_empty() {
+                    continue;
+                }
+                if reader_tray.update_from_json(trimmed) {
+                    let revision = reader_tray.revision.load(Ordering::Acquire);
+                    let _ = rev_tx.send(revision);
+                }
             }
-            if reader_tray.update_from_json(trimmed) {
-                let revision = reader_tray.revision.load(Ordering::Acquire);
-                emit_status_changed(&reader_connection, revision);
-            }
+            std::process::exit(0);
+        });
+
+        while let Some(revision) = rev_rx.recv().await {
+            emit_status_changed(&connection, revision).await;
         }
-        std::process::exit(0);
-    });
-
-    loop {
-        std::thread::park();
-    }
+        Ok(())
+    })
 }

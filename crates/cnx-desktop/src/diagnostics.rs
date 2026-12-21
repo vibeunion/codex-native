@@ -320,19 +320,19 @@ pub(crate) fn init_logging() {
 fn renderer_backend_summary() -> &'static str {
     #[cfg(target_os = "windows")]
     {
-        "GPUI Fast 0.1.23 / Direct3D 11 (gpui-fast-windows + gpui-fast-d3d11)"
+        "GPUI Fast 0.1.24 / Direct3D 11 (gpui-fast-windows + gpui-fast-d3d11)"
     }
     #[cfg(target_os = "macos")]
     {
-        "GPUI Fast 0.1.23 / Metal (gpui-fast-macos)"
+        "GPUI Fast 0.1.24 / Metal (gpui-fast-macos)"
     }
     #[cfg(target_os = "linux")]
     {
-        "GPUI Fast 0.1.23 / wgpu (gpui-fast-linux)"
+        "GPUI Fast 0.1.24 / wgpu (gpui-fast-linux)"
     }
     #[cfg(not(any(target_os = "windows", target_os = "macos", target_os = "linux")))]
     {
-        "GPUI Fast 0.1.23"
+        "GPUI Fast 0.1.24"
     }
 }
 

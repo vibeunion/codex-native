@@ -29,8 +29,8 @@ cnx-desktop-workflows = { path = "../cnx-desktop-workflows", default-features = 
 cnx-desktop-workspace-tools = { path = "../cnx-desktop-workspace-tools", default-features = false }
 cnx-protocol = { path = "../cnx-protocol", default-features = false }
 cnx-runtime = { path = "../cnx-runtime", default-features = false }
-gpui-kit = { version = "1.0.0", default-features = false, features = ["gpui-fast", "component", "assets", "x11", "web-threads"] }
-gpui-fps = { version = "1.0.0", default-features = false, features = ["gpui-fast"] }
+gpui-kit = { workspace = true }
+gpui-fps = { workspace = true }
 cpal = "0.18.2"
 tokio = { workspace = true }
 futures = { workspace = true }
@@ -43,12 +43,12 @@ tracing-subscriber = { workspace = true }
 
 reqwest = { workspace = true }
 rand = { workspace = true }
-libc = "0.2.191"
+libc = { workspace = true }
 global-hotkey = "0.11.0"
 raw-window-handle = "0.6.2"
-base64 = "0.23.1"
-nsh-platform-gpui = { version = "0.9.0", default-features = false, features = ["js", "plot", "svg"], optional = true }
-nsh-core = { version = "0.9.0", optional = true }
+base64 = { workspace = true }
+nsh-platform-gpui = { workspace = true, optional = true }
+nsh-core = { workspace = true, optional = true }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 zbus = { workspace = true }
@@ -58,8 +58,8 @@ mimalloc = { workspace = true }
 
 [target.'cfg(target_os = "windows")'.dependencies]
 # cnx-desktop embeds its own application manifest via build.rs.
-gpui-fast-platform = { version = "0.1.23", default-features = false, features = ["windows-manifest-provided-by-host"] }
+gpui-fast-platform = { workspace = true }
 
 [dev-dependencies]
-tempfile = "3.27.0"
+tempfile = { workspace = true }
 image.workspace = true

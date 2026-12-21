@@ -33,7 +33,7 @@ cnx-app = { path = "../cnx-app", default-features = false }
 cnx-desktop-kernel = { path = "../cnx-desktop-kernel", default-features = false }
 cnx-protocol = { path = "../cnx-protocol", default-features = false }
 cnx-runtime = { path = "../cnx-runtime", default-features = false }
-gpui-kit = { version = "1.0.0", default-features = false, features = ["gpui-fast", "component", "assets", "x11", "web-threads"] }
+gpui-kit = { workspace = true }
 serde_json = { workspace = true }
 
 [dev-dependencies]

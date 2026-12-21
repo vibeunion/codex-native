@@ -33,8 +33,8 @@ cnx-app = { path = "../cnx-app", default-features = false }
 cnx-desktop-kernel = { path = "../cnx-desktop-kernel", default-features = false }
 cnx-protocol = { path = "../cnx-protocol", default-features = false }
 cnx-runtime = { path = "../cnx-runtime", default-features = false }
-gpui-kit = { version = "1.0.0", default-features = false, features = ["gpui-fast", "component", "assets", "x11", "web-threads"] }
-libc = "0.2.191"
+gpui-kit = { workspace = true }
+libc = { workspace = true }
 
 [dev-dependencies]
-tempfile = "3.27.0"
+tempfile = { workspace = true }

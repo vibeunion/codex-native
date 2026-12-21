@@ -32,7 +32,7 @@ authors = ["zhd"]
 license = "AGPL-3.0-only"
 
 [workspace.dependencies]
-tokio = { version = "1.54.2", features = ["rt", "rt-multi-thread", "macros", "sync", "time", "fs", "io-util", "io-std", "net", "process"] }
+tokio = { version = "1.55.0", features = ["rt", "rt-multi-thread", "macros", "sync", "time", "fs", "io-util", "io-std", "net", "process"] }
 tokio-rustls = "0.26.6"
 rustls = { version = "0.23.49", default-features = false, features = ["ring", "std", "tls12"] }
 rustls-pki-types = "1.16.0"
@@ -55,18 +55,22 @@ sha2 = "0.11.3"
 ed25519-dalek = "3.0.0"
 url = { version = "2.5.9", features = ["serde"] }
 toml = "1.2.3"
-libc = "0.2.191"
+libc = "0.2.192"
 tempfile = "3.27.0"
 pbkdf2 = "0.13.0"
 flate2 = "1.1.11"
 zstd = { version = "0.14.5", default-features = false }
-xcap = "0.10.1"
+xcap = "0.10.2"
 image = { version = "0.25.10", default-features = false, features = ["png", "jpeg"] }
 rightkit-ocr = { version = "0.3.0", default-features = false, features = ["native"] }
-nsh-core = "0.9.0"
-nsh-base = { version = "0.9.0", default-features = false, features = ["plot"] }
-nsh-bundler = { version = "0.9.0", default-features = false }
-nsh-engine = { version = "0.9.0", default-features = false, features = ["js-core"] }
+gpui-kit = { version = "1.1.0", default-features = false, features = ["gpui-fast", "component", "assets", "x11", "web-threads"] }
+gpui-fps = { version = "1.1.0", default-features = false, features = ["gpui-fast"] }
+gpui-fast-platform = { version = "0.1.24", default-features = false, features = ["windows-manifest-provided-by-host"] }
+nsh-core = "0.10.1"
+nsh-base = { version = "0.10.1", default-features = false, features = ["plot"] }
+nsh-bundler = { version = "0.10.1", default-features = false }
+nsh-engine = { version = "0.10.1", default-features = false, features = ["js-core"] }
+nsh-platform-gpui = { version = "0.10.1", default-features = false, features = ["js", "plot", "svg"] }
 accessibility-sys = "0.2.0"
 core-foundation-sys = "0.8.7"
 uiautomation = "0.26.0"
@@ -74,15 +78,8 @@ encoding_rs = "0.8.44"
 brush-core = "0.6.0"
 brush-builtins = "0.3.0"
 uuid = { version = "1.29.3", features = ["v5"] }
-zbus = { version = "5.19.0", default-features = false, features = ["async-io", "blocking-api"] }
+zbus = { version = "6.8.0", default-features = false, features = ["tokio", "service"] }
 mimalloc = { version = "0.1", default-features = false }
-
-# Compatibility patch for gpui-fast 0.1.23 (ScrollDelta::Pages and FontFeatures API).
-# Remove once nsh-platform-gpui publishes an upstream fix.
-[patch.crates-io]
-nsh-platform-gpui = { path = "vendor/nsh-platform-gpui" }
-# Temporary backport for the Windows startup repaint wake (see vendor/gpui-fast-windows/PATCHES.md).
-gpui-fast-windows = { path = "vendor/gpui-fast-windows" }
 
 [profile.release]
 lto = "thin"
