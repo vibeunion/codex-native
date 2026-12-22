@@ -12,53 +12,98 @@ impl PiDesktopApp {
             return None;
         }
         let read_failed = self.persistence.storage_read_failed;
+        let details_open = self.persistence.storage_error_details_open;
+        let summary = if read_failed {
+            self.tr(
+                "历史记录读取失败，已暂停写入以保护现有数据",
+                "History could not be read; writes are paused to protect existing data",
+            )
+        } else {
+            self.tr(
+                "设置保存失败，不影响当前对话",
+                "Settings could not be saved; conversations are still available",
+            )
+        };
+        let detail_text = self.persistence.storage_error.clone();
         Some(
             div()
                 .id("workbench-storage-error-banner")
                 .px_3()
                 .py_1p5()
-                .h_flex()
-                .items_center()
-                .justify_between()
-                .gap_2()
+                .v_flex()
+                .gap_1()
                 .border_b_1()
                 .border_color(rgba(colors.card_border))
                 .text_size(px(12.))
                 .text_color(rgb(colors.workflow_error))
                 .child(
                     div()
-                        .min_w_0()
-                        .flex_1()
-                        .truncate()
-                        .child(self.persistence.storage_error.clone()),
+                        .h_flex()
+                        .items_center()
+                        .justify_between()
+                        .gap_2()
+                        .child(div().min_w_0().flex_1().truncate().child(summary))
+                        .child(
+                            div()
+                                .h_flex()
+                                .items_center()
+                                .gap_1()
+                                .flex_shrink_0()
+                                .child(
+                                    Button::new("toggle-storage-error-details-btn")
+                                        .ghost()
+                                        .xsmall()
+                                        .child(if details_open {
+                                            self.tr("收起详情", "Hide details")
+                                        } else {
+                                            self.tr("详情", "Details")
+                                        })
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.persistence.storage_error_details_open =
+                                                !this.persistence.storage_error_details_open;
+                                            cx.notify();
+                                        })),
+                                )
+                                .when(!read_failed, |row| {
+                                    row.child(
+                                        Button::new("retry-storage-save-btn")
+                                            .outline()
+                                            .xsmall()
+                                            .accessibility_label(self.tr("重试保存", "Retry Save"))
+                                            .child(self.tr("重试保存", "Retry"))
+                                            .on_click(cx.listener(|this, _, window, cx| {
+                                                this.retry_persist_active_session_action(cx);
+                                                this.focus_composer(window, cx);
+                                            })),
+                                    )
+                                })
+                                .child(
+                                    Button::new("dismiss-storage-warn-btn")
+                                        .ghost()
+                                        .xsmall()
+                                        .accessibility_label(self.tr("忽略保存提示", "Dismiss"))
+                                        .child(self.tr("忽略", "Dismiss"))
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            this.dismiss_storage_warning_action(cx);
+                                            this.focus_composer(window, cx);
+                                        })),
+                                ),
+                        ),
                 )
-                .when(!read_failed, |row| {
-                    row.child(
+                .when(details_open, |banner| {
+                    banner.child(
                         div()
-                            .h_flex()
-                            .items_center()
-                            .gap_1()
-                            .flex_shrink_0()
-                            .child(
-                                Button::new("retry-storage-save-btn")
-                                    .outline()
-                                    .xsmall()
-                                    .accessibility_label(self.tr("重试保存", "Retry Save"))
-                                    .child(self.tr("重试保存", "Retry"))
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.retry_persist_active_session_action(cx);
-                                    })),
-                            )
-                            .child(
-                                Button::new("dismiss-storage-warn-btn")
-                                    .ghost()
-                                    .xsmall()
-                                    .accessibility_label(self.tr("忽略保存提示", "Dismiss"))
-                                    .child(self.tr("忽略", "Dismiss"))
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.dismiss_storage_warning_action(cx);
-                                    })),
-                            ),
+                            .id("workbench-storage-error-details")
+                            .w_full()
+                            .rounded(px(6.))
+                            .border_1()
+                            .border_color(rgba(colors.card_border))
+                            .bg(rgb(colors.card_bg))
+                            .px_2()
+                            .py_1p5()
+                            .text_size(px(11.))
+                            .text_color(rgba(colors.foreground_subtle))
+                            .child(detail_text),
                     )
                 })
                 .into_any_element(),

@@ -100,21 +100,46 @@ impl PiDesktopApp {
                     ));
                 }
                 ReviewPanelState::Error => {
-                    content = content.child(
-                        div()
-                            .id("review-error-scroll")
-                            .flex_1()
-                            .min_h_0()
-                            .overflow_y_scroll()
-                            .child(self.review_status_surface(
-                                colors,
-                                self.review.error.clone().unwrap_or_else(|| {
-                                    self.tr("无法读取变更", "Could not read changes")
-                                        .to_string()
+                    let error_text = self.review.error.clone().unwrap_or_else(|| {
+                        self.tr("无法读取变更", "Could not read changes")
+                            .to_string()
+                    });
+                    let git_missing = error_text.contains("未检测到 Git")
+                        || error_text.contains("Git is not installed");
+                    content =
+                        content.child(
+                            div()
+                                .id("review-error-scroll")
+                                .flex_1()
+                                .min_h_0()
+                                .overflow_y_scroll()
+                                .v_flex()
+                                .gap_2()
+                                .child(self.review_status_surface(colors, error_text, true))
+                                .when(git_missing, |col| {
+                                    col.child(
+                                        div().px_3().child(
+                                            Button::new("open-git-download-page")
+                                                .outline()
+                                                .small()
+                                                .child(self.tr(
+                                                    "打开 Git 下载页",
+                                                    "Open Git download page",
+                                                ))
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    if let Err(err) =
+                                                        crate::open_external::open_external_url(
+                                                            "https://git-scm.com/downloads",
+                                                        )
+                                                    {
+                                                        this.status_message = err.to_string();
+                                                        cx.notify();
+                                                    }
+                                                })),
+                                        ),
+                                    )
                                 }),
-                                true,
-                            )),
-                    );
+                        );
                 }
                 ReviewPanelState::Empty => {
                     let message = if self.review.files.is_empty() {

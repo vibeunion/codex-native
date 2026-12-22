@@ -1592,7 +1592,7 @@ mod tests {
             ),
             SandboxMode::FullAccess
         );
-        // Explicit global ReadOnly or project override is still respected even in YOLO mode.
+        // YOLO overrides the global persisted sandbox mode (including ReadOnly).
         assert_eq!(
             super::resolve_effective_sandbox_mode(
                 false,
@@ -1601,7 +1601,7 @@ mod tests {
                 SandboxMode::ReadOnly,
                 PolicyProfile::PiUnrestricted,
             ),
-            SandboxMode::ReadOnly
+            SandboxMode::FullAccess
         );
         assert_eq!(
             super::resolve_effective_sandbox_mode(

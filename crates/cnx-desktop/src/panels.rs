@@ -337,16 +337,29 @@ impl PiDesktopApp {
             return;
         }
         let cwd = self.active_workspace_dir();
+        if !cfg!(unix) {
+            self.terminal_ui.terminal_visible = true;
+            self.terminal_ui.terminal_notice = Some(
+                self.tr(
+                    "Windows 版交互式终端暂未支持；可切换到「日志」查看 Agent 命令输出，或关闭终端面板继续对话。",
+                    "Interactive terminal is not available on Windows yet. Switch to Logs to view Agent command output, or close the terminal panel to keep chatting.",
+                )
+                .to_string(),
+            );
+            cx.notify();
+            return;
+        }
         match self.pty_manager.ensure_tab(&cwd) {
             Ok(tab) => {
                 if let Err(err) = tab.write_line(&command) {
-                    self.run_error = Some(err.to_string());
+                    self.terminal_ui.terminal_notice = Some(err.to_string());
                 } else {
+                    self.terminal_ui.terminal_notice = None;
                     self.terminal_ui.terminal_output_scroll.scroll_to_bottom();
                 }
             }
             Err(err) => {
-                self.run_error = Some(err.to_string());
+                self.terminal_ui.terminal_notice = Some(err.to_string());
             }
         }
         self.terminal_ui.terminal_visible = true;
@@ -456,11 +469,22 @@ impl PiDesktopApp {
         self.terminal_ui.terminal_visible = !self.terminal_ui.terminal_visible;
         if self.terminal_ui.terminal_visible && !self.pty_manager.show_agent_logs {
             let cwd = self.active_workspace_dir();
-            if let Err(err) = self.pty_manager.ensure_tab(&cwd) {
-                self.run_error = Some(err.to_string());
+            if cfg!(unix) {
+                if let Err(err) = self.pty_manager.ensure_tab(&cwd) {
+                    self.terminal_ui.terminal_notice = Some(err.to_string());
+                } else {
+                    self.terminal_ui.terminal_notice = None;
+                    self.sync_terminal_workspaces(cx);
+                    self.start_pty_poller(cx);
+                }
             } else {
-                self.sync_terminal_workspaces(cx);
-                self.start_pty_poller(cx);
+                self.terminal_ui.terminal_notice = Some(
+                    self.tr(
+                        "Windows 版交互式终端暂未支持；可切换到「日志」查看 Agent 命令输出，或关闭终端面板继续对话。",
+                        "Interactive terminal is not available on Windows yet. Switch to Logs to view Agent command output, or close the terminal panel to keep chatting.",
+                    )
+                    .to_string(),
+                );
             }
         } else if !self.terminal_ui.terminal_visible && !self.terminal_ui.terminal_detached {
             self.terminal_ui.pty_poll_task = None;

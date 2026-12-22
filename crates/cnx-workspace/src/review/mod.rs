@@ -326,6 +326,33 @@ async fn capture_prefix(
     })
 }
 
+pub(crate) fn git_missing_error() -> anyhow::Error {
+    anyhow::anyhow!(
+        "未检测到 Git：变更对比 / 提交功能需要安装 Git（https://git-scm.com/downloads），安装后重启应用即可。 / Git is not installed: change review and commit features require Git (https://git-scm.com/downloads); install it and restart the app."
+    )
+}
+
+fn map_git_spawn_error(err: std::io::Error) -> anyhow::Error {
+    if err.kind() == std::io::ErrorKind::NotFound {
+        git_missing_error()
+    } else {
+        anyhow::Error::new(err).context("Git could not be started")
+    }
+}
+
+fn map_git_launch_error(err: anyhow::Error) -> anyhow::Error {
+    let missing = err.chain().any(|cause| {
+        cause
+            .downcast_ref::<std::io::Error>()
+            .is_some_and(|io| io.kind() == std::io::ErrorKind::NotFound)
+    });
+    if missing {
+        git_missing_error()
+    } else {
+        err.context("Git could not be started")
+    }
+}
+
 async fn git_output(
     workspace: &Path,
     args: &[&str],
@@ -377,7 +404,7 @@ async fn git_output(
             .stderr(Stdio::piped())
             .kill_on_drop(true)
             .spawn()
-            .context("Git could not be started")?;
+            .map_err(map_git_spawn_error)?;
         let stdout = child.stdout.take().context("Git stdout unavailable")?;
         let stderr = child.stderr.take().context("Git stderr unavailable")?;
         let (stdout, stderr, status) = tokio::try_join!(
@@ -1227,6 +1254,12 @@ index 1111111..2222222 100644
             filter_review_files(&["src/main.rs".into(), "docs/README.md".into()], "MAIN"),
             vec!["src/main.rs".to_string()]
         );
+
+        let missing =
+            super::map_git_spawn_error(std::io::Error::from(std::io::ErrorKind::NotFound));
+        let missing_text = format!("{missing:#}");
+        assert!(missing_text.contains("未检测到 Git"));
+        assert!(missing_text.contains("https://git-scm.com/downloads"));
 
         create_and_checkout_branch(&clone_a, "feat/wave15-tmp")
             .await

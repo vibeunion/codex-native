@@ -442,11 +442,9 @@ impl PiDesktopApp {
     }
 
     pub fn dismiss_storage_warning_action(&mut self, cx: &mut Context<Self>) {
-        if self.persistence.storage_read_failed {
-            return;
-        }
         self.persistence.save_worker.clear_last_error();
         self.persistence.storage_error.clear();
+        self.persistence.storage_error_details_open = false;
         cx.notify();
     }
 

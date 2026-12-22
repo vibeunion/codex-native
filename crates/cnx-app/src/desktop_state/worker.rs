@@ -68,6 +68,82 @@ fn merge_session_save_op(
     }
 }
 
+fn sync_secondary_stores(
+    store: &Arc<Mutex<Store>>,
+    fts: Option<&Arc<crate::fts_index::FtsIndex>>,
+    session_store: Option<&(Arc<crate::session_store::SessionStore>, String)>,
+    merged_dirty: &HashMap<String, SessionSaveOp>,
+    merged_removed: &HashSet<String>,
+) {
+    if let Some(fts) = fts {
+        for (id, op) in merged_dirty {
+            let res = match op {
+                SessionSaveOp::Full(session) => fts.upsert_session(session),
+                SessionSaveOp::TailDelta {
+                    title,
+                    updated_at,
+                    tail_messages,
+                } => {
+                    let msgs: Vec<cnx_runtime::Message> =
+                        tail_messages.iter().map(|(_, m)| m.clone()).collect();
+                    fts.upsert_session_messages(id, title, *updated_at, &msgs)
+                }
+            };
+            if let Err(err) = res {
+                tracing::warn!("FTS index upsert failed for {id}: {err}");
+            }
+        }
+        for id in merged_removed {
+            if let Err(err) = fts.remove_session(id) {
+                tracing::warn!("FTS index remove failed for {id}: {err}");
+            }
+        }
+    }
+    if let Some((sql_store, ws_key)) = session_store {
+        for (id, op) in merged_dirty {
+            match op {
+                SessionSaveOp::Full(session) => {
+                    if let Err(err) = sql_store.upsert_session(session, ws_key) {
+                        tracing::warn!("SQLite session upsert failed for {id}: {err}");
+                    }
+                }
+                SessionSaveOp::TailDelta {
+                    title,
+                    updated_at,
+                    tail_messages,
+                } => match sql_store.upsert_tail_delta(id, title, *updated_at, tail_messages) {
+                    Ok(true) => {}
+                    Ok(false) => {
+                        let loaded = store
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .load_session(id);
+                        match loaded {
+                            Ok(Some(session)) => {
+                                if let Err(err) = sql_store.upsert_session(&session, ws_key) {
+                                    tracing::warn!("SQLite fallback upsert failed for {id}: {err}");
+                                }
+                            }
+                            Ok(None) => {}
+                            Err(err) => {
+                                tracing::warn!("SQLite fallback load failed for {id}: {err}");
+                            }
+                        }
+                    }
+                    Err(err) => {
+                        tracing::warn!("SQLite tail delta upsert failed for {id}: {err}");
+                    }
+                },
+            }
+        }
+        for id in merged_removed {
+            if let Err(err) = sql_store.delete_session(id) {
+                tracing::warn!("SQLite session delete failed for {id}: {err}");
+            }
+        }
+    }
+}
+
 pub struct SaveWorker {
     tx: Option<mpsc::Sender<SaveRequest>>,
     handle: Option<std::thread::JoinHandle<()>>,
@@ -140,7 +216,9 @@ impl SaveWorker {
                         absorb(next);
                     }
 
-                    if latest_meta.is_some() || !merged_dirty.is_empty() || !merged_removed.is_empty()
+                    if latest_meta.is_some()
+                        || !merged_dirty.is_empty()
+                        || !merged_removed.is_empty()
                     {
                         let outcome = {
                             let locked = store.lock().unwrap_or_else(|e| e.into_inner());
@@ -151,109 +229,18 @@ impl SaveWorker {
                             }
                         }
                         .map_err(|e| format!("{e:#}"));
+                        // Keep session history/usage durable even when desktop metadata saving fails
+                        // (for example a Windows state-lock or ACL error), so conversations survive restart.
+                        sync_secondary_stores(
+                            &store,
+                            fts.as_ref(),
+                            session_store.as_ref(),
+                            &merged_dirty,
+                            &merged_removed,
+                        );
                         match &outcome {
                             Ok(()) => {
                                 *err_slot.lock().unwrap_or_else(|e| e.into_inner()) = None;
-                                if let Some(ref fts) = fts {
-                                    for (id, op) in &merged_dirty {
-                                        let res = match op {
-                                            SessionSaveOp::Full(session) => {
-                                                fts.upsert_session(session)
-                                            }
-                                            SessionSaveOp::TailDelta {
-                                                title,
-                                                updated_at,
-                                                tail_messages,
-                                            } => {
-                                                let msgs: Vec<cnx_runtime::Message> =
-                                                    tail_messages
-                                                        .iter()
-                                                        .map(|(_, m)| m.clone())
-                                                        .collect();
-                                                fts.upsert_session_messages(
-                                                    id,
-                                                    title,
-                                                    *updated_at,
-                                                    &msgs,
-                                                )
-                                            }
-                                        };
-                                        if let Err(err) = res {
-                                            tracing::warn!(
-                                                "FTS index upsert failed for {id}: {err}"
-                                            );
-                                        }
-                                    }
-                                    for id in &merged_removed {
-                                        if let Err(err) = fts.remove_session(id) {
-                                            tracing::warn!(
-                                                "FTS index remove failed for {id}: {err}"
-                                            );
-                                        }
-                                    }
-                                }
-                                if let Some((ref sql_store, ref ws_key)) = session_store {
-                                    for (id, op) in &merged_dirty {
-                                        match op {
-                                            SessionSaveOp::Full(session) => {
-                                                if let Err(err) =
-                                                    sql_store.upsert_session(session, ws_key)
-                                                {
-                                                    tracing::warn!(
-                                                        "SQLite session upsert failed for {id}: {err}"
-                                                    );
-                                                }
-                                            }
-                                            SessionSaveOp::TailDelta {
-                                                title,
-                                                updated_at,
-                                                tail_messages,
-                                            } => match sql_store.upsert_tail_delta(
-                                                id,
-                                                title,
-                                                *updated_at,
-                                                tail_messages,
-                                            ) {
-                                                Ok(true) => {}
-                                                Ok(false) => {
-                                                    let loaded = store
-                                                        .lock()
-                                                        .unwrap_or_else(|e| e.into_inner())
-                                                        .load_session(id);
-                                                    match loaded {
-                                                        Ok(Some(session)) => {
-                                                            if let Err(err) = sql_store
-                                                                .upsert_session(&session, ws_key)
-                                                            {
-                                                                tracing::warn!(
-                                                                    "SQLite fallback upsert failed for {id}: {err}"
-                                                                );
-                                                            }
-                                                        }
-                                                        Ok(None) => {}
-                                                        Err(err) => {
-                                                            tracing::warn!(
-                                                                "SQLite fallback load failed for {id}: {err}"
-                                                            );
-                                                        }
-                                                    }
-                                                }
-                                                Err(err) => {
-                                                    tracing::warn!(
-                                                        "SQLite tail delta upsert failed for {id}: {err}"
-                                                    );
-                                                }
-                                            },
-                                        }
-                                    }
-                                    for id in &merged_removed {
-                                        if let Err(err) = sql_store.delete_session(id) {
-                                            tracing::warn!(
-                                                "SQLite session delete failed for {id}: {err}"
-                                            );
-                                        }
-                                    }
-                                }
                             }
                             Err(msg) => {
                                 *err_slot.lock().unwrap_or_else(|e| e.into_inner()) =
@@ -476,5 +463,40 @@ mod tests {
             final_doc.drafts.get(&session_id).map(String::as_str),
             Some("draft")
         );
+    }
+
+    #[test]
+    fn sqlite_session_survives_desktop_metadata_save_failure() {
+        let dir = tempdir().unwrap();
+        let desktop_path = dir.path().join("desktop.json");
+        // A directory at desktop.json makes metadata saving fail deterministically on every OS.
+        std::fs::create_dir_all(&desktop_path).unwrap();
+        let ws_key = dir.path().display().to_string();
+        let mut session = Session::new("s-secondary-test", "Durable chat");
+        session.messages.push(Message::user("do not lose me"));
+        let session_id = session.id.clone();
+
+        let store = Arc::new(Mutex::new(Store::for_path(desktop_path)));
+        let sql_store = Arc::new(SessionStore::open_in_dir(dir.path()).unwrap());
+        let worker = SaveWorker::spawn_with_stores(
+            Arc::clone(&store),
+            None,
+            Some((Arc::clone(&sql_store), ws_key)),
+        );
+
+        let mut ops = HashMap::new();
+        ops.insert(session_id.clone(), SessionSaveOp::Full(session));
+        let result = worker.save_delta_ops_sync(SavedDesktopMeta::default(), ops, HashSet::new());
+        assert!(
+            result.is_err(),
+            "desktop.json directory must fail metadata save"
+        );
+
+        let loaded = sql_store
+            .load_session(&session_id)
+            .unwrap()
+            .expect("session history must still reach SQLite when metadata save fails");
+        assert_eq!(loaded.messages.len(), 1);
+        assert_eq!(loaded.messages[0].content, "do not lose me");
     }
 }

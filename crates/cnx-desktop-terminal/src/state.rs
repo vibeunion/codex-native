@@ -48,6 +48,7 @@ pub struct TerminalUiState {
     pub pty_snippet_filter_input: Option<Entity<InputState>>,
     pub terminal_pty_scroll: UniformListScrollHandle,
     pub terminal_last_ver: Cell<(u64, u64)>,
+    pub terminal_notice: Option<String>,
 }
 
 impl StateSlot for TerminalUiState {
@@ -80,6 +81,7 @@ impl TerminalUiState {
             pty_snippet_filter_input: None,
             terminal_pty_scroll: UniformListScrollHandle::new(),
             terminal_last_ver: Cell::new((0, 0)),
+            terminal_notice: None,
         }
     }
 

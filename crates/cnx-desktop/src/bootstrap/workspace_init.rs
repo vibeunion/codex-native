@@ -548,6 +548,7 @@ impl PiDesktopApp {
                 last_saved_watermarks,
                 removed_session_ids: HashSet::new(),
                 storage_read_failed: !storage_error.is_empty(),
+                storage_error_details_open: false,
                 storage_error,
                 save_task: None,
             },

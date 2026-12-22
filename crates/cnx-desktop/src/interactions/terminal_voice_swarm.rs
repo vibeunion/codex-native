@@ -154,6 +154,7 @@ impl PiDesktopApp {
             .filter(|p| p.is_dir())
             .unwrap_or(base_cwd);
         if let Ok(opened) = self.pty_manager.open_tab(&cwd) {
+            self.terminal_ui.terminal_notice = None;
             let new_tab_id = opened.id.clone();
             let seq = self.terminal_ui.next_terminal_seq;
             self.terminal_ui.next_terminal_seq = seq.saturating_add(1);
@@ -174,6 +175,18 @@ impl PiDesktopApp {
                 focus.focus(win, cx);
             }
             self.start_pty_poller(cx);
+        } else {
+            self.terminal_ui.terminal_notice = Some(
+                if cfg!(unix) {
+                    self.tr("无法创建终端标签，请检查 shell 配置。", "Could not open a terminal tab; check your shell configuration.")
+                } else {
+                    self.tr(
+                        "Windows 版交互式终端暂未支持；可切换到「日志」查看 Agent 命令输出，或关闭终端面板继续对话。",
+                        "Interactive terminal is not available on Windows yet. Switch to Logs to view Agent command output, or close the terminal panel to keep chatting.",
+                    )
+                }
+                .to_string(),
+            );
         }
         self.schedule_save(cx);
         self.notify_terminal(cx);

@@ -725,5 +725,6 @@ pub(crate) struct PersistenceState {
     pub(crate) removed_session_ids: HashSet<String>,
     pub(crate) storage_error: String,
     pub(crate) storage_read_failed: bool,
+    pub(crate) storage_error_details_open: bool,
     pub(crate) save_task: Option<Task<()>>,
 }

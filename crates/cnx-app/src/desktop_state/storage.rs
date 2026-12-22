@@ -318,12 +318,23 @@ struct SummariesDoc {
     sessions: HashMap<String, Session>,
 }
 
-pub(super) struct StateLock(fs::File);
+pub(super) enum StateLock {
+    #[cfg_attr(target_os = "windows", allow(dead_code))]
+    File(fs::File),
+    #[cfg(target_os = "windows")]
+    NamedMutex(#[allow(dead_code)] win_state_lock::WindowsNamedMutex),
+}
 
 impl Drop for StateLock {
     fn drop(&mut self) {
-        // A spawning child can briefly inherit the descriptor; close alone can delay release.
-        let _ = self.0.unlock();
+        match self {
+            Self::File(file) => {
+                // A spawning child can briefly inherit the descriptor; close alone can delay release.
+                let _ = file.unlock();
+            }
+            #[cfg(target_os = "windows")]
+            Self::NamedMutex(_) => {}
+        }
     }
 }
 #[derive(Serialize)]
@@ -1165,11 +1176,9 @@ impl Store {
     }
 
     pub(super) fn lock_state(&self) -> anyhow::Result<StateLock> {
-        // The lock file remains stable while desktop.json is atomically replaced.
-        let lock = open_state_lock_file(&self.path.with_extension("lock"))?;
-        lock.try_lock()
-            .context("另一个实例正在保存 / Another instance is saving")?;
-        Ok(StateLock(lock))
+        // On Windows a kernel named mutex avoids file ACL/read-only/AV access-denied (os error 5)
+        // failures that previously prevented desktop.json/session saves entirely.
+        acquire_state_lock(&self.path.with_extension("lock"))
     }
 
     pub(super) fn disk_revision(&self) -> anyhow::Result<Option<u64>> {
@@ -1289,6 +1298,91 @@ fn fallback_lock_candidates(lock_path: &Path) -> Vec<PathBuf> {
     candidates
 }
 
+fn acquire_state_lock(lock_path: &Path) -> anyhow::Result<StateLock> {
+    #[cfg(target_os = "windows")]
+    {
+        win_state_lock::WindowsNamedMutex::acquire(lock_path).map(StateLock::NamedMutex)
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let lock = open_state_lock_file(lock_path)?;
+        lock.try_lock()
+            .context("另一个实例正在保存 / Another instance is saving")?;
+        Ok(StateLock::File(lock))
+    }
+}
+
+#[cfg(target_os = "windows")]
+mod win_state_lock {
+    use std::ffi::c_void;
+    use std::path::Path;
+
+    type Handle = *mut c_void;
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn CreateMutexW(
+            lp_mutex_attributes: *const c_void,
+            b_initial_owner: i32,
+            lp_name: *const u16,
+        ) -> Handle;
+        fn WaitForSingleObject(h_handle: Handle, dw_milliseconds: u32) -> u32;
+        fn ReleaseMutex(h_mutex: Handle) -> i32;
+        fn CloseHandle(h_object: Handle) -> i32;
+    }
+
+    const WAIT_OBJECT_0: u32 = 0;
+    const WAIT_ABANDONED: u32 = 0x80;
+
+    pub(in crate::desktop_state) struct WindowsNamedMutex {
+        handle: Handle,
+    }
+
+    // SAFETY: a Win32 mutex handle may be released from another thread.
+    unsafe impl Send for WindowsNamedMutex {}
+
+    impl WindowsNamedMutex {
+        pub(super) fn acquire(lock_path: &Path) -> anyhow::Result<Self> {
+            let hash = lock_path
+                .to_string_lossy()
+                .bytes()
+                .fold(0xcbf29ce484222325u64, |hash, byte| {
+                    (hash ^ u64::from(byte)).wrapping_mul(0x100000001b3)
+                });
+            // Session-local namespace matches the per-user/per-session desktop process scope.
+            let name = format!("Local\\codex-native-state-lock-{hash:016x}");
+            let wide: Vec<u16> = name.encode_utf16().chain(std::iter::once(0)).collect();
+            let handle = unsafe { CreateMutexW(std::ptr::null(), 0, wide.as_ptr()) };
+            if handle.is_null() {
+                anyhow::bail!(
+                    "failed creating state lock mutex {}: {}",
+                    lock_path.display(),
+                    std::io::Error::last_os_error()
+                );
+            }
+            let wait = unsafe { WaitForSingleObject(handle, 0) };
+            if wait == WAIT_OBJECT_0 || wait == WAIT_ABANDONED {
+                Ok(Self { handle })
+            } else {
+                unsafe {
+                    CloseHandle(handle);
+                }
+                anyhow::bail!("另一个实例正在保存 / Another instance is saving")
+            }
+        }
+    }
+
+    impl Drop for WindowsNamedMutex {
+        fn drop(&mut self) {
+            unsafe {
+                ReleaseMutex(self.handle);
+                CloseHandle(self.handle);
+            }
+        }
+    }
+}
+
+#[cfg_attr(target_os = "windows", allow(dead_code))]
 fn open_state_lock_file(lock_path: &Path) -> anyhow::Result<fs::File> {
     let mut options = OpenOptions::new();
     options.read(true).write(true).create(true).truncate(false);
@@ -1296,6 +1390,14 @@ fn open_state_lock_file(lock_path: &Path) -> anyhow::Result<fs::File> {
     {
         use std::os::unix::fs::OpenOptionsExt;
         options.mode(0o600);
+    }
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        const FILE_SHARE_READ: u32 = 0x0000_0001;
+        const FILE_SHARE_WRITE: u32 = 0x0000_0002;
+        const FILE_SHARE_DELETE: u32 = 0x0000_0004;
+        options.share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE);
     }
     if let Some(parent) = lock_path.parent().filter(|p| !p.as_os_str().is_empty()) {
         let _ = fs::create_dir_all(parent);
@@ -1565,11 +1667,8 @@ impl ProjectRegistryStore {
             use std::os::unix::fs::PermissionsExt;
             fs::set_permissions(parent, fs::Permissions::from_mode(0o700))?;
         }
-        let lock_file = open_state_lock_file(&parent.join("projects.lock"))?;
-        lock_file
-            .lock()
+        let _lock = acquire_state_lock(&parent.join("projects.lock"))
             .context("Failed locking project registry for save")?;
-        let _lock = StateLock(lock_file);
         let encoded = serde_json::to_vec_pretty(registry)?;
         write_atomic_file(parent, &self.path, &encoded, true)
     }
