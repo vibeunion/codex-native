@@ -157,6 +157,27 @@ fn probe_frontmost_macos_window_meta_and_text() -> (Option<String>, Option<Strin
     (app, win, accessible_text)
 }
 
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+fn parse_windows_appshot_stdout(bytes: &[u8]) -> (Option<String>, Option<String>, Option<String>) {
+    let stdout = cnx_runtime::decode_process_output(bytes);
+    let (head, ax_raw) = stdout
+        .split_once("---AX---")
+        .unwrap_or((stdout.as_str(), ""));
+    let mut lines = head.lines();
+    let app = lines
+        .next()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let win = lines
+        .next()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let accessible_text = sanitize_accessible_window_text(ax_raw);
+    (app, win, accessible_text)
+}
+
 #[cfg(target_os = "windows")]
 fn capture_windows_foreground_window_to_file(
     dst_png: &std::path::Path,
@@ -164,6 +185,8 @@ fn capture_windows_foreground_window_to_file(
     let dst_escaped = dst_png.to_string_lossy().replace('\'', "''");
     let ps_script = format!(
         r#"
+[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)
+$OutputEncoding = [System.Text.UTF8Encoding]::new($false)
 Add-Type -AssemblyName System.Windows.Forms
 Add-Type -AssemblyName System.Drawing
 Add-Type -AssemblyName UIAutomationClient
@@ -236,23 +259,7 @@ $axLines | ForEach-Object {{ Write-Output $_ }}
     if !out.status.success() {
         return Ok((None, None, None));
     }
-    let stdout = String::from_utf8_lossy(&out.stdout);
-    let (head, ax_raw) = stdout
-        .split_once("---AX---")
-        .unwrap_or((stdout.as_ref(), ""));
-    let mut lines = head.lines();
-    let app = lines
-        .next()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_string);
-    let win = lines
-        .next()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_string);
-    let accessible_text = sanitize_accessible_window_text(ax_raw);
-    Ok((app, win, accessible_text))
+    Ok(parse_windows_appshot_stdout(&out.stdout))
 }
 
 /// Captures a single application window across macOS, Windows, and Linux,
@@ -510,5 +517,22 @@ mod tests {
         let huge = " line of ui text \n".repeat(1200);
         let capped = sanitize_accessible_window_text(&huge).unwrap();
         assert!(capped.len() <= MAX_ACCESSIBLE_WINDOW_TEXT_BYTES);
+    }
+
+    #[test]
+    fn parses_windows_appshot_stdout_utf8_and_gbk_without_mojibake() {
+        let utf8_raw = "WeChat\r\n微信 - 项目讨论\r\n---AX---\r\n发送消息\r\n设置\r\n";
+        let (app, win, ax) = parse_windows_appshot_stdout(utf8_raw.as_bytes());
+        assert_eq!(app.as_deref(), Some("WeChat"));
+        assert_eq!(win.as_deref(), Some("微信 - 项目讨论"));
+        assert_eq!(ax.as_deref(), Some("发送消息\n设置"));
+
+        // CP936/GBK encoded foreground window output from Chinese Windows PowerShell 5.1.
+        let gbk_raw: &[u8] =
+            b"wechat\r\n\xce\xa2\xd0\xc5 - \xb2\xe2\xca\xd4\r\n---AX---\r\n\xb7\xa2\xcb\xcd\r\n";
+        let (app_gbk, win_gbk, ax_gbk) = parse_windows_appshot_stdout(gbk_raw);
+        assert_eq!(app_gbk.as_deref(), Some("wechat"));
+        assert_eq!(win_gbk.as_deref(), Some("微信 - 测试"));
+        assert_eq!(ax_gbk.as_deref(), Some("发送"));
     }
 }

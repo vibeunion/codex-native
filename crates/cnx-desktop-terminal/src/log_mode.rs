@@ -50,12 +50,16 @@ pub fn push_log_mode_entry(entries: &mut Vec<LogModeEntry>, entry: LogModeEntry)
     }
 }
 
+/// Maximum number of bytes retained per stream (stdout/stderr) for a single Logs-mode command.
+const MAX_LOG_MODE_STREAM_BYTES: usize = 512 * 1024;
+
 /// The system shell invocation for `command` on this platform.
 pub fn shell_command(command: &str) -> Command {
     #[cfg(windows)]
     {
         let mut cmd = Command::new("cmd");
         cmd.arg("/C").arg(command);
+        cnx_protocol::process::hide_std_console_window(&mut cmd);
         cmd
     }
     #[cfg(not(windows))]
@@ -93,23 +97,28 @@ pub fn run_log_mode_command(command: &str, cwd: Option<&std::path::Path>) -> (St
         .and_then(|v| v.trim().parse::<u64>().ok())
         .map(Duration::from_millis)
         .unwrap_or(Duration::from_secs(60));
-    let output = wait_timeout(child, timeout);
-    match output {
-        Some(out) => {
-            let mut text = String::from_utf8_lossy(&out.stdout).to_string();
-            let stderr = String::from_utf8_lossy(&out.stderr);
+    match wait_timeout_bounded(child, timeout) {
+        Some((status, stdout_bytes, stderr_bytes, truncated)) => {
+            let mut text = decode_log_mode_bytes(&stdout_bytes);
+            let stderr = decode_log_mode_bytes(&stderr_bytes);
             if !stderr.trim().is_empty() {
                 if !text.is_empty() && !text.ends_with('\n') {
                     text.push('\n');
                 }
                 text.push_str(&stderr);
             }
-            let is_error = !out.status.success();
+            if truncated {
+                if !text.is_empty() && !text.ends_with('\n') {
+                    text.push('\n');
+                }
+                text.push_str("[output truncated at 512 KiB]");
+            }
+            let is_error = !status.success();
             if is_error {
                 if !text.is_empty() && !text.ends_with('\n') {
                     text.push('\n');
                 }
-                text.push_str(&format!("[exit code: {:?}]", out.status.code()));
+                text.push_str(&format!("[exit code: {:?}]", status.code()));
             }
             (text, is_error)
         }
@@ -124,22 +133,93 @@ pub fn run_log_mode_command(command: &str, cwd: Option<&std::path::Path>) -> (St
     }
 }
 
-fn wait_timeout(mut child: std::process::Child, timeout: Duration) -> Option<std::process::Output> {
+fn decode_log_mode_bytes(bytes: &[u8]) -> String {
+    cnx_runtime::decode_process_output(bytes)
+}
+
+fn spawn_bounded_reader<R: std::io::Read + Send + 'static>(
+    mut reader: R,
+    limit: usize,
+) -> std::thread::JoinHandle<(Vec<u8>, bool)> {
+    std::thread::spawn(move || {
+        let mut collected = Vec::new();
+        let mut truncated = false;
+        let mut buf = [0u8; 8192];
+        loop {
+            match reader.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => {
+                    if collected.len() < limit {
+                        let keep = (limit - collected.len()).min(n);
+                        collected.extend_from_slice(&buf[..keep]);
+                        if keep < n {
+                            truncated = true;
+                        }
+                    } else {
+                        truncated = true;
+                    }
+                }
+                Err(_) => break,
+            }
+        }
+        (collected, truncated)
+    })
+}
+
+fn wait_timeout_bounded(
+    mut child: std::process::Child,
+    timeout: Duration,
+) -> Option<(std::process::ExitStatus, Vec<u8>, Vec<u8>, bool)> {
+    // Drain stdout and stderr concurrently so commands emitting more than the OS pipe buffer
+    // never deadlock while waiting for exit.
+    let stdout_handle = child
+        .stdout
+        .take()
+        .map(|out| spawn_bounded_reader(out, MAX_LOG_MODE_STREAM_BYTES));
+    let stderr_handle = child
+        .stderr
+        .take()
+        .map(|err| spawn_bounded_reader(err, MAX_LOG_MODE_STREAM_BYTES));
+
     let start = std::time::Instant::now();
-    loop {
+    let status = loop {
         match child.try_wait() {
-            Ok(Some(_)) => return child.wait_with_output().ok(),
+            Ok(Some(status)) => break status,
             Ok(None) => {
                 if start.elapsed() >= timeout {
                     let _ = child.kill();
                     let _ = child.wait();
+                    if let Some(h) = stdout_handle {
+                        let _ = h.join();
+                    }
+                    if let Some(h) = stderr_handle {
+                        let _ = h.join();
+                    }
                     return None;
                 }
                 std::thread::sleep(Duration::from_millis(25));
             }
-            Err(_) => return None,
+            Err(_) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                if let Some(h) = stdout_handle {
+                    let _ = h.join();
+                }
+                if let Some(h) = stderr_handle {
+                    let _ = h.join();
+                }
+                return None;
+            }
         }
-    }
+    };
+
+    let (stdout_bytes, out_trunc) = stdout_handle
+        .and_then(|h| h.join().ok())
+        .unwrap_or_default();
+    let (stderr_bytes, err_trunc) = stderr_handle
+        .and_then(|h| h.join().ok())
+        .unwrap_or_default();
+    Some((status, stdout_bytes, stderr_bytes, out_trunc || err_trunc))
 }
 
 #[cfg(test)]
@@ -173,12 +253,32 @@ mod tests {
         );
     }
 
+    #[test]
+    fn log_mode_decodes_gbk_bytes_without_mojibake() {
+        // CP936/GBK encoded sample matching Chinese Windows console output.
+        let gbk: &[u8] = b"\xd6\xd0\xce\xc4\xca\xe4\xb3\xf6\xb2\xe2\xca\xd4";
+        assert_eq!(decode_log_mode_bytes(gbk), "中文输出测试");
+    }
+
     #[cfg(not(windows))]
     #[test]
     fn log_mode_runs_command_and_captures_output() {
         let (output, is_error) = run_log_mode_command("echo anyong_log_mode_check", None);
         assert!(!is_error);
         assert!(output.contains("anyong_log_mode_check"));
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn log_mode_handles_large_output_without_pipe_deadlock() {
+        // Emit >128 KiB to exceed default OS pipe buffers and prove concurrent draining works.
+        let (output, is_error) = run_log_mode_command(
+            "awk 'BEGIN { for (i = 0; i < 4000; i++) print \"line_payload_0123456789_abcdefghij_\" i }'",
+            None,
+        );
+        assert!(!is_error, "large output command failed: {output}");
+        assert!(output.contains("line_payload_0123456789_abcdefghij_0"));
+        assert!(output.contains("line_payload_0123456789_abcdefghij_3999"));
     }
 
     #[cfg(not(windows))]

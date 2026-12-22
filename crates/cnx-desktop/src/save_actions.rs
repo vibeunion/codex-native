@@ -4,6 +4,21 @@
 use super::*;
 
 impl PiDesktopApp {
+    fn record_pending_failed_save(&mut self, incoming: ui_state::PendingFailedSave) {
+        if let Some(existing) = self.persistence.pending_failed_save.as_mut() {
+            for (id, op) in incoming.dirty_ops {
+                existing.removed_sessions.remove(&id);
+                existing.dirty_ops.insert(id, op);
+            }
+            for id in incoming.removed_sessions {
+                existing.dirty_ops.remove(&id);
+                existing.removed_sessions.insert(id);
+            }
+        } else {
+            self.persistence.pending_failed_save = Some(incoming);
+        }
+    }
+
     pub fn persist_session_deltas_only(&mut self) {
         if self.persistence.storage_read_failed {
             return;
@@ -19,15 +34,12 @@ impl PiDesktopApp {
         self.persistence
             .save_worker
             .enqueue_session_ops_only(dirty_ops, removed_sessions);
-        match self.persistence.save_worker.last_error() {
-            Some(error) => {
-                self.persistence.storage_error = format!("保存失败 / Save failed: {error}");
-                self.persistence.pending_failed_save = Some(snapshot);
-            }
-            None => {
-                self.persistence.storage_error.clear();
-                self.persistence.pending_failed_save = None;
-            }
+        // SaveWorker runs asynchronously and retains its own retry_dirty/retry_removed across
+        // failures. Only merge into pending_failed_save when an error is already reported, and
+        // never clear pending_failed_save until a save actually completes without error.
+        if let Some(error) = self.persistence.save_worker.last_error() {
+            self.persistence.storage_error = format!("保存失败 / Save failed: {error}");
+            self.record_pending_failed_save(snapshot);
         }
     }
 
@@ -43,15 +55,9 @@ impl PiDesktopApp {
         self.persistence
             .save_worker
             .enqueue_delta_ops(meta, dirty_ops, removed_sessions);
-        match self.persistence.save_worker.last_error() {
-            Some(error) => {
-                self.persistence.storage_error = format!("保存失败 / Save failed: {error}");
-                self.persistence.pending_failed_save = Some(snapshot);
-            }
-            None => {
-                self.persistence.storage_error.clear();
-                self.persistence.pending_failed_save = None;
-            }
+        if let Some(error) = self.persistence.save_worker.last_error() {
+            self.persistence.storage_error = format!("保存失败 / Save failed: {error}");
+            self.record_pending_failed_save(snapshot);
         }
     }
 
@@ -59,10 +65,15 @@ impl PiDesktopApp {
         if self.persistence.storage_read_failed {
             return;
         }
-        self.persistence.storage_error = match self.persistence.save_worker.last_error() {
-            Some(error) => format!("保存失败 / Save failed: {error}"),
-            None => String::new(),
-        };
+        match self.persistence.save_worker.last_error() {
+            Some(error) => {
+                self.persistence.storage_error = format!("保存失败 / Save failed: {error}");
+            }
+            None => {
+                self.persistence.storage_error.clear();
+                self.persistence.pending_failed_save = None;
+            }
+        }
     }
 
     pub fn retry_persist_active_session_action(&mut self, cx: &mut Context<Self>) {
