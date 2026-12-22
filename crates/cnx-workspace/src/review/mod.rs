@@ -332,11 +332,31 @@ pub(crate) fn git_missing_error() -> anyhow::Error {
     )
 }
 
+fn git_unavailable_error(detail: &str) -> anyhow::Error {
+    anyhow::anyhow!(
+        "未检测到可用的 Git：变更对比 / 提交功能需要安装 Git（https://git-scm.com/downloads），安装后重启应用即可。 / Git is not available: install Git (https://git-scm.com/downloads) and restart the app. ({detail})"
+    )
+}
+
+/// Returns true when an error message means Git is missing or could not be
+/// launched, so the review pane can show the localized install guidance.
+pub fn is_git_unavailable_message(text: &str) -> bool {
+    let text = text.trim();
+    text.contains("未检测到 Git")
+        || text.contains("未检测到可用的 Git")
+        || text.contains("Git is not installed")
+        || text.contains("Git is not available")
+        || text.contains("Git could not be started")
+}
+
 fn map_git_spawn_error(err: std::io::Error) -> anyhow::Error {
     if err.kind() == std::io::ErrorKind::NotFound {
         git_missing_error()
     } else {
-        anyhow::Error::new(err).context("Git could not be started")
+        // Windows can surface other codes (for example access denied or a broken
+        // shim) when the `git` command cannot be launched at all; keep the
+        // localized install guidance and append the OS error for support.
+        git_unavailable_error(&err.to_string())
     }
 }
 
@@ -349,7 +369,7 @@ fn map_git_launch_error(err: anyhow::Error) -> anyhow::Error {
     if missing {
         git_missing_error()
     } else {
-        err.context("Git could not be started")
+        git_unavailable_error(&format!("{err:#}"))
     }
 }
 
@@ -1260,6 +1280,21 @@ index 1111111..2222222 100644
         let missing_text = format!("{missing:#}");
         assert!(missing_text.contains("未检测到 Git"));
         assert!(missing_text.contains("https://git-scm.com/downloads"));
+        assert!(super::is_git_unavailable_message(&missing_text));
+
+        // Windows may report a non-NotFound error when git cannot be launched;
+        // the message must still be localized and offer install guidance.
+        let other = super::map_git_spawn_error(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "拒绝访问。 (os error 5)",
+        ));
+        let other_text = format!("{other:#}");
+        assert!(other_text.contains("未检测到可用的 Git"));
+        assert!(other_text.contains("https://git-scm.com/downloads"));
+        assert!(super::is_git_unavailable_message(&other_text));
+        assert!(!super::is_git_unavailable_message(
+            "fatal: not a git repository"
+        ));
 
         create_and_checkout_branch(&clone_a, "feat/wave15-tmp")
             .await

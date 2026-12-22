@@ -450,23 +450,40 @@ impl PiDesktopApp {
     pub fn steer_active_run(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let instruction = self.input_state.read(cx).value().trim().to_string();
         if instruction.is_empty() {
+            let hint = self
+                .tr(
+                    "请先在输入框输入纠偏内容，再点击纠偏或按 Tab",
+                    "Type the correction in the composer first, then click Steer or press Tab",
+                )
+                .to_string();
+            self.push_toast(crate::toast_stack::ToastKind::Info, hint, None, cx);
             return;
         }
-        let Some(run) = self.active_runs.get(&self.session.id) else {
+        if !self.active_runs.contains_key(&self.session.id) {
+            let hint = self
+                .tr(
+                    "当前没有正在运行的回合，无法纠偏；请直接发送消息",
+                    "No active turn to steer; send the message instead",
+                )
+                .to_string();
+            self.push_toast(crate::toast_stack::ToastKind::Warning, hint, None, cx);
             return;
-        };
-        if let Ok(mut q) = run.steer_queue.lock() {
-            q.push_back(instruction);
+        }
+        let confirmation = self.tr(
+            "已发送纠偏指令，将在当前步骤完成后注入",
+            "Steer queued for the next agent step",
+        );
+        if let Some(run) = self.active_runs.get_mut(&self.session.id) {
+            if let Ok(mut q) = run.steer_queue.lock() {
+                q.push_back(instruction);
+            }
+            run.status_message = confirmation.to_string();
         }
         self.input_state
             .update(cx, |input, cx| input.clean(window, cx));
         self.draft_state.drafts.remove(&self.session.id);
-        self.status_message = self
-            .tr(
-                "已发送纠偏指令，将在当前步骤完成后注入",
-                "Steer queued for the next agent step",
-            )
-            .into();
+        self.status_message = confirmation.into();
+        self.push_toast(crate::toast_stack::ToastKind::Info, confirmation, None, cx);
         cx.notify();
     }
 

@@ -1329,6 +1329,12 @@ impl PiDesktopApp {
                     .when_some(self.pending_llm_thinking_indicator(content_width, c, cx), |el, row| {
                         el.child(row)
                     })
+                    .when_some(self.active_turn_progress_strip(content_width, c, cx), |el, row| {
+                        el.child(row)
+                    })
+                    .when_some(self.pending_steer_strip(content_width, c, cx), |el, row| {
+                        el.child(row)
+                    })
             })
             .children(self.pending_recovery_banner(content_width, c, cx))
             .children(self.codex_engine_missing_notice(content_width, false, c, cx))
@@ -1791,6 +1797,157 @@ impl PiDesktopApp {
                                         .child(hint),
                                 )
                         }),
+                )
+                .into_any_element(),
+        )
+    }
+
+    /// Compact progress row shown while a turn is still active after streaming
+    /// has started (or between tool steps). It tells the user that whatever is
+    /// on screen is interim output, not the final answer yet.
+    fn active_turn_progress_strip(
+        &self,
+        content_width: Pixels,
+        c: &ThemeColors,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        let active_run = self.active_runs.get(&self.session.id)?;
+        if active_run.stopped || !self.is_executing {
+            return None;
+        }
+        let has_pending_interaction =
+            active_run.pending_approval.is_some() || active_run.pending_question.is_some();
+        if has_pending_interaction {
+            return None;
+        }
+        let awaiting_first =
+            awaiting_llm_first_token(self.is_executing, &self.session.messages, false);
+        if awaiting_first {
+            // The "Thinking" indicator above already covers this phase.
+            return None;
+        }
+        if self
+            .session
+            .messages
+            .iter()
+            .all(|m| m.role == cnx_runtime::Role::User)
+        {
+            return None;
+        }
+        self.arm_reasoning_roll_wake(
+            std::time::Instant::now() + std::time::Duration::from_secs(1),
+            cx,
+        );
+        let elapsed_ms = active_run.started_at.elapsed().as_millis() as u64;
+        let is_zh = self.language == Language::Chinese;
+        let duration = format_reasoning_duration(Some(elapsed_ms), is_zh);
+        let label = if is_zh {
+            format!("本轮仍在执行 · 已用时 {duration} · 上方内容为阶段性输出，最终结果尚未完成")
+        } else {
+            format!(
+                "Turn still running · {duration} elapsed · output above is interim; the final result is not ready yet"
+            )
+        };
+        Some(
+            div()
+                .id("active-turn-progress-row")
+                .w_full()
+                .flex_shrink_0()
+                .flex()
+                .justify_center()
+                .pb(px(8.))
+                .child(
+                    div()
+                        .w_full()
+                        .max_w(crate::ui_primitives::conversation_composer_width_with_max(
+                            content_width,
+                            self.preferences.max_conversation_width_px,
+                        ))
+                        .min_w_0()
+                        .px(transcript_turn_padding(content_width))
+                        .child(
+                            div()
+                                .w_full()
+                                .truncate()
+                                .text_size(self.ui_text(12.))
+                                .text_color(rgba(c.foreground_subtlest))
+                                .child(label),
+                        ),
+                )
+                .into_any_element(),
+        )
+    }
+
+    /// Shows steer instructions that were sent but not yet injected into the
+    /// running loop, so clicking "Steer" never looks like a no-op.
+    fn pending_steer_strip(
+        &self,
+        content_width: Pixels,
+        c: &ThemeColors,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        let _ = cx;
+        let active_run = self.active_runs.get(&self.session.id)?;
+        let queued: Vec<String> = active_run
+            .steer_queue
+            .lock()
+            .map(|q| q.iter().cloned().collect())
+            .unwrap_or_default();
+        if queued.is_empty() {
+            return None;
+        }
+        let is_zh = self.language == Language::Chinese;
+        let first = queued.first().map(|s| s.trim()).unwrap_or("");
+        let preview: String = first.chars().take(48).collect();
+        let escaped_preview = preview.replace('\n', " ");
+        let more = if queued.len() > 1 {
+            if is_zh {
+                format!(" 等 {} 条", queued.len())
+            } else {
+                format!(" (+{})", queued.len() - 1)
+            }
+        } else {
+            String::new()
+        };
+        let label = if is_zh {
+            format!("已排队纠偏：{escaped_preview}{more}（将在当前步骤完成后注入）")
+        } else {
+            format!("Steer queued: \"{escaped_preview}\"{more} (injected after the current step)")
+        };
+        Some(
+            div()
+                .id("pending-steer-row")
+                .w_full()
+                .flex_shrink_0()
+                .flex()
+                .justify_center()
+                .pb(px(8.))
+                .child(
+                    div()
+                        .w_full()
+                        .max_w(crate::ui_primitives::conversation_composer_width_with_max(
+                            content_width,
+                            self.preferences.max_conversation_width_px,
+                        ))
+                        .min_w_0()
+                        .px(transcript_turn_padding(content_width))
+                        .child(
+                            div()
+                                .w_full()
+                                .h_flex()
+                                .items_center()
+                                .gap(px(6.))
+                                .rounded(px(8.))
+                                .border_1()
+                                .border_color(rgba(c.card_border))
+                                .bg(rgba(c.card_user_bg))
+                                .px(px(10.))
+                                .py(px(6.))
+                                .text_size(self.ui_text(12.))
+                                .text_color(rgba(c.foreground_subtle))
+                                .child(Icon::new(Glyph::ArrowUp).size(px(12.)).flex_shrink_0())
+                                .child(label),
+                        ),
                 )
                 .into_any_element(),
         )

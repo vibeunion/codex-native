@@ -104,8 +104,7 @@ impl PiDesktopApp {
                         self.tr("无法读取变更", "Could not read changes")
                             .to_string()
                     });
-                    let git_missing = error_text.contains("未检测到 Git")
-                        || error_text.contains("Git is not installed");
+                    let git_missing = review::is_git_unavailable_message(&error_text);
                     content =
                         content.child(
                             div()
