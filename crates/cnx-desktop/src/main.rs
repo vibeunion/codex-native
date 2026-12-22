@@ -381,7 +381,10 @@ fn main() {
                 Ok(pair) => pair,
                 Err(err) => {
                     diagnostics::persist_windows_disable_dcomp_flag();
-                    diagnostics::record_startup_failure("open_workbench_window", &format!("{err:#}"));
+                    diagnostics::record_startup_failure(
+                        "open_workbench_window",
+                        &format!("{err:#}"),
+                    );
                     std::process::exit(1);
                 }
             };

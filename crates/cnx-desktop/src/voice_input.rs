@@ -214,10 +214,7 @@ impl VoiceInputController {
             });
         if let Err(error) = worker {
             self.active.store(false, Ordering::Release);
-            self.stop
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .take();
+            self.stop.lock().unwrap_or_else(|e| e.into_inner()).take();
             anyhow::bail!("could not start voice worker: {error}");
         }
         Ok(())

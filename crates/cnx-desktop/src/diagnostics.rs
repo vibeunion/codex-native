@@ -95,11 +95,7 @@ pub(crate) fn record_startup_failure(context: &str, detail: &str) {
         if let Some(parent) = crash_path.parent() {
             let _ = std::fs::create_dir_all(parent);
         }
-        let _ = cnx_protocol::paths::write_atomic_file_secure(
-            &crash_path,
-            report.as_bytes(),
-            true,
-        );
+        let _ = cnx_protocol::paths::write_atomic_file_secure(&crash_path, report.as_bytes(), true);
     }
 }
 
@@ -370,8 +366,7 @@ mod windows_seh {
         context_record: *const c_void,
     }
 
-    type UnhandledExceptionFilter =
-        unsafe extern "system" fn(*const ExceptionPointers) -> i32;
+    type UnhandledExceptionFilter = unsafe extern "system" fn(*const ExceptionPointers) -> i32;
 
     #[link(name = "kernel32")]
     extern "system" {
@@ -384,11 +379,7 @@ mod windows_seh {
             lp_module_name: *const u16,
             ph_module: *mut *mut c_void,
         ) -> i32;
-        fn GetModuleFileNameW(
-            h_module: *mut c_void,
-            lp_filename: *mut u16,
-            n_size: u32,
-        ) -> u32;
+        fn GetModuleFileNameW(h_module: *mut c_void, lp_filename: *mut u16, n_size: u32) -> u32;
         fn CreateFileW(
             lp_file_name: *const u16,
             dw_desired_access: u32,
@@ -429,7 +420,13 @@ mod windows_seh {
             return;
         }
         let mut written: u32 = 0;
-        let _ = WriteFile(handle, bytes.as_ptr(), bytes.len() as u32, &mut written, null_mut());
+        let _ = WriteFile(
+            handle,
+            bytes.as_ptr(),
+            bytes.len() as u32,
+            &mut written,
+            null_mut(),
+        );
         let _ = CloseHandle(handle);
     }
 
@@ -452,7 +449,8 @@ mod windows_seh {
         let mut module_ascii_len = 0usize;
         if !record.exception_address.is_null()
             && GetModuleHandleExW(
-                GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS
+                    | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
                 record.exception_address.cast(),
                 &mut module_handle,
             ) != 0
@@ -930,10 +928,7 @@ mod tests {
         assert!(resolve_disable_direct_composition(None, None, true, false));
         assert!(resolve_disable_direct_composition(None, None, false, true));
         assert!(!resolve_disable_direct_composition(
-            None,
-            None,
-            false,
-            false
+            None, None, false, false
         ));
 
         let clean = cnx_app::crash_sentinel::CrashSentinelState::default();

@@ -2042,7 +2042,10 @@ mod tests {
         // CJK full-width space U+3000 is 3 bytes in UTF-8.
         let with_fullwidth = "你好\u{3000}@main.rs";
         let hit = detect_quick_ask_trigger(with_fullwidth);
-        assert_eq!(hit, Some(('@', "你好\u{3000}".len(), "main.rs".to_string())));
+        assert_eq!(
+            hit,
+            Some(('@', "你好\u{3000}".len(), "main.rs".to_string()))
+        );
         assert_eq!(detect_quick_ask_trigger("测试\u{3000}普通文本"), None);
     }
 
