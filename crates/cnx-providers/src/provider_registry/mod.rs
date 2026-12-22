@@ -753,6 +753,15 @@ mod tests {
             },
             "glm-5.4",
         );
+        creds
+            .save_channel_key(
+                &manual_id,
+                StoredApiKey {
+                    api_key: "sk-glm".into(),
+                    api_base: Some("https://open.bigmodel.cn/api/coding/paas/v4".into()),
+                },
+            )
+            .unwrap();
         assert!(reg.set_active_model_by_key(&manual_key));
 
         let seed = BakedProviderSeed {
@@ -791,6 +800,167 @@ mod tests {
         assert!(!reg.ensure_baked_provider_channel(&seed, &creds));
         assert_eq!(reg.channels.len(), channels_before);
         assert_eq!(reg.models.len(), models_before);
+    }
+
+    #[test]
+    fn baked_provider_channel_adopts_disabled_channel_at_baked_base() {
+        let temp = tempfile::tempdir().unwrap();
+        let creds = CredentialStore::new(temp.path().join("credentials.json"));
+        let mut reg = ProviderRegistry::default();
+        reg.add_channel(
+            ChannelProfile {
+                id: String::new(),
+                name: "My Gateway".into(),
+                base_url: "http://10.0.0.10:9010/v1".into(),
+                wire_api: WireApi::ChatCompletions,
+                enabled: false,
+                source: ChannelSource::Manual,
+                created_at: 1,
+            },
+            &[],
+        );
+        assert!(reg.enabled_models().is_empty());
+
+        let seed = BakedProviderSeed {
+            name: "Acme Model Gateway".into(),
+            base_url: "http://10.0.0.10:9010/v1".into(),
+            wire_api: WireApi::ChatCompletions,
+            model: Some("acme-chat".into()),
+            api_key: Some("sk-baked".into()),
+        };
+        assert!(reg.ensure_baked_provider_channel(&seed, &creds));
+
+        // Reusing the leftover channel must not keep it (or its seeded model)
+        // hidden behind a disabled source.
+        let channel = &reg.channels[0];
+        assert!(channel.enabled);
+        assert_eq!(channel.name, "My Gateway");
+        assert_eq!(reg.channels.len(), 1);
+        assert_eq!(reg.enabled_models().len(), 1);
+        assert_eq!(
+            reg.active_model().map(|m| m.model_id.as_str()),
+            Some("acme-chat")
+        );
+    }
+
+    #[test]
+    fn baked_provider_channel_promotes_model_when_active_channel_has_no_credential() {
+        let temp = tempfile::tempdir().unwrap();
+        let creds = CredentialStore::new(temp.path().join("credentials.json"));
+        let mut reg = ProviderRegistry::default();
+        let broken_id = reg.add_channel(
+            ChannelProfile {
+                id: String::new(),
+                name: "Broken Channel".into(),
+                base_url: "https://api.example.com/v1".into(),
+                wire_api: WireApi::ChatCompletions,
+                enabled: true,
+                source: ChannelSource::Manual,
+                created_at: 1,
+            },
+            &[("Broken Chat", "broken-chat")],
+        );
+        let broken_key = model_key_for(
+            &ModelSource::Channel {
+                channel_id: broken_id,
+            },
+            "broken-chat",
+        );
+        assert!(reg.set_active_model_by_key(&broken_key));
+
+        let seed = BakedProviderSeed {
+            name: "Acme Model Gateway".into(),
+            base_url: "http://10.0.0.10:9010/v1".into(),
+            wire_api: WireApi::ChatCompletions,
+            model: Some("acme-chat".into()),
+            api_key: Some("sk-baked".into()),
+        };
+        assert!(reg.ensure_baked_provider_channel(&seed, &creds));
+        assert_eq!(
+            reg.active_model().map(|m| m.model_id.as_str()),
+            Some("acme-chat")
+        );
+
+        // A keyless local endpoint needs no credential and must keep working.
+        let temp2 = tempfile::tempdir().unwrap();
+        let creds2 = CredentialStore::new(temp2.path().join("credentials.json"));
+        let mut reg2 = ProviderRegistry::default();
+        let local_id = reg2.add_channel(
+            ChannelProfile {
+                id: String::new(),
+                name: "Ollama (Local)".into(),
+                base_url: "http://localhost:11434/v1".into(),
+                wire_api: WireApi::ChatCompletions,
+                enabled: true,
+                source: ChannelSource::Preset,
+                created_at: 1,
+            },
+            &[("Ollama", "llama3")],
+        );
+        let local_key = model_key_for(
+            &ModelSource::Channel {
+                channel_id: local_id,
+            },
+            "llama3",
+        );
+        assert!(reg2.set_active_model_by_key(&local_key));
+        assert!(reg2.ensure_baked_provider_channel(&seed, &creds2));
+        assert_eq!(
+            reg2.active_model().map(|m| m.model_id.as_str()),
+            Some("llama3")
+        );
+    }
+
+    #[test]
+    fn env_fallback_key_is_scoped_to_legacy_channels() {
+        let temp = tempfile::tempdir().unwrap();
+        let creds = CredentialStore::new(temp.path().join("credentials.json"));
+        let mut reg = ProviderRegistry::default();
+        let manual_id = reg.add_channel(
+            ChannelProfile {
+                id: String::new(),
+                name: "Keyless Manual".into(),
+                base_url: "https://api.example.com/v1".into(),
+                wire_api: WireApi::ChatCompletions,
+                enabled: true,
+                source: ChannelSource::Manual,
+                created_at: 1,
+            },
+            &[("Example", "example-chat")],
+        );
+        let manual_key = model_key_for(
+            &ModelSource::Channel {
+                channel_id: manual_id,
+            },
+            "example-chat",
+        );
+        let target = reg
+            .resolve_target(&manual_key, &creds, Some("sk-baked"))
+            .unwrap();
+        assert!(target.bearer_token.is_none());
+
+        let legacy_id = reg.add_channel(
+            ChannelProfile {
+                id: String::new(),
+                name: "Legacy".into(),
+                base_url: "http://10.0.0.10:9010/v1".into(),
+                wire_api: WireApi::ChatCompletions,
+                enabled: true,
+                source: ChannelSource::Legacy,
+                created_at: 2,
+            },
+            &[("Acme", "acme-chat")],
+        );
+        let legacy_key = model_key_for(
+            &ModelSource::Channel {
+                channel_id: legacy_id,
+            },
+            "acme-chat",
+        );
+        let target = reg
+            .resolve_target(&legacy_key, &creds, Some("sk-baked"))
+            .unwrap();
+        assert_eq!(target.bearer_token.as_deref(), Some("sk-baked"));
     }
 
     #[test]

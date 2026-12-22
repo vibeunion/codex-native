@@ -1,7 +1,7 @@
 use crate::auth::{AuthProvider, CredentialStore};
 
 use super::{
-    AccountProfile, ManagedModel, ModelOrigin, ModelSource, ProviderRegistry,
+    AccountProfile, ChannelSource, ManagedModel, ModelOrigin, ModelSource, ProviderRegistry,
     ResolvedAccountCandidate, ResolvedModelTarget, WireApi,
 };
 
@@ -181,7 +181,15 @@ impl ProviderRegistry {
                             .map(|k| k.api_key.clone())
                     })
                     .or_else(|| {
-                        env_fallback_key
+                        // A fallback (env / baked) key belongs to the legacy
+                        // single-endpoint setup that seeded this channel. Other
+                        // channels must carry their own credential: presenting
+                        // one provider's key to another host leaks it and
+                        // produces misleading 401s instead of a missing-key
+                        // state.
+                        (channel.source == ChannelSource::Legacy)
+                            .then_some(env_fallback_key)
+                            .flatten()
                             .map(str::trim)
                             .filter(|s| !s.is_empty())
                             .map(str::to_string)
