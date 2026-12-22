@@ -307,6 +307,7 @@ fn main() {
     installer::windows_tools::prepend_bundled_coreutils_to_process_path();
     diagnostics::init_logging();
     diagnostics::install_panic_hook();
+    diagnostics::install_native_crash_handler();
     diagnostics::apply_windows_compat_rendering_env();
     let cli_payload = single_instance::parse_cli_launch_args(std::env::args().skip(1));
     let ipc_sock = single_instance::default_ipc_socket_path();
@@ -369,14 +370,22 @@ fn main() {
             ..Default::default()
         };
         cx.spawn(async move |cx| {
-            let (window_handle, view) = cx
+            let (window_handle, view) = match cx
                 .update(|cx| {
                     gpui_kit::open_window(options, cx, |window, cx| {
                         cx.new(|cx| projects::DesktopShell::new(window, cx))
                     })
                 })
                 .await
-                .expect("open workbench");
+            {
+                Ok(pair) => pair,
+                Err(err) => {
+                    diagnostics::persist_windows_disable_dcomp_flag();
+                    diagnostics::record_startup_failure("open_workbench_window", &format!("{err:#}"));
+                    std::process::exit(1);
+                }
+            };
+            diagnostics::mark_startup_window_opened();
             cx.update(|cx| ui_test_driver::maybe_start(window_handle, view.clone(), cx));
             let view_cli = view.clone();
             cx.spawn(async move |cx| {

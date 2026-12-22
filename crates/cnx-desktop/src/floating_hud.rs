@@ -39,15 +39,19 @@ impl FloatingHudView {
     ) -> Self {
         let ticker_state = Arc::clone(&state);
         let mut last_rendered = {
-            let snap = ticker_state.lock().unwrap();
+            let snap = ticker_state.lock().unwrap_or_else(|e| e.into_inner());
             (snap.started_at, snap.started_at.elapsed().as_secs())
         };
         let ticker = cx.spawn(async move |this, cx| loop {
-            let elapsed = ticker_state.lock().unwrap().started_at.elapsed();
+            let elapsed = ticker_state
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .started_at
+                .elapsed();
             let delay = next_hud_second_tick_delay(elapsed);
             cx.background_executor().timer(delay).await;
             let current = {
-                let snap = ticker_state.lock().unwrap();
+                let snap = ticker_state.lock().unwrap_or_else(|e| e.into_inner());
                 (snap.started_at, snap.started_at.elapsed().as_secs())
             };
             let should_notify = current != last_rendered;
@@ -73,7 +77,7 @@ impl FloatingHudView {
 
 impl Render for FloatingHudView {
     fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
-        let snap = self.state.lock().unwrap().clone();
+        let snap = self.state.lock().unwrap_or_else(|e| e.into_inner()).clone();
         let c = if snap.dark {
             ThemeColors::dark()
         } else {

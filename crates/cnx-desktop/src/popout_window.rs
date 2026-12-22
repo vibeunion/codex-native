@@ -1636,10 +1636,12 @@ pub struct QuickAskView {
 
 fn detect_quick_ask_trigger(val: &str) -> Option<(char, usize, String)> {
     let last_ws = val
-        .rfind(char::is_whitespace)
-        .map(|idx| idx + 1)
+        .char_indices()
+        .rev()
+        .find(|(_, ch)| ch.is_whitespace())
+        .map(|(idx, ch)| idx + ch.len_utf8())
         .unwrap_or(0);
-    let tok = &val[last_ws..];
+    let tok = val.get(last_ws..)?;
     let first = tok.chars().next()?;
     if (first == '@' || first == '$') && !tok[first.len_utf8()..].contains(char::is_whitespace) {
         Some((first, last_ws, tok[first.len_utf8()..].to_lowercase()))
@@ -1693,7 +1695,7 @@ impl QuickAskView {
         cx: &mut Context<Self>,
     ) {
         let current = self.input.read(cx).value().to_string();
-        let prefix = if token_start <= current.len() {
+        let prefix = if token_start <= current.len() && current.is_char_boundary(token_start) {
             &current[..token_start]
         } else {
             current.as_str()
@@ -2026,11 +2028,22 @@ pub fn open_quick_ask_window(
 
 #[cfg(test)]
 mod tests {
-    use super::{build_popout_diff_rows, build_popout_file_rows, DetachedDockKind};
+    use super::{
+        build_popout_diff_rows, build_popout_file_rows, detect_quick_ask_trigger, DetachedDockKind,
+    };
 
     #[test]
     fn detached_dock_kind_variants_are_distinct() {
         assert_ne!(DetachedDockKind::SidePane, DetachedDockKind::Terminal);
+    }
+
+    #[test]
+    fn detect_quick_ask_trigger_handles_cjk_fullwidth_whitespace() {
+        // CJK full-width space U+3000 is 3 bytes in UTF-8.
+        let with_fullwidth = "你好\u{3000}@main.rs";
+        let hit = detect_quick_ask_trigger(with_fullwidth);
+        assert_eq!(hit, Some(('@', "你好\u{3000}".len(), "main.rs".to_string())));
+        assert_eq!(detect_quick_ask_trigger("测试\u{3000}普通文本"), None);
     }
 
     #[test]

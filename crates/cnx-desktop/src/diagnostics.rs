@@ -26,11 +26,28 @@ pub(crate) struct CrashArtifactSummary {
     pub crash_dumps: Vec<(String, u64, u64)>,
 }
 
+static STARTUP_WINDOW_OPENED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+pub(crate) fn mark_startup_window_opened() {
+    STARTUP_WINDOW_OPENED.store(true, std::sync::atomic::Ordering::Release);
+}
+
+#[cfg(any(target_os = "windows", test))]
+pub(crate) fn should_fallback_dcomp_from_sentinel(
+    sentinel: &cnx_app::crash_sentinel::CrashSentinelState,
+) -> bool {
+    sentinel.safe_mode_recommended
+        || sentinel.safe_mode_active
+        || (sentinel.in_progress && sentinel.consecutive_unclean_starts >= 1)
+}
+
 #[cfg(any(target_os = "windows", test))]
 pub(crate) fn resolve_disable_direct_composition(
     explicit_env: Option<bool>,
     compat_env: Option<bool>,
     flag_file_present: bool,
+    crash_loop_fallback: bool,
 ) -> bool {
     if let Some(explicit) = explicit_env {
         return explicit;
@@ -38,7 +55,52 @@ pub(crate) fn resolve_disable_direct_composition(
     if let Some(compat) = compat_env {
         return compat;
     }
-    flag_file_present
+    flag_file_present || crash_loop_fallback
+}
+
+/// Persist the Windows DirectComposition compatibility flag file so the next
+/// launch falls back to standard DXGI swapchain rendering.
+pub(crate) fn persist_windows_disable_dcomp_flag() {
+    #[cfg(target_os = "windows")]
+    {
+        if let Some(dir) = cnx_runtime::default_managed_data_dir() {
+            let _ = std::fs::create_dir_all(&dir);
+            let _ = std::fs::write(dir.join(WINDOWS_DISABLE_DCOMP_FLAG_FILE), b"1\n");
+        }
+    }
+}
+
+/// Record a fatal startup error (e.g. window/GPU creation failure) to
+/// `logs/last-crash.log` so headless Windows GUI builds preserve diagnostics.
+pub(crate) fn record_startup_failure(context: &str, detail: &str) {
+    let unix_secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs();
+    let identity = cnx_runtime::AppIdentity::from_environment();
+    let report = format!(
+        "timestamp_unix={unix_secs}\n\
+         app={} v{}\n\
+         os_arch={}/{}\n\
+         kind=startup_failure\n\
+         context={context}\n\
+         message={detail}\n",
+        identity.brand_name,
+        env!("CARGO_PKG_VERSION"),
+        std::env::consts::OS,
+        std::env::consts::ARCH,
+    );
+    tracing::error!("Fatal startup failure ({context}): {detail}");
+    if let Some(crash_path) = last_crash_log_path() {
+        if let Some(parent) = crash_path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let _ = cnx_protocol::paths::write_atomic_file_secure(
+            &crash_path,
+            report.as_bytes(),
+            true,
+        );
+    }
 }
 
 /// Apply Windows DirectComposition compatibility fallback before GPUI creates the platform.
@@ -53,9 +115,17 @@ pub(crate) fn apply_windows_compat_rendering_env() {
         let flag_file = cnx_runtime::default_managed_data_dir()
             .map(|dir| dir.join(WINDOWS_DISABLE_DCOMP_FLAG_FILE))
             .is_some_and(|path| path.is_file());
-        if resolve_disable_direct_composition(explicit, compat, flag_file) {
+        let sentinel =
+            cnx_app::crash_sentinel::load_crash_sentinel_in_root(&desktop_state::state_root());
+        let crash_loop_fallback = should_fallback_dcomp_from_sentinel(&sentinel);
+        if resolve_disable_direct_composition(explicit, compat, flag_file, crash_loop_fallback) {
             std::env::set_var("GPUI_DISABLE_DIRECT_COMPOSITION", "1");
-            tracing::info!("Windows compatibility rendering enabled: DirectComposition disabled");
+            tracing::info!(
+                flag_file,
+                crash_loop_fallback,
+                unclean_starts = sentinel.consecutive_unclean_starts,
+                "Windows compatibility rendering enabled: DirectComposition disabled"
+            );
         }
     }
 }
@@ -153,6 +223,303 @@ pub(crate) fn install_panic_hook() {
             prev(info);
         }));
     });
+}
+
+#[cfg(any(target_os = "windows", test))]
+struct StackAsciiBuf<const N: usize> {
+    buf: [u8; N],
+    len: usize,
+}
+
+#[cfg(any(target_os = "windows", test))]
+impl<const N: usize> StackAsciiBuf<N> {
+    const fn new() -> Self {
+        Self {
+            buf: [0u8; N],
+            len: 0,
+        }
+    }
+
+    fn push_bytes(&mut self, bytes: &[u8]) {
+        let avail = N.saturating_sub(self.len);
+        let count = bytes.len().min(avail);
+        self.buf[self.len..self.len + count].copy_from_slice(&bytes[..count]);
+        self.len += count;
+    }
+
+    fn push_str(&mut self, s: &str) {
+        self.push_bytes(s.as_bytes());
+    }
+
+    fn push_hex_u32(&mut self, val: u32) {
+        const HEX: &[u8; 16] = b"0123456789ABCDEF";
+        let mut out = [0u8; 10];
+        out[0] = b'0';
+        out[1] = b'x';
+        for i in 0..8 {
+            let shift = (7 - i) * 4;
+            out[2 + i] = HEX[((val >> shift) & 0xF) as usize];
+        }
+        self.push_bytes(&out);
+    }
+
+    fn push_hex_usize(&mut self, val: usize) {
+        const HEX: &[u8; 16] = b"0123456789ABCDEF";
+        let digits = std::mem::size_of::<usize>() * 2;
+        self.push_bytes(b"0x");
+        for i in 0..digits {
+            let shift = (digits - 1 - i) * 4;
+            let nibble = ((val >> shift) & 0xF) as usize;
+            self.push_bytes(&[HEX[nibble]]);
+        }
+    }
+
+    fn push_dec_u32(&mut self, mut val: u32) {
+        let mut tmp = [0u8; 10];
+        let mut i = tmp.len();
+        if val == 0 {
+            self.push_bytes(b"0");
+            return;
+        }
+        while val > 0 && i > 0 {
+            i -= 1;
+            tmp[i] = b'0' + (val % 10) as u8;
+            val /= 10;
+        }
+        self.push_bytes(&tmp[i..]);
+    }
+
+    fn as_bytes(&self) -> &[u8] {
+        &self.buf[..self.len]
+    }
+}
+
+#[cfg(any(target_os = "windows", test))]
+fn format_native_exception_report_into<const N: usize>(
+    out: &mut StackAsciiBuf<N>,
+    version: &str,
+    exception_code: u32,
+    exception_address: usize,
+    module_rva: Option<usize>,
+    module_ascii: &[u8],
+    thread_id: u32,
+) {
+    out.push_str("kind=windows_seh_exception\nversion=");
+    out.push_str(version);
+    out.push_str("\nexception_code=");
+    out.push_hex_u32(exception_code);
+    out.push_str("\nexception_address=");
+    out.push_hex_usize(exception_address);
+    out.push_str("\nthread_id=");
+    out.push_dec_u32(thread_id);
+    if let Some(rva) = module_rva {
+        out.push_str("\nmodule_rva=");
+        out.push_hex_usize(rva);
+    }
+    if !module_ascii.is_empty() {
+        out.push_str("\nfaulting_module=");
+        out.push_bytes(module_ascii);
+    }
+    out.push_str("\n");
+}
+
+/// Installs a native Windows SEH unhandled-exception filter so non-panic native
+/// crashes (Access Violation, D3D11/DXGI driver exceptions, stack overflow) write
+/// exception code, thread ID, and faulting module + RVA to `logs/last-crash.log`
+/// using stack-only buffers before WER handles the crash.
+pub(crate) fn install_native_crash_handler() {
+    #[cfg(target_os = "windows")]
+    {
+        windows_seh::install();
+    }
+}
+
+#[cfg(target_os = "windows")]
+mod windows_seh {
+    use super::*;
+    use core::ffi::c_void;
+    use std::os::windows::ffi::OsStrExt;
+    use std::ptr::{null, null_mut};
+    use std::sync::OnceLock;
+
+    static CRASH_LOG_PATH_W: OnceLock<Vec<u16>> = OnceLock::new();
+    static DCOMP_FLAG_PATH_W: OnceLock<Vec<u16>> = OnceLock::new();
+
+    const EXCEPTION_CONTINUE_SEARCH: i32 = 0;
+    const GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT: u32 = 0x0000_0002;
+    const GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS: u32 = 0x0000_0004;
+    const GENERIC_WRITE: u32 = 0x4000_0000;
+    const FILE_SHARE_READ: u32 = 0x0000_0001;
+    const CREATE_ALWAYS: u32 = 2;
+    const FILE_ATTRIBUTE_NORMAL: u32 = 0x0000_0080;
+    const INVALID_HANDLE_VALUE: *mut c_void = -1isize as *mut c_void;
+
+    #[repr(C)]
+    struct ExceptionRecord {
+        exception_code: u32,
+        exception_flags: u32,
+        exception_record: *const ExceptionRecord,
+        exception_address: *const c_void,
+        number_parameters: u32,
+        exception_information: [usize; 15],
+    }
+
+    #[repr(C)]
+    struct ExceptionPointers {
+        exception_record: *const ExceptionRecord,
+        context_record: *const c_void,
+    }
+
+    type UnhandledExceptionFilter =
+        unsafe extern "system" fn(*const ExceptionPointers) -> i32;
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn SetUnhandledExceptionFilter(
+            lp_top_level_exception_filter: Option<UnhandledExceptionFilter>,
+        ) -> *const c_void;
+        fn GetCurrentThreadId() -> u32;
+        fn GetModuleHandleExW(
+            dw_flags: u32,
+            lp_module_name: *const u16,
+            ph_module: *mut *mut c_void,
+        ) -> i32;
+        fn GetModuleFileNameW(
+            h_module: *mut c_void,
+            lp_filename: *mut u16,
+            n_size: u32,
+        ) -> u32;
+        fn CreateFileW(
+            lp_file_name: *const u16,
+            dw_desired_access: u32,
+            dw_share_mode: u32,
+            lp_security_attributes: *const c_void,
+            dw_creation_disposition: u32,
+            dw_flags_and_attributes: u32,
+            h_template_file: *mut c_void,
+        ) -> *mut c_void;
+        fn WriteFile(
+            h_file: *mut c_void,
+            lp_buffer: *const u8,
+            n_number_of_bytes_to_write: u32,
+            lp_number_of_bytes_written: *mut u32,
+            lp_overlapped: *mut c_void,
+        ) -> i32;
+        fn CloseHandle(h_object: *mut c_void) -> i32;
+    }
+
+    fn to_wide_nul(path: &Path) -> Vec<u16> {
+        path.as_os_str()
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect()
+    }
+
+    unsafe fn write_bytes_wide(path_w: &[u16], bytes: &[u8]) {
+        let handle = CreateFileW(
+            path_w.as_ptr(),
+            GENERIC_WRITE,
+            FILE_SHARE_READ,
+            null(),
+            CREATE_ALWAYS,
+            FILE_ATTRIBUTE_NORMAL,
+            null_mut(),
+        );
+        if handle.is_null() || handle == INVALID_HANDLE_VALUE {
+            return;
+        }
+        let mut written: u32 = 0;
+        let _ = WriteFile(handle, bytes.as_ptr(), bytes.len() as u32, &mut written, null_mut());
+        let _ = CloseHandle(handle);
+    }
+
+    unsafe extern "system" fn unhandled_exception_filter(info: *const ExceptionPointers) -> i32 {
+        if info.is_null() {
+            return EXCEPTION_CONTINUE_SEARCH;
+        }
+        let record_ptr = (*info).exception_record;
+        if record_ptr.is_null() {
+            return EXCEPTION_CONTINUE_SEARCH;
+        }
+        let record = &*record_ptr;
+        let code = record.exception_code;
+        let addr = record.exception_address as usize;
+        let tid = GetCurrentThreadId();
+
+        let mut module_handle: *mut c_void = null_mut();
+        let mut module_rva: Option<usize> = None;
+        let mut module_ascii = [0u8; 260];
+        let mut module_ascii_len = 0usize;
+        if !record.exception_address.is_null()
+            && GetModuleHandleExW(
+                GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                record.exception_address.cast(),
+                &mut module_handle,
+            ) != 0
+            && !module_handle.is_null()
+        {
+            module_rva = Some(addr.saturating_sub(module_handle as usize));
+            let mut wide_name = [0u16; 260];
+            let len = GetModuleFileNameW(
+                module_handle,
+                wide_name.as_mut_ptr(),
+                wide_name.len() as u32,
+            ) as usize;
+            let capped = len.min(wide_name.len());
+            for &unit in &wide_name[..capped] {
+                if module_ascii_len >= module_ascii.len() {
+                    break;
+                }
+                module_ascii[module_ascii_len] = if (0x20..=0x7E).contains(&unit) {
+                    unit as u8
+                } else {
+                    b'?'
+                };
+                module_ascii_len += 1;
+            }
+        }
+
+        let mut report = StackAsciiBuf::<1024>::new();
+        format_native_exception_report_into(
+            &mut report,
+            env!("CARGO_PKG_VERSION"),
+            code,
+            addr,
+            module_rva,
+            &module_ascii[..module_ascii_len],
+            tid,
+        );
+
+        if let Some(crash_path_w) = CRASH_LOG_PATH_W.get() {
+            write_bytes_wide(crash_path_w, report.as_bytes());
+        }
+        if !STARTUP_WINDOW_OPENED.load(std::sync::atomic::Ordering::Acquire) {
+            if let Some(flag_path_w) = DCOMP_FLAG_PATH_W.get() {
+                write_bytes_wide(flag_path_w, b"1\n");
+            }
+        }
+        EXCEPTION_CONTINUE_SEARCH
+    }
+
+    pub(super) fn install() {
+        static SEH_ONCE: Once = Once::new();
+        SEH_ONCE.call_once(|| {
+            if let Some(crash_path) = last_crash_log_path() {
+                if let Some(parent) = crash_path.parent() {
+                    let _ = std::fs::create_dir_all(parent);
+                }
+                let _ = CRASH_LOG_PATH_W.set(to_wide_nul(&crash_path));
+            }
+            if let Some(data_dir) = cnx_runtime::default_managed_data_dir() {
+                let _ = std::fs::create_dir_all(&data_dir);
+                let _ = DCOMP_FLAG_PATH_W
+                    .set(to_wide_nul(&data_dir.join(WINDOWS_DISABLE_DCOMP_FLAG_FILE)));
+            }
+            unsafe {
+                let _ = SetUnhandledExceptionFilter(Some(unhandled_exception_filter));
+            }
+        });
+    }
 }
 
 /// Scans `dir` for Windows WER minidumps matching `<exe_stem>.exe.*.dmp` or `<exe_stem>.*.dmp`,
@@ -529,20 +896,73 @@ pub(crate) fn collect_debug_info(
 
 #[cfg(test)]
 mod tests {
-    use super::{resolve_disable_direct_composition, scan_crash_dumps_in_dir};
+    use super::{
+        format_native_exception_report_into, resolve_disable_direct_composition,
+        scan_crash_dumps_in_dir, should_fallback_dcomp_from_sentinel, StackAsciiBuf,
+    };
 
     #[test]
     fn resolve_disable_direct_composition_respects_explicit_and_fallback_flags() {
         assert!(!resolve_disable_direct_composition(
             Some(false),
             Some(true),
+            true,
             true
         ));
-        assert!(resolve_disable_direct_composition(Some(true), None, false));
-        assert!(resolve_disable_direct_composition(None, Some(true), false));
-        assert!(!resolve_disable_direct_composition(None, Some(false), true));
-        assert!(resolve_disable_direct_composition(None, None, true));
-        assert!(!resolve_disable_direct_composition(None, None, false));
+        assert!(resolve_disable_direct_composition(
+            Some(true),
+            None,
+            false,
+            false
+        ));
+        assert!(resolve_disable_direct_composition(
+            None,
+            Some(true),
+            false,
+            false
+        ));
+        assert!(!resolve_disable_direct_composition(
+            None,
+            Some(false),
+            true,
+            true
+        ));
+        assert!(resolve_disable_direct_composition(None, None, true, false));
+        assert!(resolve_disable_direct_composition(None, None, false, true));
+        assert!(!resolve_disable_direct_composition(
+            None,
+            None,
+            false,
+            false
+        ));
+
+        let clean = cnx_app::crash_sentinel::CrashSentinelState::default();
+        assert!(!should_fallback_dcomp_from_sentinel(&clean));
+        let unclean = cnx_app::crash_sentinel::CrashSentinelState {
+            consecutive_unclean_starts: 1,
+            in_progress: true,
+            ..Default::default()
+        };
+        assert!(should_fallback_dcomp_from_sentinel(&unclean));
+    }
+
+    #[test]
+    fn format_native_exception_report_writes_stack_only_ascii() {
+        let mut buf = StackAsciiBuf::<512>::new();
+        format_native_exception_report_into(
+            &mut buf,
+            "0.4.28",
+            0xC000_0005,
+            0x0000_7FF7_1234_5678,
+            Some(0x0004_5678),
+            b"C:\\Windows\\System32\\d3d11.dll",
+            4242,
+        );
+        let text = std::str::from_utf8(buf.as_bytes()).unwrap();
+        assert!(text.contains("kind=windows_seh_exception"));
+        assert!(text.contains("exception_code=0xC0000005"));
+        assert!(text.contains("thread_id=4242"));
+        assert!(text.contains("faulting_module=C:\\Windows\\System32\\d3d11.dll"));
     }
 
     #[test]

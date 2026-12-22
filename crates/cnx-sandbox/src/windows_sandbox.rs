@@ -1135,29 +1135,37 @@ mod imp {
             let restricted = OwnedHandle(restricted);
 
             if low_integrity {
-                let mut low_sid_buf = [0u8; 68];
-                let mut low_cb = low_sid_buf.len() as Dword;
+                #[repr(C)]
+                struct TokenMandatoryLabelWithSid {
+                    tml: TokenMandatoryLabel,
+                    sid_bytes: [u8; 68],
+                }
+                let mut label_buf = TokenMandatoryLabelWithSid {
+                    tml: TokenMandatoryLabel {
+                        label: SidAndAttributes {
+                            sid: null_mut(),
+                            attributes: SE_GROUP_INTEGRITY,
+                        },
+                    },
+                    sid_bytes: [0u8; 68],
+                };
+                let mut low_cb = label_buf.sid_bytes.len() as Dword;
                 if CreateWellKnownSid(
                     WIN_LOW_LABEL_SID,
                     null_mut(),
-                    low_sid_buf.as_mut_ptr().cast(),
+                    label_buf.sid_bytes.as_mut_ptr().cast(),
                     &mut low_cb,
                 ) != 0
                 {
-                    let sid_ptr: *mut c_void = low_sid_buf.as_mut_ptr().cast();
+                    let sid_ptr: *mut c_void = label_buf.sid_bytes.as_mut_ptr().cast();
                     let sid_len = GetLengthSid(sid_ptr);
-                    let tml = TokenMandatoryLabel {
-                        label: SidAndAttributes {
-                            sid: sid_ptr,
-                            attributes: SE_GROUP_INTEGRITY,
-                        },
-                    };
+                    label_buf.tml.label.sid = sid_ptr;
                     let info_len = (std::mem::size_of::<TokenMandatoryLabel>() as Dword)
                         .saturating_add(sid_len);
                     if SetTokenInformation(
                         restricted.0,
                         TOKEN_INTEGRITY_LEVEL_CLASS,
-                        (&tml as *const TokenMandatoryLabel).cast(),
+                        (&label_buf as *const TokenMandatoryLabelWithSid).cast(),
                         info_len,
                     ) == 0
                     {

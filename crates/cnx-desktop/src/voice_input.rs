@@ -187,7 +187,7 @@ impl VoiceInputController {
         let config = self
             .config
             .lock()
-            .expect("voice config mutex poisoned")
+            .unwrap_or_else(|e| e.into_inner())
             .clone();
         config.validate_model()?;
         if self
@@ -199,7 +199,7 @@ impl VoiceInputController {
         }
 
         let stop = Arc::new(AtomicBool::new(false));
-        *self.stop.lock().expect("voice stop mutex poisoned") = Some(stop.clone());
+        *self.stop.lock().unwrap_or_else(|e| e.into_inner()) = Some(stop.clone());
         self.drain_events();
         let active = self.active.clone();
         let events = self.events.clone();
@@ -214,20 +214,23 @@ impl VoiceInputController {
             });
         if let Err(error) = worker {
             self.active.store(false, Ordering::Release);
-            self.stop.lock().expect("voice stop mutex poisoned").take();
+            self.stop
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .take();
             anyhow::bail!("could not start voice worker: {error}");
         }
         Ok(())
     }
 
     pub fn stop(&self) {
-        if let Some(stop) = self.stop.lock().expect("voice stop mutex poisoned").take() {
+        if let Some(stop) = self.stop.lock().unwrap_or_else(|e| e.into_inner()).take() {
             stop.store(true, Ordering::Release);
         }
     }
 
     pub fn drain_events(&self) -> Vec<VoiceEvent> {
-        let mut events = self.events.lock().expect("voice event mutex poisoned");
+        let mut events = self.events.lock().unwrap_or_else(|e| e.into_inner());
         events.drain(..).collect()
     }
 }

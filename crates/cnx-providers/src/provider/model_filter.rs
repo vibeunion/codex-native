@@ -215,38 +215,44 @@ fn parse_glm_version(slug: &str) -> Option<(u32, u32)> {
 /// Strips trailing release snapshot dates (`-YYYY-MM-DD`, `-YYYYMMDD`, or `-MMDD` on legacy models)
 /// and returns the canonical undated alias when present.
 fn strip_dated_snapshot_suffix(slug: &str) -> Option<&str> {
-    if slug.len() > 11 {
-        let tail = &slug[slug.len() - 11..];
-        let bytes = tail.as_bytes();
-        if bytes[0] == b'-'
-            && bytes[1..5].iter().all(u8::is_ascii_digit)
-            && bytes[5] == b'-'
-            && bytes[6..8].iter().all(u8::is_ascii_digit)
-            && bytes[8] == b'-'
-            && bytes[9..11].iter().all(u8::is_ascii_digit)
-            && tail.starts_with("-202")
-        {
-            return Some(&slug[..slug.len() - 11]);
+    if let Some(split) = slug.len().checked_sub(11) {
+        if split > 0 && slug.is_char_boundary(split) {
+            let tail = &slug[split..];
+            let bytes = tail.as_bytes();
+            if bytes[0] == b'-'
+                && bytes[1..5].iter().all(u8::is_ascii_digit)
+                && bytes[5] == b'-'
+                && bytes[6..8].iter().all(u8::is_ascii_digit)
+                && bytes[8] == b'-'
+                && bytes[9..11].iter().all(u8::is_ascii_digit)
+                && tail.starts_with("-202")
+            {
+                return Some(&slug[..split]);
+            }
         }
     }
-    if slug.len() > 9 {
-        let tail = &slug[slug.len() - 9..];
-        let bytes = tail.as_bytes();
-        if bytes[0] == b'-'
-            && bytes[1..9].iter().all(u8::is_ascii_digit)
-            && tail.starts_with("-202")
-        {
-            return Some(&slug[..slug.len() - 9]);
+    if let Some(split) = slug.len().checked_sub(9) {
+        if split > 0 && slug.is_char_boundary(split) {
+            let tail = &slug[split..];
+            let bytes = tail.as_bytes();
+            if bytes[0] == b'-'
+                && bytes[1..9].iter().all(u8::is_ascii_digit)
+                && tail.starts_with("-202")
+            {
+                return Some(&slug[..split]);
+            }
         }
     }
-    if slug.len() > 5 {
-        let tail = &slug[slug.len() - 5..];
-        let bytes = tail.as_bytes();
-        if bytes[0] == b'-' && bytes[1..5].iter().all(u8::is_ascii_digit) {
-            let month: u32 = tail[1..3].parse().unwrap_or(0);
-            let day: u32 = tail[3..5].parse().unwrap_or(0);
-            if (1..=12).contains(&month) && (1..=31).contains(&day) {
-                return Some(&slug[..slug.len() - 5]);
+    if let Some(split) = slug.len().checked_sub(5) {
+        if split > 0 && slug.is_char_boundary(split) {
+            let tail = &slug[split..];
+            let bytes = tail.as_bytes();
+            if bytes[0] == b'-' && bytes[1..5].iter().all(u8::is_ascii_digit) {
+                let month: u32 = tail[1..3].parse().unwrap_or(0);
+                let day: u32 = tail[3..5].parse().unwrap_or(0);
+                if (1..=12).contains(&month) && (1..=31).contains(&day) {
+                    return Some(&slug[..split]);
+                }
             }
         }
     }

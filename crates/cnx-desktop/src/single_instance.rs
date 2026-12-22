@@ -86,7 +86,11 @@ fn percent_decode(raw: &str) -> String {
 
 pub fn parse_codex_deep_link(uri: &str) -> Option<CliLaunchPayload> {
     let trimmed = uri.trim();
-    let rest = if trimmed.len() >= 8 && trimmed[..8].eq_ignore_ascii_case("codex://") {
+    let rest = if trimmed
+        .as_bytes()
+        .get(..8)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case(b"codex://"))
+    {
         &trimmed[8..]
     } else {
         return None;
@@ -570,5 +574,14 @@ mod tests {
         assert_eq!(b.len(), 64);
         assert!(a.bytes().all(|c| matches!(c, b'0'..=b'9' | b'a'..=b'f')));
         assert_ne!(a, b);
+    }
+
+    #[test]
+    fn parse_codex_deep_link_does_not_panic_on_non_ascii_windows_paths() {
+        assert!(parse_codex_deep_link(r"D:\测试项目").is_none());
+        assert!(parse_codex_deep_link(r"C:\项目\报告.docx").is_none());
+        assert!(parse_codex_deep_link("中文路径测试").is_none());
+        let parsed = parse_cli_launch_args([r"D:\测试项目".to_string()]);
+        assert!(parsed.url.is_none());
     }
 }
