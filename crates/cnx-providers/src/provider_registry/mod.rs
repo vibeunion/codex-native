@@ -771,7 +771,7 @@ mod tests {
             model: Some("deepseek-v4-flash".into()),
             api_key: Some("sk-baked".into()),
         };
-        assert!(reg.ensure_baked_provider_channel(&seed, &creds));
+        assert!(reg.ensure_baked_provider_channel(&seed, &creds, None));
 
         let channel = reg
             .channels
@@ -797,7 +797,7 @@ mod tests {
         // Idempotent: a second pass neither duplicates channels nor models.
         let channels_before = reg.channels.len();
         let models_before = reg.models.len();
-        assert!(!reg.ensure_baked_provider_channel(&seed, &creds));
+        assert!(!reg.ensure_baked_provider_channel(&seed, &creds, None));
         assert_eq!(reg.channels.len(), channels_before);
         assert_eq!(reg.models.len(), models_before);
     }
@@ -828,7 +828,7 @@ mod tests {
             model: Some("acme-chat".into()),
             api_key: Some("sk-baked".into()),
         };
-        assert!(reg.ensure_baked_provider_channel(&seed, &creds));
+        assert!(reg.ensure_baked_provider_channel(&seed, &creds, None));
 
         // Reusing the leftover channel must not keep it (or its seeded model)
         // hidden behind a disabled source.
@@ -875,7 +875,7 @@ mod tests {
             model: Some("acme-chat".into()),
             api_key: Some("sk-baked".into()),
         };
-        assert!(reg.ensure_baked_provider_channel(&seed, &creds));
+        assert!(reg.ensure_baked_provider_channel(&seed, &creds, None));
         assert_eq!(
             reg.active_model().map(|m| m.model_id.as_str()),
             Some("acme-chat")
@@ -904,7 +904,7 @@ mod tests {
             "llama3",
         );
         assert!(reg2.set_active_model_by_key(&local_key));
-        assert!(reg2.ensure_baked_provider_channel(&seed, &creds2));
+        assert!(reg2.ensure_baked_provider_channel(&seed, &creds2, None));
         assert_eq!(
             reg2.active_model().map(|m| m.model_id.as_str()),
             Some("llama3")
@@ -912,7 +912,37 @@ mod tests {
     }
 
     #[test]
-    fn env_fallback_key_is_scoped_to_legacy_channels() {
+    fn baked_provider_channel_preserves_only_matching_env_configured_legacy_model() {
+        let temp = tempfile::tempdir().unwrap();
+        let creds = CredentialStore::new(temp.path().join("credentials.json"));
+        let mut reg = ProviderRegistry::default();
+        let base = "https://legacy.example.com/v1";
+        reg.migrate_from_legacy(Some(base), "legacy-chat", None, true, &creds, &[]);
+        let mut fallback = StoredApiKey {
+            api_key: "sk-env".into(),
+            api_base: Some(format!("{base}/")),
+        };
+        let seed = BakedProviderSeed {
+            name: "Gateway".into(),
+            base_url: "https://gateway.example.com/v1".into(),
+            wire_api: WireApi::ChatCompletions,
+            model: Some("gateway-chat".into()),
+            api_key: Some("sk-baked".into()),
+        };
+        assert!(reg.ensure_baked_provider_channel(&seed, &creds, Some(&fallback)));
+        let target = reg.resolve_active_target(&creds, Some(&fallback)).unwrap();
+        assert_eq!(target.model_id, "legacy-chat");
+        assert_eq!(target.bearer_token.as_deref(), Some("sk-env"));
+
+        fallback.api_base = Some(seed.base_url.clone());
+        assert!(reg.ensure_baked_provider_channel(&seed, &creds, Some(&fallback)));
+        let target = reg.resolve_active_target(&creds, Some(&fallback)).unwrap();
+        assert_eq!(target.model_id, "gateway-chat");
+        assert_eq!(target.bearer_token.as_deref(), Some("sk-baked"));
+    }
+
+    #[test]
+    fn env_fallback_key_is_scoped_to_legacy_channels_and_matching_base() {
         let temp = tempfile::tempdir().unwrap();
         let creds = CredentialStore::new(temp.path().join("credentials.json"));
         let mut reg = ProviderRegistry::default();
@@ -934,8 +964,12 @@ mod tests {
             },
             "example-chat",
         );
+        let mut fallback = StoredApiKey {
+            api_key: "sk-env".into(),
+            api_base: Some("https://api.example.com/v1".into()),
+        };
         let target = reg
-            .resolve_target(&manual_key, &creds, Some("sk-baked"))
+            .resolve_target(&manual_key, &creds, Some(&fallback))
             .unwrap();
         assert!(target.bearer_token.is_none());
 
@@ -958,9 +992,14 @@ mod tests {
             "acme-chat",
         );
         let target = reg
-            .resolve_target(&legacy_key, &creds, Some("sk-baked"))
+            .resolve_target(&legacy_key, &creds, Some(&fallback))
             .unwrap();
-        assert_eq!(target.bearer_token.as_deref(), Some("sk-baked"));
+        assert!(target.bearer_token.is_none());
+        fallback.api_base = Some("http://10.0.0.10:9010/v1".into());
+        let target = reg
+            .resolve_target(&legacy_key, &creds, Some(&fallback))
+            .unwrap();
+        assert_eq!(target.bearer_token.as_deref(), Some("sk-env"));
     }
 
     #[test]
@@ -986,7 +1025,7 @@ mod tests {
             model: Some("deepseek-v4-flash".into()),
             api_key: Some("sk-baked".into()),
         };
-        assert!(reg.ensure_baked_provider_channel(&seed, &creds));
+        assert!(reg.ensure_baked_provider_channel(&seed, &creds, None));
 
         assert_eq!(reg.channels.len(), 1);
         assert_eq!(reg.channels[0].name, "Acme Model Gateway");
@@ -1031,7 +1070,7 @@ mod tests {
             model: Some("qwen3-coder".into()),
             api_key: Some("sk-baked".into()),
         };
-        assert!(reg.ensure_baked_provider_channel(&seed, &creds));
+        assert!(reg.ensure_baked_provider_channel(&seed, &creds, None));
         assert_eq!(reg.channels.len(), 1);
         assert_eq!(reg.models.len(), 1);
         assert_eq!(reg.models[0].model_id, "qwen3-coder");

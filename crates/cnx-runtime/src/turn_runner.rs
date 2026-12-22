@@ -4,6 +4,7 @@ use tokio::sync::mpsc;
 use crate::agent::PiAgent;
 use crate::auth::{
     refresh_access_token, AccountCredential, AuthProvider, CredentialStore, OAuthProviderConfig,
+    StoredApiKey,
 };
 use crate::provider::LlmClient;
 use crate::provider_registry::{
@@ -131,9 +132,7 @@ fn target_from_resolved_model(
         provider: resolved.wire_api.as_provider_tag().into(),
         model: resolved.model_id,
         api_base: Some(resolved.base_url),
-        api_key: resolved
-            .bearer_token
-            .or_else(|| base_config.api_key.clone()),
+        api_key: resolved.bearer_token,
         temperature: base_config.temperature,
         max_tokens: base_config.max_tokens,
     };
@@ -159,7 +158,7 @@ pub fn resolve_runtime_target(
 ) -> ResolvedRuntimeTarget {
     let clean_model = selected_model.map(str::trim).filter(|s| !s.is_empty());
     let clean_provider = selected_provider.map(str::trim).filter(|s| !s.is_empty());
-    let env_fallback = base_config
+    let env_key = base_config
         .api_key
         .as_deref()
         .map(str::trim)
@@ -169,11 +168,16 @@ pub fn resolve_runtime_target(
     if let Some(reg_path) = provider_registry_path.filter(|p| p.is_file()) {
         if let Ok(registry) = ProviderRegistryStore::for_path(reg_path.to_path_buf()).load() {
             if let Some(target_model) = clean_model {
-                if let Some(resolved) = registry.resolve_target(target_model, &creds, env_fallback)
+                let fallback = env_key.map(|key| StoredApiKey {
+                    api_key: key.to_string(),
+                    api_base: base_config.api_base.clone(),
+                });
+                if let Some(resolved) =
+                    registry.resolve_target(target_model, &creds, fallback.as_ref())
                 {
                     return target_from_resolved_model(resolved, base_config, clean_provider);
                 }
-            } else if clean_provider.is_none() && env_fallback.is_none() {
+            } else if clean_provider.is_none() && env_key.is_none() {
                 let candidate = registry
                     .resolve_active_target(&creds, None)
                     .or_else(|| registry.resolve_target(&base_config.model, &creds, None));

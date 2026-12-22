@@ -2943,7 +2943,7 @@ impl PiDesktopApp {
         let creds = cnx_runtime::auth::CredentialStore::new(
             cnx_runtime::auth::CredentialStore::default_path(),
         );
-        let env_fallback = (!self.api_key.trim().is_empty()).then_some(self.api_key.as_str());
+        let env_fallback = self.legacy_fallback.as_ref();
         let preferred_model = self.effective_model_id();
         let target = override_model
             .filter(|m| !m.trim().is_empty())
@@ -2983,9 +2983,7 @@ impl PiDesktopApp {
                         provider: resolved.wire_api.as_provider_tag().into(),
                         model: resolved.model_id,
                         api_base: Some(resolved.base_url),
-                        api_key: resolved.bearer_token.or_else(|| {
-                            (!self.api_key.trim().is_empty()).then(|| self.api_key.clone())
-                        }),
+                        api_key: resolved.bearer_token,
                         temperature,
                         max_tokens: Some(4096),
                     },

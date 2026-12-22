@@ -228,6 +228,7 @@ struct PiDesktopApp {
     preferences: desktop_state::Preferences,
     api_base: String,
     api_key: String,
+    legacy_fallback: Option<cnx_runtime::auth::StoredApiKey>,
     model_identifier: String,
     provider_ui: ui_state::ProviderUiState,
     status_message: String,

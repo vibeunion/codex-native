@@ -168,7 +168,7 @@ impl PiDesktopApp {
 
     pub fn copy_ccswitch_link(&mut self, cx: &mut Context<Self>) {
         let creds = CredentialStore::new(CredentialStore::default_path());
-        let env_fallback = (!self.api_key.trim().is_empty()).then_some(self.api_key.as_str());
+        let env_fallback = self.legacy_fallback.as_ref();
         let target = self
             .provider_ui
             .provider_registry
@@ -439,6 +439,7 @@ impl PiDesktopApp {
             .update(cx, |input, cx| input.clean(window, cx));
         self.preferences.api_base = Some(self.api_base.clone());
         self.preferences.allow_environment_credentials = false;
+        self.legacy_fallback = None;
         self.preferences.model = self.model_identifier.clone();
     }
 
@@ -738,6 +739,7 @@ impl PiDesktopApp {
         }
 
         self.preferences.allow_environment_credentials = false;
+        self.legacy_fallback = None;
         self.preferences.codex_import_prompt_dismissed = true;
         self.codex_import.codex_import_candidate = None;
         if self.has_active_model_credential() || !self.api_key.trim().is_empty() {

@@ -348,6 +348,7 @@ impl ProviderRegistry {
         &mut self,
         seed: &BakedProviderSeed,
         creds: &CredentialStore,
+        env_fallback_key: Option<&StoredApiKey>,
     ) -> bool {
         let norm_base = normalize_base_url(&seed.base_url);
         if norm_base.is_empty() {
@@ -481,15 +482,11 @@ impl ProviderRegistry {
                 .map(str::trim)
                 .filter(|m| !m.is_empty())
             {
-                let active_lacks_credential = match self.active_model() {
-                    Some(model) => self
-                        .resolve_target(&model.key, creds, None)
-                        .map(|target| {
-                            target.bearer_token.is_none() && !is_local_endpoint(&target.base_url)
-                        })
-                        .unwrap_or(true),
-                    None => true,
-                };
+                let active_lacks_credential = self
+                    .resolve_active_target(creds, env_fallback_key)
+                    .is_none_or(|target| {
+                        target.bearer_token.is_none() && !is_local_endpoint(&target.base_url)
+                    });
                 let baked_key = model_key_for(&source, model_id);
                 if active_lacks_credential
                     && self.models.iter().any(|m| m.key == baked_key && m.enabled)
