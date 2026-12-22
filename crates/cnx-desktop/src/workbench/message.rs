@@ -269,12 +269,30 @@ impl PiDesktopApp {
                 !self.preferences.reduced_motion && streaming,
                 cx,
             );
+            // Interim prose of the running turn: label it so it is not mistaken
+            // for the final answer while the agent keeps working.
+            let interim_step = self.is_executing
+                && !streaming
+                && !copy_text.trim().is_empty()
+                && render_index.interim_assistant_ids.contains(&message_id);
             view.child(
                 div()
                     .w_full()
                     .min_w_0()
                     .when(work_before_text, |text| text.mt(px(4.)))
                     .children(assistant_elements)
+                    .when(interim_step, |column| {
+                        column.child(
+                            div()
+                                .mt(px(6.))
+                                .text_size(self.ui_text(11.5))
+                                .text_color(rgba(c.foreground_subtlest))
+                                .child(self.tr(
+                                    "阶段性回复 · 本轮仍在继续",
+                                    "Interim update · turn still running",
+                                )),
+                        )
+                    })
                     .when(show_actions, |column| {
                         column.child(self.message_actions(
                             &message_id,

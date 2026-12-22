@@ -544,6 +544,38 @@ pub(super) fn assistant_heading_weight(level: u8) -> gpui::FontWeight {
     }
 }
 
+/// Assistant prose messages that belong to the currently running turn but are
+/// not the live streaming tail (interim step output).
+pub(super) fn interim_assistant_ids_for_run(
+    visible_messages: &[&Message],
+    session_executing: bool,
+) -> std::collections::HashSet<String> {
+    let mut ids = std::collections::HashSet::new();
+    if !session_executing {
+        return ids;
+    }
+    let Some(last_user_idx) = visible_messages
+        .iter()
+        .rposition(|m| m.role == cnx_runtime::Role::User)
+    else {
+        return ids;
+    };
+    let last_visible_idx = visible_messages.len().saturating_sub(1);
+    for (idx, msg) in visible_messages.iter().enumerate().skip(last_user_idx + 1) {
+        if msg.role != cnx_runtime::Role::Assistant || msg.content.trim().is_empty() {
+            continue;
+        }
+        let has_tool_calls = msg
+            .tool_calls
+            .as_ref()
+            .is_some_and(|calls| !calls.is_empty());
+        if has_tool_calls || idx < last_visible_idx {
+            ids.insert(msg.id.clone());
+        }
+    }
+    ids
+}
+
 pub(super) fn assistant_message_is_streaming(
     is_executing: bool,
     is_last_message: bool,

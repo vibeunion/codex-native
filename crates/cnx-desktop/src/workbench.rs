@@ -848,6 +848,10 @@ pub(crate) struct CachedTranscriptRenderIndex {
     pub(crate) last_message_id: Option<String>,
     pub(crate) tool_call_args: std::collections::HashMap<String, serde_json::Value>,
     pub(crate) completed_tool_ids: std::collections::HashSet<String>,
+    /// Assistant messages that carry interim prose of the currently running
+    /// turn (anything after the last user message that is not the streaming
+    /// tail), so the UI can mark them as not-final.
+    pub(crate) interim_assistant_ids: std::collections::HashSet<String>,
 }
 
 pub(crate) struct CachedTranscriptWindow {
@@ -899,6 +903,10 @@ fn build_cached_transcript_window(
             .into_iter()
             .map(str::to_owned)
             .collect(),
+        interim_assistant_ids: presentation::interim_assistant_ids_for_run(
+            &visible_messages,
+            session_executing,
+        ),
     };
     let continues_work: Vec<bool> = windowed_messages
         .iter()
@@ -1998,6 +2006,25 @@ mod tests {
     use cnx_runtime::Role;
     use gpui_kit::base::LengthExt;
     use gpui_kit::{px, relative, rgb, FlexDirection, Hsla, Overflow, Styled};
+
+    #[test]
+    fn interim_assistant_ids_mark_only_non_final_prose_of_the_running_turn() {
+        let mut user = cnx_runtime::Message::user("do the task");
+        user.id = "u1".into();
+        let mut interim = cnx_runtime::Message::assistant("I will inspect the files first.");
+        interim.id = "a1".into();
+        let mut last = cnx_runtime::Message::assistant("Done.");
+        last.id = "a2".into();
+        let messages: Vec<&cnx_runtime::Message> = vec![&user, &interim, &last];
+
+        let ids = super::presentation::interim_assistant_ids_for_run(&messages, true);
+        assert!(ids.contains("a1"), "interim prose must be marked");
+        assert!(!ids.contains("a2"), "streaming tail stays unmarked");
+        assert!(!ids.contains("u1"));
+
+        let idle = super::presentation::interim_assistant_ids_for_run(&messages, false);
+        assert!(idle.is_empty());
+    }
 
     #[test]
     fn composer_insets_stay_fixed_when_interface_rem_size_changes() {

@@ -55,6 +55,35 @@ macro_rules! primary_key {
 
 pub(crate) use primary_key;
 
+/// Human-readable label for the platform primary modifier ("⌘" on macOS, "Ctrl+"
+/// elsewhere). Tooltips and shortcut hints must use this instead of hard-coding
+/// the macOS glyph so Windows/Linux users never see a "⌘" key they cannot press.
+pub(crate) const fn primary_modifier_label() -> &'static str {
+    if cfg!(target_os = "macos") {
+        "⌘"
+    } else {
+        "Ctrl+"
+    }
+}
+
+/// Label for the Enter/Return key inside shortcut hints.
+pub(crate) const fn enter_key_label() -> &'static str {
+    if cfg!(target_os = "macos") {
+        "↵"
+    } else {
+        "Enter"
+    }
+}
+
+/// Platform-specific shortcut label: `mac` on macOS, `other` on Windows/Linux.
+pub(crate) const fn shortcut_label(mac: &'static str, other: &'static str) -> &'static str {
+    if cfg!(target_os = "macos") {
+        mac
+    } else {
+        other
+    }
+}
+
 pub(crate) const fn default_detach_terminal_combo() -> &'static str {
     if cfg!(target_os = "macos") {
         "cmd-alt-j"
@@ -639,13 +668,28 @@ mod keymap_and_layout_persistence_tests {
     use super::{
         default_detach_review_combo, default_detach_terminal_combo,
         default_focus_next_island_combo, default_focus_prev_island_combo,
-        default_toggle_workbench_mode_combo, detect_shortcut_conflict, shortcut_action_choices,
+        default_toggle_workbench_mode_combo, detect_shortcut_conflict, enter_key_label,
+        primary_modifier_label, shortcut_action_choices, shortcut_label,
     };
     use crate::ui_state::{
         right_panel_tab_from_key, right_panel_tab_to_key, PinnedInspectorTab, PinnedInspectorTarget,
     };
     use crate::RightPanelTab;
     use std::collections::HashMap;
+
+    #[test]
+    fn shortcut_hints_never_show_the_macos_glyph_on_other_platforms() {
+        if cfg!(target_os = "macos") {
+            assert_eq!(primary_modifier_label(), "⌘");
+            assert_eq!(enter_key_label(), "↵");
+            assert_eq!(shortcut_label("⌘⇧P", "Ctrl+Shift+P"), "⌘⇧P");
+        } else {
+            assert_eq!(primary_modifier_label(), "Ctrl+");
+            assert_eq!(enter_key_label(), "Enter");
+            assert_eq!(shortcut_label("⌘⇧P", "Ctrl+Shift+P"), "Ctrl+Shift+P");
+            assert!(!primary_modifier_label().contains('⌘'));
+        }
+    }
 
     #[test]
     fn shortcut_choices_and_conflict_detection_cover_detach_and_island_focus_actions() {

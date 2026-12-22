@@ -528,9 +528,16 @@ impl PiDesktopApp {
                                                             .ghost()
                                                             .border_color(rgb(c.link))
                                                             .bg(rgba(c.card_user_bg))
-                                                            .tooltip(self.tr(
-                                                                "计划模式已开启（点击退出）⌘⇧P",
-                                                                "Plan Mode active (click to exit)",
+                                                            .tooltip(format!(
+                                                                "{} {}",
+                                                                self.tr(
+                                                                    "计划模式已开启（点击退出）",
+                                                                    "Plan Mode active (click to exit)",
+                                                                ),
+                                                                crate::ui_primitives::shortcut_label(
+                                                                    "⌘⇧P",
+                                                                    "Ctrl+Shift+P",
+                                                                ),
                                                             ))
                                                             .disabled(self.is_executing)
                                                             .child(
@@ -674,10 +681,17 @@ impl PiDesktopApp {
                                                                             "添加文件、文件夹或图片…",
                                                                             "Attach files, folders, or images…",
                                                                         );
-                                                                        let paste_img_label = self.tr(
-                                                                            "粘贴剪贴板图片 (⌘⇧V)",
-                                                                            "Paste image from clipboard",
-                                                                        );
+                                                                        let paste_img_label = if cfg!(target_os = "macos") {
+                                                                            self.tr(
+                                                                                "粘贴剪贴板图片 (⌘⇧V)",
+                                                                                "Paste image from clipboard",
+                                                                            )
+                                                                        } else {
+                                                                            self.tr(
+                                                                                "粘贴剪贴板图片 (Ctrl+Shift+V)",
+                                                                                "Paste image from clipboard",
+                                                                            )
+                                                                        };
                                                                         let paste_chip_label = self.tr(
                                                                             "粘贴长文本为附件芯片",
                                                                             "Paste text as snippet chip",
@@ -1101,10 +1115,17 @@ impl PiDesktopApp {
                                                                                 .unwrap_or(self.preferences.approvals_reviewer);
                                                                             let current_best_of_n = self.aux_ui.best_of_n;
                                                                             let xray_open = self.aux_ui.context_xray_open;
-                                                                            let plan_lbl = self.tr(
-                                                                                "计划模式（只读分析）⌘⇧P",
-                                                                                "Plan Mode (read-only) ⌘⇧P",
-                                                                            );
+                                                                            let plan_lbl = if cfg!(target_os = "macos") {
+                                                                                self.tr(
+                                                                                    "计划模式（只读分析）⌘⇧P",
+                                                                                    "Plan Mode (read-only) ⌘⇧P",
+                                                                                )
+                                                                            } else {
+                                                                                self.tr(
+                                                                                    "计划模式（只读分析）Ctrl+Shift+P",
+                                                                                    "Plan Mode (read-only) Ctrl+Shift+P",
+                                                                                )
+                                                                            };
                                                                             let reasoning_sub_lbl = format!(
                                                                                 "{}: {}",
                                                                                 self.tr("思考深度", "Reasoning"),
@@ -1980,6 +2001,24 @@ impl PiDesktopApp {
                                                             .value()
                                                             .trim()
                                                             .is_empty();
+                                                        let mod_enter = format!(
+                                                            "{}{}",
+                                                            crate::ui_primitives::primary_modifier_label(),
+                                                            crate::ui_primitives::enter_key_label()
+                                                        );
+                                                        let alt_enter = format!(
+                                                            "Alt+{}",
+                                                            crate::ui_primitives::enter_key_label()
+                                                        );
+                                                        let steer_tip = if is_zh {
+                                                            format!(
+                                                                "中途纠偏 (Tab / {mod_enter} / {alt_enter})：立即注入当前运行循环"
+                                                            )
+                                                        } else {
+                                                            format!(
+                                                                "Steer (Tab / {mod_enter} / {alt_enter}): inject into current turn"
+                                                            )
+                                                        };
                                                         row.child(
                                                             Button::new("steer-run")
                                                                 .ghost()
@@ -1988,11 +2027,7 @@ impl PiDesktopApp {
                                                                 .px(px(8.))
                                                                 .rounded(px(8.))
                                                                 .flex_shrink_0()
-                                                                .disabled(input_empty)
-                                                                .tooltip(self.tr(
-                                                                    "中途纠偏 (Tab / ⌘↵ / Alt+↵)：立即注入当前运行循环",
-                                                                    "Steer (Tab / Cmd+Enter / Alt+Enter): inject into current turn",
-                                                                ))
+                                                                .tooltip(steer_tip)
                                                                 .child(
                                                                     div()
                                                                         .h_flex()
