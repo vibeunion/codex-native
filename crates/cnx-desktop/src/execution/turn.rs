@@ -50,9 +50,9 @@ pub(crate) fn resolve_effective_sandbox_mode(
     if let Some(mode) = project_override {
         return mode;
     }
-    if effective_profile == cnx_runtime::PolicyProfile::PiUnrestricted
-        && preferences_mode == cnx_runtime::SandboxMode::WorkspaceWrite
-    {
+    if effective_profile == cnx_runtime::PolicyProfile::PiUnrestricted {
+        // YOLO/full-access policy must not silently keep a global read-only/workspace-write
+        // sandbox that blocks the agent's write tools on Windows.
         return cnx_runtime::SandboxMode::FullAccess;
     }
     preferences_mode

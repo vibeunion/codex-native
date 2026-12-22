@@ -801,7 +801,12 @@ impl PiDesktopApp {
                                 self.is_executing,
                                 colors,
                             )
-                            .on_click(cx.listener(|this, _, _, cx| this.retry_run(cx))),
+                            .on_click(cx.listener(
+                                |this, _, window, cx| {
+                                    this.retry_run(cx);
+                                    this.focus_composer(window, cx);
+                                },
+                            )),
                             colors: *colors,
                             disabled: self.is_executing,
                             reduced_motion: self.preferences.reduced_motion,
@@ -822,7 +827,7 @@ impl PiDesktopApp {
                                             ts.error = None;
                                         }
                                         this.notify_sidebar(cx);
-                                        this.scroll_ui.root_focus.focus(window, cx);
+                                        this.focus_composer(window, cx);
                                         cx.notify();
                                     }
                                 },

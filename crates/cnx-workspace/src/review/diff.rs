@@ -638,7 +638,7 @@ pub async fn apply_hunk_patch(
         "Git apply timed out",
     )
     .await
-    .context("Git could not be started")?;
+    .map_err(map_git_launch_error)?;
     if !status.success() {
         let err = String::from_utf8_lossy(&stderr.bytes).trim().to_string();
         bail!("git apply failed: {err}");

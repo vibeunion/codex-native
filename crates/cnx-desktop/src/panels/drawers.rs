@@ -253,7 +253,14 @@ impl PiDesktopApp {
                 .p_2()
                 .child(self.terminal_status_surface(
                     colors,
-                    self.tr("点击 + 打开交互式终端", "Click + to open a PTY terminal"),
+                    if cfg!(unix) {
+                        self.tr("点击 + 打开交互式终端", "Click + to open a PTY terminal")
+                    } else {
+                        self.tr(
+                            "Windows 版交互式终端暂未支持。可切换到「日志」查看 Agent 命令输出，或关闭终端面板继续对话。",
+                            "Interactive terminal is not available on Windows yet. Switch to Logs to view Agent command output, or close the terminal panel to keep chatting.",
+                        )
+                    },
                 ))
                 .into_any_element()
         };
@@ -567,6 +574,28 @@ impl PiDesktopApp {
         };
 
         root.child(ghost_header)
+            .when_some(
+                (!show_logs)
+                    .then(|| self.terminal_ui.terminal_notice.clone())
+                    .flatten(),
+                |col, notice| {
+                    col.child(
+                        div()
+                            .id("terminal-inline-notice")
+                            .mx_3()
+                            .mt_1()
+                            .px_2p5()
+                            .py(px(5.))
+                            .rounded(px(6.))
+                            .border_1()
+                            .border_color(rgba(colors.card_border))
+                            .bg(rgba(colors.card_user_bg))
+                            .text_size(px(11.5))
+                            .text_color(rgba(colors.foreground_subtle))
+                            .child(notice),
+                    )
+                },
+            )
             .when_some(
                 (!show_logs)
                     .then(|| {

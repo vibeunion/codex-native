@@ -451,6 +451,19 @@ impl PiDesktopApp {
             run_options_tip.push_str(self.tr(" · 计划模式", " · Plan Mode"));
         }
         let current_draft_val = self.input_state.read(cx).value().to_string();
+        let composer_hint = if self.is_terminal_docked_open() {
+            Some(self.tr(
+                "终端面板已打开：点击输入框即可继续输入，⌘J 可收起终端",
+                "Terminal panel is open: click the input to keep typing, or press ⌘J to close it",
+            ))
+        } else if self.run_error.is_some() {
+            Some(self.tr(
+                "错误提示显示中：点击输入框即可继续输入，或关闭错误提示",
+                "An error notice is shown: click the input to keep typing, or dismiss it",
+            ))
+        } else {
+            None
+        };
         surface
                             .when_some(
                                 self.render_composer_prediction_and_lint_bars(
@@ -459,6 +472,24 @@ impl PiDesktopApp {
                                 ),
                                 |s, bar| s.child(bar),
                             )
+                            .when_some(composer_hint, |s, hint| {
+                                s.child(
+                                    div()
+                                        .id("composer-input-hint")
+                                        .w_full()
+                                        .pb(px(4.))
+                                        .text_size(self.ui_text(11.))
+                                        .text_color(rgba(c.foreground_subtle))
+                                        .cursor_pointer()
+                                        .child(hint)
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            this.input_state.update(cx, |input, cx| {
+                                                input.focus(window, cx);
+                                            });
+                                            cx.notify();
+                                        })),
+                                )
+                            })
                             .child(
                                 Textarea::new(&self.input_state)
                                     .appearance(false)

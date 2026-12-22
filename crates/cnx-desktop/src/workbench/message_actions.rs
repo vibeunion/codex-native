@@ -243,7 +243,7 @@ impl PiDesktopApp {
                 .iter()
                 .find(|m| m.id == message_id)
                 .and_then(|m| m.provenance.as_ref())
-                .filter(|p| !p.is_empty())
+                .filter(|p| p.total_items() > 0)
             {
                 let badge = if self.language == Language::Chinese {
                     format!(
