@@ -1349,6 +1349,7 @@ impl Render for PiDesktopApp {
         } else {
             ThemeColors::light()
         };
+        self.sync_os_window_title(window);
         let theme_key = (dark, i32::from(self.preferences.ui_font_size_px));
         if self.caches.last_synced_theme.get() != Some(theme_key) {
             sync_component_theme(&colors, self.ui_text(14.), cx);

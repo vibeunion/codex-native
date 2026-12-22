@@ -556,10 +556,25 @@ impl NavNumberShortcutTarget {
         }
     }
 
-    pub const fn label_zh_en(self) -> (&'static str, &'static str) {
+    pub fn label_zh_en(self) -> (&'static str, &'static str) {
         match self {
-            Self::Threads => ("切换会话线程 (⌘1..9)", "Recent Threads (⌘1..9)"),
-            Self::RightPanelTabs => ("切换右侧面板标签 (⌘1..9)", "Right Panel Tabs (⌘1..9)"),
+            Self::Threads => {
+                if cfg!(target_os = "macos") {
+                    ("切换会话线程 (⌘1..9)", "Recent Threads (⌘1..9)")
+                } else {
+                    ("切换会话线程 (Ctrl+1..9)", "Recent Threads (Ctrl+1..9)")
+                }
+            }
+            Self::RightPanelTabs => {
+                if cfg!(target_os = "macos") {
+                    ("切换右侧面板标签 (⌘1..9)", "Right Panel Tabs (⌘1..9)")
+                } else {
+                    (
+                        "切换右侧面板标签 (Ctrl+1..9)",
+                        "Right Panel Tabs (Ctrl+1..9)",
+                    )
+                }
+            }
             Self::Disabled => ("禁用数字快捷键", "Disabled"),
         }
     }

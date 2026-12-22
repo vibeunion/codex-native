@@ -238,6 +238,7 @@ pub(crate) struct RenderCaches {
     pub(crate) file_tests_cache: FileTestsCache,
     pub(crate) tabular_filter_cache: TabularFilterCache,
     pub(crate) last_synced_theme: std::cell::Cell<Option<(bool, i32)>>,
+    pub(crate) last_os_window_title: std::cell::RefCell<String>,
     pub(crate) context_usage_cache: ContextUsageCache,
     pub(crate) thread_find_cache: ThreadFindCache,
     pub(crate) thread_outline_cache: ThreadOutlineCache,
@@ -713,6 +714,11 @@ pub(crate) struct WorkspaceIndexState {
     pub(crate) dismissed_trust_workspaces: HashSet<String>,
 }
 
+pub(crate) struct PendingFailedSave {
+    pub(crate) dirty_ops: HashMap<String, desktop_state::SessionSaveOp>,
+    pub(crate) removed_sessions: HashSet<String>,
+}
+
 pub(crate) struct PersistenceState {
     pub(crate) _store: Arc<std::sync::Mutex<desktop_state::Store>>,
     pub(crate) store_sessions_dir: PathBuf,
@@ -726,5 +732,6 @@ pub(crate) struct PersistenceState {
     pub(crate) storage_error: String,
     pub(crate) storage_read_failed: bool,
     pub(crate) storage_error_details_open: bool,
+    pub(crate) pending_failed_save: Option<PendingFailedSave>,
     pub(crate) save_task: Option<Task<()>>,
 }

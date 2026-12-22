@@ -329,11 +329,39 @@ impl PiDesktopApp {
             .terminal_input
             .update(cx, |input, cx| input.clean(window, cx));
         if self.pty_manager.show_agent_logs {
-            if self.is_executing {
-                return;
-            }
-            self.submit_prompt(format!("$ {command}"), cx);
             self.terminal_ui.terminal_visible = true;
+            self.terminal_ui.terminal_notice = None;
+            let cwd = self.active_workspace_dir();
+            let entry_id = format!("log-mode-{}", self.terminal_ui.next_log_mode_seq);
+            self.terminal_ui.next_log_mode_seq += 1;
+            cnx_desktop_terminal::push_log_mode_entry(
+                &mut self.terminal_ui.log_mode_entries,
+                cnx_desktop_terminal::LogModeEntry::running(entry_id.clone(), command.clone()),
+            );
+            self.terminal_ui.terminal_output_scroll.scroll_to_bottom();
+            self.notify_terminal(cx);
+            let rt = self.runtime;
+            cx.spawn(async move |this, cx| {
+                let (output, is_error) = rt
+                    .spawn_blocking(move || {
+                        cnx_desktop_terminal::run_log_mode_command(&command, Some(cwd.as_path()))
+                    })
+                    .await
+                    .unwrap_or_else(|err| (format!("Command task failed: {err}"), true));
+                let _ = this.update(cx, |this, cx| {
+                    if let Some(entry) = this
+                        .terminal_ui
+                        .log_mode_entries
+                        .iter_mut()
+                        .find(|entry| entry.id == entry_id)
+                    {
+                        entry.finish(&output, is_error);
+                    }
+                    this.terminal_ui.terminal_output_scroll.scroll_to_bottom();
+                    this.notify_terminal(cx);
+                });
+            })
+            .detach();
             return;
         }
         let cwd = self.active_workspace_dir();

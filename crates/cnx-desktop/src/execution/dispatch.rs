@@ -1956,7 +1956,11 @@ impl PiDesktopApp {
                     }
                     let msg = if self.language == Language::Chinese {
                         if next {
-                            "已开启 Persistent 持续推进模式：当会话存在活动 `/goal` 时，每轮结束后将自动检查进度并驱动下一轮（运行中随时按 `⌘↵`/`Alt+↵` 纠偏，或输入 `/persistent off` 关闭）。".to_string()
+                            format!(
+                                "已开启 Persistent 持续推进模式：当会话存在活动 `/goal` 时，每轮结束后将自动检查进度并驱动下一轮（运行中随时按 `{}`/`Alt+{}` 纠偏，或输入 `/persistent off` 关闭）。",
+                                crate::ui_primitives::shortcut_label("⌘↵", "Ctrl+Enter"),
+                                crate::ui_primitives::enter_key_label()
+                            )
                         } else {
                             "已关闭本会话的 Persistent 持续推进模式。".to_string()
                         }

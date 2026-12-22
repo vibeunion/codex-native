@@ -6,11 +6,13 @@
 compile_error!("Enable at least one runtime feature: codex-harness or cnx-native");
 
 pub mod drawer_view;
+pub mod log_mode;
 pub mod pty_terminal;
 pub mod state;
 pub mod terminal_split;
 
 pub use drawer_view::{TerminalDrawerHost, TerminalDrawerView};
+pub use log_mode::{push_log_mode_entry, run_log_mode_command, LogModeEntry};
 pub use pty_terminal::{CachedPtyLine, PtyManager, PtyTab};
 pub use state::{
     dispatch_compiler_file_jump, dispatch_nonzero_exit_triage, dispatch_terminal_fix_request,

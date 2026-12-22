@@ -933,7 +933,14 @@ impl PiDesktopApp {
                                 Button::new("ds-tab-refresh-btn")
                                     .ghost()
                                     .xsmall()
-                                    .tooltip(self.tr("同步当前浏览器标签页 (⌘⇧B)", "Sync browser tabs (⌘⇧B)"))
+                                    .tooltip(format!(
+                                        "{} ({})",
+                                        self.tr("同步当前浏览器标签页", "Sync browser tabs"),
+                                        crate::ui_primitives::shortcut_label(
+                                            "⌘⇧B",
+                                            "Ctrl+Shift+B"
+                                        )
+                                    ))
                                     .child("⟳")
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.refresh_live_cdp_tabs_action(cx);

@@ -1891,10 +1891,17 @@ impl PiDesktopApp {
                 let current_shell = self.preferences.preferred_terminal_shell.clone();
                 card(c).child(setting_row(
                     self.tr("内置终端默认 Shell", "Integrated Terminal Shell"),
-                    self.tr(
-                        "选择新建 PTY 终端标签页时使用的 Shell 二进制（默认跟随环境变量 $SHELL）。",
-                        "Choose the shell binary used when opening new PTY terminal tabs.",
-                    ),
+                    if cfg!(windows) {
+                        self.tr(
+                            "选择新建 PTY 终端标签页时使用的 Shell 二进制（默认跟随系统默认 Shell）。",
+                            "Choose the shell binary used when opening new PTY terminal tabs (defaults to the system shell).",
+                        )
+                    } else {
+                        self.tr(
+                            "选择新建 PTY 终端标签页时使用的 Shell 二进制（默认跟随环境变量 $SHELL）。",
+                            "Choose the shell binary used when opening new PTY terminal tabs (defaults to $SHELL).",
+                        )
+                    },
                     div()
                         .h_flex()
                         .flex_wrap()
@@ -1904,7 +1911,11 @@ impl PiDesktopApp {
                                 .ghost()
                                 .small()
                                 .selected(current_shell.trim().is_empty())
-                                .child(self.tr("跟随 $SHELL", "Auto ($SHELL)"))
+                                .child(if cfg!(windows) {
+                                    self.tr("跟随系统默认", "Auto (system default)")
+                                } else {
+                                    self.tr("跟随 $SHELL", "Auto ($SHELL)")
+                                })
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     this.set_preferred_terminal_shell_action(String::new(), cx);
                                 })),

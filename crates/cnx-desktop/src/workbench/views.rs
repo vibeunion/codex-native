@@ -570,7 +570,11 @@ impl PiDesktopApp {
                                     .text_size(self.ui_text(13.))
                                     .font_semibold()
                                     .text_color(rgb(c.text_primary))
-                                    .child(self.tr("快捷键速查 (⌘/)", "Keyboard Shortcuts (⌘/)")),
+                                    .child(format!(
+                                        "{} ({})",
+                                        self.tr("快捷键速查", "Keyboard Shortcuts"),
+                                        crate::ui_primitives::shortcut_label("⌘/", "Ctrl+/")
+                                    )),
                             )
                             .child(
                                 div().flex_1().child(

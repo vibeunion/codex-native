@@ -2306,11 +2306,19 @@ impl PiDesktopApp {
             .set_preferred_shell((!shell.trim().is_empty()).then_some(shell.clone()));
         self.persist_active_session();
         self.status_message = if shell.trim().is_empty() {
-            self.tr(
-                "终端 Shell 已恢复默认 ($SHELL)。",
-                "Terminal shell reset to $SHELL.",
-            )
-            .into()
+            if cfg!(windows) {
+                self.tr(
+                    "终端 Shell 已恢复为系统默认。",
+                    "Terminal shell reset to the system default.",
+                )
+                .into()
+            } else {
+                self.tr(
+                    "终端 Shell 已恢复默认 ($SHELL)。",
+                    "Terminal shell reset to $SHELL.",
+                )
+                .into()
+            }
         } else if self.language == Language::Chinese {
             format!("已设置新建终端 Shell: {shell}")
         } else {

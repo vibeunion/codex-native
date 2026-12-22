@@ -2,12 +2,7 @@ use super::*;
 
 impl PiDesktopApp {
     pub(crate) fn sidebar(&self, c: &ThemeColors, cx: &mut Context<Self>) -> AnyElement {
-        let query_raw = self.sidebar.search_input.read(cx).value();
-        let query = if query_raw.is_empty() {
-            String::new()
-        } else {
-            query_raw.to_lowercase()
-        };
+        let query = self.sidebar.search_input.read(cx).value().to_lowercase();
         let sidebar_sig = {
             use std::hash::{Hash, Hasher};
             let mut hasher = std::collections::hash_map::DefaultHasher::new();
@@ -293,7 +288,11 @@ impl PiDesktopApp {
                             .child(
                                 icon_button(
                                     "toggle-search",
-                                    self.tr("搜索 (⌘K)", "Search (⌘K)"),
+                                    format!(
+                                        "{} ({})",
+                                        self.tr("搜索", "Search"),
+                                        crate::ui_primitives::shortcut_label("⌘K", "Ctrl+K")
+                                    ),
                                     Glyph::Search,
                                 )
                                 .selected(self.sidebar.search_open)
@@ -411,11 +410,9 @@ impl PiDesktopApp {
                                             .text_size(px(11.))
                                             .font_normal()
                                             .text_color(rgba(c.foreground_subtlest))
-                                            .child(if cfg!(target_os = "macos") {
-                                                "⌘ N"
-                                            } else {
-                                                "Ctrl+N"
-                                            }),
+                                            .child(crate::ui_primitives::shortcut_label(
+                                                "⌘ N", "Ctrl+N",
+                                            )),
                                     ),
                             )
                             .accessibility_label(self.tr("新对话", "New thread"))

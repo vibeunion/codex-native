@@ -196,7 +196,10 @@ pub fn builtin_palette_actions(is_zh: bool) -> Vec<PaletteItem> {
         PaletteItem {
             id: "act-new".into(),
             title: tr("新建任务", "New Task").into(),
-            subtitle: "/new · ⌘N".into(),
+            subtitle: format!(
+                "/new · {}",
+                crate::ui_primitives::shortcut_label("⌘N", "Ctrl+N")
+            ),
             badge: tr("操作", "Action").into(),
             kind: PaletteItemKind::Action(PaletteAction::NewTask),
         },
@@ -210,7 +213,10 @@ pub fn builtin_palette_actions(is_zh: bool) -> Vec<PaletteItem> {
         PaletteItem {
             id: "act-plan".into(),
             title: tr("切换只读计划模式 (Plan Mode)", "Toggle Plan Mode").into(),
-            subtitle: "/plan · ⌘⇧P".into(),
+            subtitle: format!(
+                "/plan · {}",
+                crate::ui_primitives::shortcut_label("⌘⇧P", "Ctrl+Shift+P")
+            ),
             badge: tr("模式", "Mode").into(),
             kind: PaletteItemKind::Action(PaletteAction::TogglePlanMode),
         },
@@ -221,21 +227,28 @@ pub fn builtin_palette_actions(is_zh: bool) -> Vec<PaletteItem> {
                 "Toggle Conversation-Only Focus Mode",
             )
             .into(),
-            subtitle: "⌘⇧O · Ctrl+X O".into(),
+            subtitle: crate::ui_primitives::shortcut_label(
+                "⌘⇧O · Ctrl+X O",
+                "Ctrl+Shift+O · Ctrl+X O",
+            )
+            .into(),
             badge: tr("专注", "Focus").into(),
             kind: PaletteItemKind::Action(PaletteAction::ToggleConversationOnly),
         },
         PaletteItem {
             id: "act-review".into(),
             title: tr("打开/关闭 Diff 审查面板", "Toggle Diff Review Panel").into(),
-            subtitle: "/review · ⌘⇧D".into(),
+            subtitle: format!(
+                "/review · {}",
+                crate::ui_primitives::shortcut_label("⌘⇧D", "Ctrl+Shift+D")
+            ),
             badge: tr("面板", "Panel").into(),
             kind: PaletteItemKind::Action(PaletteAction::ToggleReview),
         },
         PaletteItem {
             id: "act-term".into(),
             title: tr("打开/关闭 PTY 终端抽屉", "Toggle PTY Terminal Drawer").into(),
-            subtitle: "⌘J".into(),
+            subtitle: crate::ui_primitives::shortcut_label("⌘J", "Ctrl+J").into(),
             badge: tr("终端", "Terminal").into(),
             kind: PaletteItemKind::Action(PaletteAction::ToggleTerminal),
         },
@@ -393,35 +406,38 @@ pub fn builtin_palette_actions(is_zh: bool) -> Vec<PaletteItem> {
         PaletteItem {
             id: "act-settings".into(),
             title: tr("打开设置", "Open Settings").into(),
-            subtitle: "/settings · ⌘,".into(),
+            subtitle: format!(
+                "/settings · {}",
+                crate::ui_primitives::shortcut_label("⌘,", "Ctrl+,")
+            ),
             badge: tr("系统", "App").into(),
             kind: PaletteItemKind::Action(PaletteAction::OpenSettings),
         },
         PaletteItem {
             id: "act-shortcuts".into(),
             title: tr("快捷键速查表", "Keyboard Shortcuts Cheat Sheet").into(),
-            subtitle: "⌘/".into(),
+            subtitle: crate::ui_primitives::shortcut_label("⌘/", "Ctrl+/").into(),
             badge: tr("帮助", "Help").into(),
             kind: PaletteItemKind::Action(PaletteAction::ShowShortcuts),
         },
         PaletteItem {
             id: "act-zoom-in".into(),
             title: tr("放大界面字号 (Zoom In)", "Zoom In UI Font").into(),
-            subtitle: "⌘=".into(),
+            subtitle: crate::ui_primitives::shortcut_label("⌘=", "Ctrl+=").into(),
             badge: tr("视图", "View").into(),
             kind: PaletteItemKind::Action(PaletteAction::ZoomIn),
         },
         PaletteItem {
             id: "act-zoom-out".into(),
             title: tr("缩小界面字号 (Zoom Out)", "Zoom Out UI Font").into(),
-            subtitle: "⌘-".into(),
+            subtitle: crate::ui_primitives::shortcut_label("⌘-", "Ctrl+-").into(),
             badge: tr("视图", "View").into(),
             kind: PaletteItemKind::Action(PaletteAction::ZoomOut),
         },
         PaletteItem {
             id: "act-zoom-reset".into(),
             title: tr("重置默认字号 (Zoom Reset)", "Reset UI Font Size").into(),
-            subtitle: "⌘0".into(),
+            subtitle: crate::ui_primitives::shortcut_label("⌘0", "Ctrl+0").into(),
             badge: tr("视图", "View").into(),
             kind: PaletteItemKind::Action(PaletteAction::ZoomReset),
         },

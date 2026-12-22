@@ -113,12 +113,29 @@ impl PiDesktopApp {
             });
 
         let body = if show_logs {
-            let outputs: Vec<&cnx_runtime::ToolResult> = self
+            let agent_outputs: Vec<&cnx_runtime::ToolResult> = self
                 .session
                 .messages
                 .iter()
                 .filter_map(|message| message.tool_result.as_ref())
                 .filter(|tool| tool.name == "bash")
+                .collect();
+            // Locally executed Logs-mode commands are rendered alongside Agent bash results.
+            let outputs: Vec<(String, String, bool)> = agent_outputs
+                .iter()
+                .map(|tool| {
+                    (
+                        format!("terminal-{}", tool.tool_call_id),
+                        tool.output.clone(),
+                        tool.is_error,
+                    )
+                })
+                .chain(
+                    self.terminal_ui
+                        .log_mode_entries
+                        .iter()
+                        .map(|entry| (entry.id.clone(), entry.output.clone(), entry.is_error)),
+                )
                 .collect();
             let state = command_drawer_state(!outputs.is_empty(), self.is_executing);
             match state {
@@ -128,7 +145,10 @@ impl PiDesktopApp {
                         if state == CommandDrawerState::Running {
                             self.tr("正在运行命令…", "Running command…")
                         } else {
-                            self.tr("尚无 Agent bash 日志。", "No Agent bash tool logs yet.")
+                            self.tr(
+                                "尚无命令日志。在上方输入命令并回车即可运行，Agent bash 工具输出也会显示在这里。",
+                                "No command logs yet. Type a command above and press Enter, or let the Agent run bash tools.",
+                            )
                         },
                     )
                 }
@@ -141,8 +161,8 @@ impl PiDesktopApp {
                     .p_2()
                     .overflow_y_scroll()
                     .track_scroll(&self.terminal_ui.terminal_output_scroll)
-                    .children(outputs.into_iter().map(|tool| {
-                        let (border, background, text_color) = if tool.is_error {
+                    .children(outputs.into_iter().map(|(id, output, is_error)| {
+                        let (border, background, text_color) = if is_error {
                             (
                                 colors.card_border,
                                 rgba(colors.destructive_surface),
@@ -167,10 +187,7 @@ impl PiDesktopApp {
                                     .text_size(px(13.))
                                     .line_height(px(19.))
                                     .text_color(text_color)
-                                    .child(gpui_kit::base::SelectableText::new(
-                                        format!("terminal-{}", tool.tool_call_id),
-                                        tool.output.clone(),
-                                    )),
+                                    .child(gpui_kit::base::SelectableText::new(id, output)),
                             )
                     }))
                     .into_any_element(),
@@ -219,10 +236,17 @@ impl PiDesktopApp {
                         colors,
                         format!(
                             "{} ({})",
-                            self.tr(
-                                "交互式 PTY 终端已就绪，点击此处直接按键（⌘D 左右分屏 / ⇧⌘D 上下分屏）",
-                                "Interactive PTY ready — click to type (⌘D split right / ⇧⌘D split down)"
-                            ),
+                            if cfg!(target_os = "macos") {
+                                self.tr(
+                                    "交互式 PTY 终端已就绪，点击此处直接按键（⌘D 左右分屏 / ⇧⌘D 上下分屏）",
+                                    "Interactive PTY ready — click to type (⌘D split right / ⇧⌘D split down)"
+                                )
+                            } else {
+                                self.tr(
+                                    "交互式 PTY 终端已就绪，点击此处直接按键（Ctrl+D 左右分屏 / Ctrl+Shift+D 上下分屏）",
+                                    "Interactive PTY ready — click to type (Ctrl+D split right / Ctrl+Shift+D split down)"
+                                )
+                            },
                             only_tab.cwd.display()
                         ),
                     ))
@@ -430,7 +454,11 @@ impl PiDesktopApp {
                         .child(
                             icon_button(
                                 "pty-new-tab",
-                                self.tr("新建终端标签 (⌘T)", "New terminal tab (⌘T)"),
+                                format!(
+                                    "{} ({})",
+                                    self.tr("新建终端标签", "New terminal tab"),
+                                    crate::ui_primitives::shortcut_label("⌘T", "Ctrl+T")
+                                ),
                                 Glyph::Plus,
                             )
                             .on_click(cx.listener(
@@ -443,8 +471,16 @@ impl PiDesktopApp {
             })
             .child(div().flex_1())
             .when(!show_logs, |hdr| {
-                let split_h_tip = self.tr("左右分屏 (⌘D)", "Split Right (⌘D)");
-                let split_v_tip = self.tr("上下分屏 (⇧⌘D)", "Split Down (⇧⌘D)");
+                let split_h_tip = format!(
+                    "{} ({})",
+                    self.tr("左右分屏", "Split Right"),
+                    crate::ui_primitives::shortcut_label("⌘D", "Ctrl+D")
+                );
+                let split_v_tip = format!(
+                    "{} ({})",
+                    self.tr("上下分屏", "Split Down"),
+                    crate::ui_primitives::shortcut_label("⇧⌘D", "Ctrl+Shift+D")
+                );
                 hdr.child(
                     div()
                         .id("pty-split-horiz-btn")
@@ -456,7 +492,7 @@ impl PiDesktopApp {
                         .justify_center()
                         .hover(|s| s.bg(rgba(colors.hover)))
                         .tooltip(move |window, cx| {
-                            gpui_kit::component::tooltip::Tooltip::new(split_h_tip)
+                            gpui_kit::component::tooltip::Tooltip::new(split_h_tip.clone())
                                 .build(window, cx)
                         })
                         .on_click(cx.listener(|this, _, window, cx| {
@@ -479,7 +515,7 @@ impl PiDesktopApp {
                         .justify_center()
                         .hover(|s| s.bg(rgba(colors.hover)))
                         .tooltip(move |window, cx| {
-                            gpui_kit::component::tooltip::Tooltip::new(split_v_tip)
+                            gpui_kit::component::tooltip::Tooltip::new(split_v_tip.clone())
                                 .build(window, cx)
                         })
                         .on_click(cx.listener(|this, _, window, cx| {

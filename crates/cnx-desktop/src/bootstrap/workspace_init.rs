@@ -549,6 +549,7 @@ impl PiDesktopApp {
                 removed_session_ids: HashSet::new(),
                 storage_read_failed: !storage_error.is_empty(),
                 storage_error_details_open: false,
+                pending_failed_save: None,
                 storage_error,
                 save_task: None,
             },

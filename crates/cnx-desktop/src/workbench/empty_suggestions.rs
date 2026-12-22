@@ -482,6 +482,11 @@ impl PiDesktopApp {
                                                 Button::new("onboarding-step-scratchpad")
                                                     .ghost()
                                                     .xsmall()
+                                                    .accessibility_label(if is_zh {
+                                                        "进入草稿箱"
+                                                    } else {
+                                                        "Scratchpad"
+                                                    })
                                                     .child(if is_zh {
                                                         "进入草稿箱"
                                                     } else {
@@ -499,6 +504,11 @@ impl PiDesktopApp {
                                                 Button::new("onboarding-step-open-folder")
                                                     .secondary()
                                                     .xsmall()
+                                                    .accessibility_label(if is_zh {
+                                                        "打开项目..."
+                                                    } else {
+                                                        "Open Folder..."
+                                                    })
                                                     .child(if is_zh {
                                                         "打开项目..."
                                                     } else {
@@ -532,6 +542,11 @@ impl PiDesktopApp {
                                         Button::new("onboarding-step-starter-prompt")
                                             .primary()
                                             .xsmall()
+                                            .accessibility_label(if is_zh {
+                                                "填入示例任务"
+                                            } else {
+                                                "Try Starter Task"
+                                            })
                                             .child(if is_zh {
                                                 "填入示例任务"
                                             } else {
