@@ -1338,8 +1338,8 @@ mod win_state_lock {
         handle: Handle,
     }
 
-    // SAFETY: a Win32 mutex handle may be released from another thread.
-    unsafe impl Send for WindowsNamedMutex {}
+    // Win32 mutexes are thread-owned (`ReleaseMutex` must run on the acquiring thread),
+    // so keep `WindowsNamedMutex` `!Send` via its raw `Handle` field.
 
     impl WindowsNamedMutex {
         pub(super) fn acquire(lock_path: &Path) -> anyhow::Result<Self> {

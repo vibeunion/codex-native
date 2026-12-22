@@ -452,10 +452,17 @@ impl PiDesktopApp {
         }
         let current_draft_val = self.input_state.read(cx).value().to_string();
         let composer_hint = if self.is_terminal_docked_open() {
-            Some(self.tr(
-                "终端面板已打开：点击输入框即可继续输入，⌘J 可收起终端",
-                "Terminal panel is open: click the input to keep typing, or press ⌘J to close it",
-            ))
+            Some(if cfg!(target_os = "macos") {
+                self.tr(
+                    "终端面板已打开：点击输入框即可继续输入，⌘J 可收起终端",
+                    "Terminal panel is open: click the input to keep typing, or press ⌘J to close it",
+                )
+            } else {
+                self.tr(
+                    "终端面板已打开：点击输入框即可继续输入，Ctrl+J 可收起终端",
+                    "Terminal panel is open: click the input to keep typing, or press Ctrl+J to close it",
+                )
+            })
         } else if self.run_error.is_some() {
             Some(self.tr(
                 "错误提示显示中：点击输入框即可继续输入，或关闭错误提示",
