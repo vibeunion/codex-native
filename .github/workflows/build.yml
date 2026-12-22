@@ -234,7 +234,8 @@ jobs:
     name: Check & Clippy (macOS)
     if: >-
       (!github.event.repository.private || vars.ENABLE_MACOS_CHECK == '1') &&
-      vars.SKIP_MACOS_CHECK != '1'
+      vars.SKIP_MACOS_CHECK != '1' &&
+      !startsWith(github.ref, 'refs/tags/v')
     runs-on: macos-latest
     steps:
       - name: Checkout repository
