@@ -280,6 +280,7 @@ impl ProcessManager {
         poll_for_output_or_exit_streaming(
             &proc,
             Duration::from_millis(wait_ms),
+            tty || background,
             stream_tx.as_ref(),
         )
         .await;
@@ -315,7 +316,7 @@ impl ProcessManager {
         }
 
         let wait_ms = yield_time_ms.unwrap_or(1_200).clamp(50, 15_000);
-        poll_for_output_or_exit_streaming(&proc, Duration::from_millis(wait_ms), None).await;
+        poll_for_output_or_exit_streaming(&proc, Duration::from_millis(wait_ms), true, None).await;
         Ok(snapshot_incremental(&proc))
     }
 
@@ -672,6 +673,7 @@ fn flush_stream_delta(
 async fn poll_for_output_or_exit_streaming(
     proc: &Arc<ManagedProcess>,
     max_wait: Duration,
+    return_on_idle_output: bool,
     stream_tx: Option<&tokio::sync::mpsc::Sender<String>>,
 ) {
     let deadline = Instant::now() + max_wait;
@@ -706,10 +708,11 @@ async fn poll_for_output_or_exit_streaming(
         if now_written != last_written {
             last_written = now_written;
             last_growth = Instant::now();
-        } else if now_written > initial_written
+        } else if return_on_idle_output
+            && now_written > initial_written
             && last_growth.elapsed() >= Duration::from_millis(220)
         {
-            // Output stabilized after emitting new data (likely waiting on prompt/server ready).
+            // Output stabilized after emitting new data (interactive TTY or background daemon).
             break;
         }
         let now = Instant::now();
@@ -717,7 +720,7 @@ async fn poll_for_output_or_exit_streaming(
             break;
         }
         let until_deadline = deadline.saturating_duration_since(now);
-        let step = if now_written > initial_written {
+        let step = if return_on_idle_output && now_written > initial_written {
             Duration::from_millis(220)
                 .saturating_sub(last_growth.elapsed())
                 .min(Duration::from_millis(80))
@@ -905,8 +908,9 @@ mod tests {
         } else {
             "printf 'hello_notify_stream\\n'"
         };
+        let wait_ms = if cfg!(windows) { 10_000 } else { 2_000 };
         let out = pm
-            .exec_command_streaming(&cwd, cmd, false, false, Some(2000), None, None, Some(tx))
+            .exec_command_streaming(&cwd, cmd, false, false, Some(wait_ms), None, None, Some(tx))
             .await
             .expect("exec_command_streaming");
 
@@ -995,14 +999,32 @@ mod tests {
     async fn exited_sessions_are_pruned_above_cap() {
         let pm = ProcessManager::new();
         let cwd = std::env::temp_dir();
-        let cmd = if cfg!(windows) { "exit 0" } else { "true" };
-        // Windows shells can take longer to report a freshly exited cmd.exe
-        // process on hosted runners; keep the assertion deterministic without
-        // weakening the running-state contract.
-        let yield_time_ms = if cfg!(windows) { 2_000 } else { 500 };
+        // Use Direct cmd.exe on Windows so 25 sequential spawns exercise session
+        // pruning without re-launching the full embedded Brush binary 25 times.
+        let spec = if cfg!(windows) {
+            crate::brush_shell::ShellOrDirectCommand::Direct(
+                crate::brush_shell::DirectCommandSpec::new(
+                    "cmd.exe",
+                    vec!["/d".into(), "/c".into(), "exit".into(), "0".into()],
+                )
+                .unwrap(),
+            )
+        } else {
+            crate::brush_shell::ShellOrDirectCommand::Shell("true".into())
+        };
+        let yield_time_ms = if cfg!(windows) { 10_000 } else { 1_000 };
         for _ in 0..25 {
             let out = pm
-                .exec_command(&cwd, cmd, false, false, Some(yield_time_ms), None, None)
+                .exec_spec_streaming(
+                    &cwd,
+                    &spec,
+                    false,
+                    false,
+                    Some(yield_time_ms),
+                    None,
+                    None,
+                    None,
+                )
                 .await
                 .expect("exec");
             assert!(!out.running);
@@ -1040,8 +1062,9 @@ mod tests {
                 .unwrap(),
             )
         };
+        let wait_ms = if cfg!(windows) { 10_000 } else { 2_000 };
         let out = pm
-            .exec_spec_streaming(&cwd, &spec, false, false, Some(2000), None, None, None)
+            .exec_spec_streaming(&cwd, &spec, false, false, Some(wait_ms), None, None, None)
             .await
             .expect("exec_spec_streaming");
         assert!(!out.running);
@@ -1060,5 +1083,73 @@ mod tests {
         );
         assert_eq!(parse_ppid_from_proc_stat("99 (sh) R 1 99 99 0 -1"), Some(1));
         assert_eq!(parse_ppid_from_proc_stat("malformed"), None);
+    }
+
+    #[tokio::test]
+    async fn foreground_non_tty_command_waits_across_idle_output_gap() {
+        let pm = ProcessManager::new();
+        let cwd = std::env::temp_dir();
+        let spec = if cfg!(windows) {
+            crate::brush_shell::ShellOrDirectCommand::Direct(
+                crate::brush_shell::DirectCommandSpec::new(
+                    "cmd.exe",
+                    vec![
+                        "/d".into(),
+                        "/c".into(),
+                        "echo part_one & ping -n 2 127.0.0.1 >NUL & echo part_two".into(),
+                    ],
+                )
+                .unwrap(),
+            )
+        } else {
+            crate::brush_shell::ShellOrDirectCommand::Shell(
+                "printf 'part_one\n'; sleep 0.35; printf 'part_two\n'".into(),
+            )
+        };
+        let out = pm
+            .exec_spec_streaming(&cwd, &spec, false, false, Some(10_000), None, None, None)
+            .await
+            .expect("exec_spec_streaming");
+        assert!(
+            !out.running,
+            "foreground non-TTY command must wait for exit"
+        );
+        assert_eq!(out.exit_code, Some(0));
+        assert!(out.output.contains("part_one"), "output={:?}", out.output);
+        assert!(out.output.contains("part_two"), "output={:?}", out.output);
+    }
+
+    #[tokio::test]
+    async fn background_command_returns_promptly_after_initial_output_stabilizes() {
+        let pm = ProcessManager::new();
+        let cwd = std::env::temp_dir();
+        let spec = if cfg!(windows) {
+            crate::brush_shell::ShellOrDirectCommand::Direct(
+                crate::brush_shell::DirectCommandSpec::new(
+                    "cmd.exe",
+                    vec![
+                        "/d".into(),
+                        "/c".into(),
+                        "echo bg_ready & ping -n 6 127.0.0.1 >NUL".into(),
+                    ],
+                )
+                .unwrap(),
+            )
+        } else {
+            crate::brush_shell::ShellOrDirectCommand::Shell("printf 'bg_ready\n'; sleep 5".into())
+        };
+        let started = Instant::now();
+        let out = pm
+            .exec_spec_streaming(&cwd, &spec, false, true, Some(4_500), None, None, None)
+            .await
+            .expect("exec_spec_streaming");
+        assert!(out.running, "background daemon should remain running");
+        assert!(out.output.contains("bg_ready"), "output={:?}", out.output);
+        assert!(
+            started.elapsed() < Duration::from_secs(3),
+            "background command should return once initial output stabilizes, elapsed={:?}",
+            started.elapsed()
+        );
+        let _ = pm.stop_process(&out.session_id).await;
     }
 }
