@@ -1693,7 +1693,7 @@ impl PiDesktopApp {
             let rel_clone = rel_path.clone();
             let worker = self
                 .runtime
-                .spawn(async move { review::load_working_image_bytes(&ws, &rel_clone).await });
+                .spawn(async move { review::load_preview_image_bytes(&ws, &rel_clone).await });
             cx.spawn(async move |this, cx| {
                 let res = worker.await;
                 let _ = this.update(cx, |this, cx| {

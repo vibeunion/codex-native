@@ -1157,6 +1157,50 @@ impl PiDesktopApp {
             .unwrap_or(&[])
     }
 
+    /// Writes an image attachment to a private temp file and returns its path, so image
+    /// chips and screenshot cards can be opened at full size in the file preview pane.
+    pub(crate) fn write_image_attachment_preview(
+        prefix: &str,
+        idx: usize,
+        attachment: &cnx_runtime::ImageAttachment,
+    ) -> Option<String> {
+        use base64::Engine as _;
+        let bytes = base64::engine::general_purpose::STANDARD
+            .decode(&attachment.data_base64)
+            .ok()?;
+        let mime = attachment.mime_type.to_ascii_lowercase();
+        let ext = if mime.contains("jpeg") || mime.contains("jpg") {
+            "jpg"
+        } else if mime.contains("webp") {
+            "webp"
+        } else if mime.contains("gif") {
+            "gif"
+        } else {
+            "png"
+        };
+        let dir = std::env::temp_dir().join("cnx-image-previews");
+        std::fs::create_dir_all(&dir).ok()?;
+        let safe_prefix: String = prefix
+            .chars()
+            .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
+            .collect();
+        let path = dir.join(format!("cnx-{}-{idx}.{ext}", safe_prefix));
+        std::fs::write(&path, bytes).ok()?;
+        Some(path.to_string_lossy().to_string())
+    }
+
+    /// Opens the composer draft image at `idx` in the file preview pane so it can be
+    /// inspected full size (the composer chip itself is only a 44px thumbnail).
+    pub(crate) fn open_draft_image_preview(&mut self, idx: usize, cx: &mut Context<Self>) {
+        let Some(attachment) = self.active_draft_images().get(idx).cloned() else {
+            return;
+        };
+        let prefix = format!("draft-{}", self.session.id);
+        if let Some(path) = Self::write_image_attachment_preview(&prefix, idx, &attachment) {
+            self.open_file_preview(path, cx);
+        }
+    }
+
     pub(crate) fn attach_image_bytes(
         &mut self,
         raw: &[u8],
@@ -1325,20 +1369,50 @@ impl PiDesktopApp {
     }
 
     pub(crate) fn pick_composer_attachments_action(&mut self, cx: &mut Context<Self>) {
+        self.open_composer_attachment_dialog(false, cx);
+    }
+
+    /// Folder-only picker, used on platforms whose native panel cannot select files
+    /// and folders at the same time (Windows `IFileOpenDialog`).
+    pub(crate) fn pick_composer_attachment_folder_action(&mut self, cx: &mut Context<Self>) {
+        self.open_composer_attachment_dialog(true, cx);
+    }
+
+    fn open_composer_attachment_dialog(&mut self, folders_only: bool, cx: &mut Context<Self>) {
         if self.is_session_executing(&self.session.id) {
             return;
         }
-        let receiver = cx.prompt_for_paths(PathPromptOptions {
-            files: true,
-            directories: true,
-            multiple: true,
-            prompt: Some(
+        // Windows' native open panel cannot mix files and folders. Requesting both there
+        // degrades to a folder-only dialog, which is why images and documents were not
+        // selectable at all. Ask for files whenever mixed selection is unsupported.
+        let mixed_supported = cx.can_select_mixed_files_and_dirs();
+        let (files, directories, prompt) = if folders_only {
+            (
+                false,
+                true,
+                self.tr("选择要附加的文件夹", "Select a folder to attach"),
+            )
+        } else if mixed_supported {
+            (
+                true,
+                true,
                 self.tr(
                     "选择要附加的文件、文件夹或图片",
                     "Select files, folders, or images to attach",
-                )
-                .into(),
-            ),
+                ),
+            )
+        } else {
+            (
+                true,
+                false,
+                self.tr("选择要附加的文件或图片", "Select files or images to attach"),
+            )
+        };
+        let receiver = cx.prompt_for_paths(PathPromptOptions {
+            files,
+            directories,
+            multiple: true,
+            prompt: Some(prompt.into()),
         });
         let target_session_id = self.session.id.clone();
         cx.spawn(async move |this, cx| {
