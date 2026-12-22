@@ -236,7 +236,9 @@ jobs:
       (!github.event.repository.private || vars.ENABLE_MACOS_CHECK == '1') &&
       vars.SKIP_MACOS_CHECK != '1' &&
       !startsWith(github.ref, 'refs/tags/v')
-    runs-on: macos-latest
+    # Use the Intel macOS pool for PR/main lint checks to avoid the arm64
+    # macOS runner capacity backlog; release binaries still build on arm64.
+    runs-on: macos-15-intel
     steps:
       - name: Checkout repository
         uses: actions/checkout@v7
