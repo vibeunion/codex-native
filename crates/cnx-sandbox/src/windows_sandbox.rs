@@ -158,10 +158,12 @@ pub fn prepend_bundled_windows_coreutils_to_process_path(extra_install_dirs: &[P
             );
         }
 
+        static PATH_UPDATE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        let _guard = PATH_UPDATE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let current_path = std::env::var_os("PATH").unwrap_or_default();
         if let Some((_, joined)) = prepend_coreutils_bin_to_path_entries(&candidates, &current_path)
         {
-            // SAFETY: Invoked during process startup / before spawning child processes.
+            // SAFETY: Guarded by PATH_UPDATE_LOCK so concurrent callers cannot race on PATH updates.
             unsafe { std::env::set_var("PATH", joined) };
         }
     }
