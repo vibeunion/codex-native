@@ -909,17 +909,47 @@ pub async fn load_git_head_image_bytes(workspace: &Path, rel_path: &str) -> Opti
         .flatten()
 }
 
+pub const PREVIEW_IMAGE_MAX_BYTES: u64 = 4 * 1024 * 1024;
+
+async fn read_bounded_preview_image(target: &Path) -> Option<Vec<u8>> {
+    let meta = tokio::fs::metadata(target).await.ok()?;
+    if !meta.is_file() || meta.len() == 0 || meta.len() > PREVIEW_IMAGE_MAX_BYTES {
+        return None;
+    }
+    tokio::fs::read(target).await.ok()
+}
+
 pub async fn load_working_image_bytes(workspace: &Path, rel_path: &str) -> Option<Vec<u8>> {
     let root = tokio::fs::canonicalize(workspace).await.ok()?;
     let target = tokio::fs::canonicalize(root.join(rel_path)).await.ok()?;
     if !target.starts_with(&root) {
         return None;
     }
-    let meta = tokio::fs::metadata(&target).await.ok()?;
-    if !meta.is_file() || meta.len() == 0 || meta.len() > 4 * 1024 * 1024 {
+    read_bounded_preview_image(&target).await
+}
+
+/// Dedicated temp subdirectory used for composer/screenshot image preview files.
+pub const IMAGE_PREVIEW_TEMP_SUBDIR: &str = "cnx-image-previews";
+
+/// Loads image bytes for the preview pane from paths that are not relative to the repository
+/// working tree: composer attachments, pasted images and window captures are written to temp
+/// files before preview. Workspace-relative paths keep the strict workspace confinement; an
+/// absolute path is only accepted when it resolves inside the dedicated `cnx-image-previews`
+/// subdirectory of the system temp directory.
+pub async fn load_preview_image_bytes(workspace: &Path, rel_path: &str) -> Option<Vec<u8>> {
+    let path = Path::new(rel_path);
+    if !path.is_absolute() {
+        return load_working_image_bytes(workspace, rel_path).await;
+    }
+    let preview_root =
+        tokio::fs::canonicalize(std::env::temp_dir().join(IMAGE_PREVIEW_TEMP_SUBDIR))
+            .await
+            .ok()?;
+    let target = tokio::fs::canonicalize(path).await.ok()?;
+    if !target.starts_with(&preview_root) {
         return None;
     }
-    tokio::fs::read(&target).await.ok()
+    read_bounded_preview_image(&target).await
 }
 
 pub fn parse_git_numstat_totals(raw: &str) -> (usize, usize) {
@@ -1060,6 +1090,57 @@ pub async fn discard_staged_hunk(workspace: &Path, patch: &str) -> Result<()> {
     apply_hunk_patch(workspace, patch, false, true).await?;
     apply_hunk_patch(workspace, patch, true, true).await?;
     Ok(())
+}
+
+#[cfg(test)]
+mod preview_image_tests {
+    use super::{load_preview_image_bytes, load_working_image_bytes, IMAGE_PREVIEW_TEMP_SUBDIR};
+    use std::path::Path;
+
+    #[tokio::test]
+    async fn preview_image_bytes_accepts_temp_attachments_and_rejects_other_absolute_paths() {
+        let workspace = tempfile::tempdir().unwrap();
+        let preview_dir = std::env::temp_dir().join(IMAGE_PREVIEW_TEMP_SUBDIR);
+        tokio::fs::create_dir_all(&preview_dir).await.unwrap();
+        let name = format!("cnx-preview-test-{}.png", std::process::id());
+        let temp_file = preview_dir.join(&name);
+        tokio::fs::write(&temp_file, b"png-bytes").await.unwrap();
+
+        // Absolute temp attachments inside cnx-image-previews load.
+        let loaded = load_preview_image_bytes(workspace.path(), &temp_file.to_string_lossy())
+            .await
+            .expect("temp attachment preview should load");
+        assert_eq!(loaded, b"png-bytes");
+
+        // Unrelated files directly inside system temp dir are rejected.
+        let loose_temp = std::env::temp_dir().join(format!("cnx-loose-{}.png", std::process::id()));
+        tokio::fs::write(&loose_temp, b"png-bytes").await.unwrap();
+        assert!(
+            load_preview_image_bytes(workspace.path(), &loose_temp.to_string_lossy())
+                .await
+                .is_none()
+        );
+        let _ = tokio::fs::remove_file(&loose_temp).await;
+
+        // Workspace-relative paths keep the sandbox confinement.
+        let outside =
+            load_working_image_bytes(workspace.path(), &temp_file.to_string_lossy()).await;
+        assert!(outside.is_none());
+        assert!(
+            load_preview_image_bytes(workspace.path(), "../../etc/passwd")
+                .await
+                .is_none()
+        );
+
+        // Absolute paths outside the temp directory are still refused.
+        let outside_path = Path::new("/etc/hosts");
+        assert!(
+            load_preview_image_bytes(workspace.path(), &outside_path.to_string_lossy())
+                .await
+                .is_none()
+        );
+        let _ = tokio::fs::remove_file(&temp_file).await;
+    }
 }
 
 #[cfg(test)]

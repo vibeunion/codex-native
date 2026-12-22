@@ -1218,6 +1218,10 @@ impl PiDesktopApp {
                                     Button::new("ctx-xray-toggle")
                                         .ghost()
                                         .xsmall()
+                                        .accessibility_label(self.tr(
+                                            "上下文透视",
+                                            "Context X-Ray",
+                                        ))
                                         .child(format!(
                                             "{}: ~{} tok · {} rules · {} docs · {} hist",
                                             self.tr("上下文透视", "Context X-Ray"),
@@ -1334,6 +1338,10 @@ impl PiDesktopApp {
                                             Button::new("ctx-xray-close")
                                                 .ghost()
                                                 .xsmall()
+                                                .accessibility_label(self.tr(
+                                                    "关闭上下文透视",
+                                                    "Close Context X-Ray",
+                                                ))
                                                 .child("×")
                                                 .on_click(cx.listener(|this, _, _, cx| {
                                                     this.aux_ui.context_xray_open = false;

@@ -143,9 +143,9 @@ impl PiDesktopApp {
         ));
         subscriptions.push(cx.subscribe(
             &self.aux_ui.shortcut_search_input,
-            |_, _, event: &InputEvent, cx| {
+            |this, _, event: &InputEvent, cx| {
                 if matches!(event, InputEvent::Change) {
-                    cx.notify();
+                    this.notify_settings(cx);
                 }
             },
         ));
@@ -271,9 +271,11 @@ impl PiDesktopApp {
         ));
         subscriptions.push(cx.subscribe(
             &self.settings_ui.settings_search_input,
-            |_, _, event: &InputEvent, cx| {
+            |this, _, event: &InputEvent, cx| {
                 if matches!(event, InputEvent::Change) {
-                    cx.notify();
+                    // The settings chrome (search field text + filtered results) is rendered by
+                    // the gated settings sub-view, so the settings domain epoch must advance.
+                    this.notify_settings(cx);
                 }
             },
         ));
@@ -368,7 +370,7 @@ impl PiDesktopApp {
             subscriptions.push(cx.subscribe(field, |this, _, event, cx| {
                 if matches!(event, InputEvent::Change) {
                     this.settings_ui.settings_saved = false;
-                    cx.notify();
+                    this.notify_settings(cx);
                 }
             }));
         }
@@ -498,6 +500,15 @@ impl PiDesktopApp {
                     this.activate_selected_palette_item(window, cx);
                 }
                 _ => {}
+            },
+        ));
+        subscriptions.push(cx.subscribe_in(
+            &self.aux_ui.side_chat_input,
+            window,
+            |this, _, event: &InputEvent, window, cx| {
+                if matches!(event, InputEvent::PressEnter { shift: false, .. }) {
+                    this.send_side_chat_prompt(window, cx);
+                }
             },
         ));
         subscriptions.push(cx.subscribe_in(

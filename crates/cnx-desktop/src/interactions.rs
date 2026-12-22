@@ -391,78 +391,6 @@ impl PiDesktopApp {
         (meta, dirty_ops, removed_sessions)
     }
 
-    pub fn persist_session_deltas_only(&mut self) {
-        if self.persistence.storage_read_failed {
-            return;
-        }
-        let (dirty_ops, removed_sessions) = self.collect_dirty_session_ops();
-        if dirty_ops.is_empty() && removed_sessions.is_empty() {
-            return;
-        }
-        self.persistence
-            .save_worker
-            .enqueue_session_ops_only(dirty_ops, removed_sessions);
-        self.persistence.storage_error = match self.persistence.save_worker.last_error() {
-            Some(error) => format!("保存失败 / Save failed: {error}"),
-            None => String::new(),
-        };
-    }
-
-    pub fn persist_active_session(&mut self) {
-        if self.persistence.storage_read_failed {
-            return;
-        } // Never overwrite an unreadable history with a default document.
-        let (meta, dirty_ops, removed_sessions) = self.build_save_delta_ops();
-        self.persistence
-            .save_worker
-            .enqueue_delta_ops(meta, dirty_ops, removed_sessions);
-        self.persistence.storage_error = match self.persistence.save_worker.last_error() {
-            Some(error) => format!("保存失败 / Save failed: {error}"),
-            None => String::new(),
-        };
-    }
-
-    pub fn sync_save_worker_error(&mut self) {
-        if self.persistence.storage_read_failed {
-            return;
-        }
-        self.persistence.storage_error = match self.persistence.save_worker.last_error() {
-            Some(error) => format!("保存失败 / Save failed: {error}"),
-            None => String::new(),
-        };
-    }
-
-    pub fn retry_persist_active_session_action(&mut self, cx: &mut Context<Self>) {
-        if self.persistence.storage_read_failed {
-            return;
-        }
-        self.persistence.save_worker.clear_last_error();
-        self.persist_active_session_sync();
-        cx.notify();
-    }
-
-    pub fn dismiss_storage_warning_action(&mut self, cx: &mut Context<Self>) {
-        self.persistence.save_worker.clear_last_error();
-        self.persistence.storage_error.clear();
-        self.persistence.storage_error_details_open = false;
-        cx.notify();
-    }
-
-    pub fn persist_active_session_sync(&mut self) {
-        if self.persistence.storage_read_failed {
-            return;
-        } // Never overwrite an unreadable history with a default document.
-        let (meta, dirty_ops, removed_sessions) = self.build_save_delta_ops();
-        self.persistence.storage_error = match self.persistence.save_worker.save_delta_ops_sync(
-            meta,
-            dirty_ops,
-            removed_sessions,
-        ) {
-            Ok(()) => String::new(),
-            Err(error) => format!("保存失败 / Save failed: {error}"),
-        };
-    }
-
     #[allow(dead_code)]
     pub(crate) fn desktop_snapshot(&self) -> SavedDesktop {
         let preferences = self.preferences_with_workbench_layout();
@@ -581,6 +509,19 @@ impl PiDesktopApp {
         push_nav_history(&mut self.overlay_ui.nav_back_stack, &self.session.id);
         self.overlay_ui.nav_forward_stack.clear();
         self.workflow_pane = None;
+        // Keep an unsent composer draft when the user clicks "New thread" while still on a
+        // blank conversation (for example after hopping to another page and back).
+        let carried_draft = if self.session.messages.is_empty() {
+            let value = self.input_state.read(cx).value().to_string();
+            (!value.trim().is_empty()).then_some(value)
+        } else {
+            None
+        };
+        let carry_from = if self.session.messages.is_empty() {
+            Some(self.session.id.clone())
+        } else {
+            None
+        };
         let mut fresh = Session::new(desktop_state::new_id(), self.t().new_conversation);
         fresh.set_engine(self.preferences.engine);
         let prev = std::mem::replace(&mut self.session, fresh);
@@ -614,10 +555,37 @@ impl PiDesktopApp {
             },
         );
         self.restore_task_state();
-        self.input_state.update(cx, |input, cx| {
-            input.clean(window, cx);
-            input.focus(window, cx);
-        });
+        if let Some(old_id) = carry_from {
+            let new_id = self.session.id.clone();
+            if let Some(v) = self.draft_state.draft_skills.remove(&old_id) {
+                self.draft_state.draft_skills.insert(new_id.clone(), v);
+            }
+            if let Some(v) = self.draft_state.draft_files.remove(&old_id) {
+                self.draft_state.draft_files.insert(new_id.clone(), v);
+            }
+            if let Some(v) = self.draft_state.draft_images.remove(&old_id) {
+                self.draft_state.draft_images.insert(new_id.clone(), v);
+            }
+            if let Some(v) = self.draft_state.draft_pasted_snippets.remove(&old_id) {
+                self.draft_state
+                    .draft_pasted_snippets
+                    .insert(new_id.clone(), v);
+            }
+        }
+        if let Some(draft) = carried_draft {
+            self.draft_state
+                .drafts
+                .insert(self.session.id.clone(), draft.clone());
+            self.input_state.update(cx, |input, cx| {
+                input.set_value(draft, window, cx);
+                input.focus(window, cx);
+            });
+        } else {
+            self.input_state.update(cx, |input, cx| {
+                input.clean(window, cx);
+                input.focus(window, cx);
+            });
+        }
         self.aux_ui
             .thread_notes_input
             .update(cx, |inp, cx| inp.set_value("", window, cx));

@@ -46,6 +46,7 @@ mod panels;
 mod popout_window;
 mod projects;
 mod provider_actions;
+mod save_actions;
 mod screenshot_capture;
 mod settings;
 mod single_instance;

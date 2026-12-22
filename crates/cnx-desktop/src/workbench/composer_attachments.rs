@@ -889,6 +889,7 @@ impl PiDesktopApp {
         let composer_remove_label = self.tr("移除技能", "Remove skill");
         let composer_remove_file_label = self.tr("移除文件", "Remove file");
         let composer_remove_image_label = self.tr("移除图片", "Remove image");
+        let composer_zoom_image_label = self.tr("点击放大查看图片", "Click to view full size");
         let composer_remove_token_label = self.tr("移除内联标记", "Remove inline token");
         let composer_busy = self.is_executing;
         let pinned_context = self.project_overrides.pinned_files.clone();
@@ -1354,6 +1355,18 @@ impl PiDesktopApp {
                                                         .border_1()
                                                         .border_color(rgba(c.dock_border))
                                                         .bg(rgb(c.card_bg))
+                                                        .cursor_pointer()
+                                                        .tooltip(move |window, cx| {
+                                                            gpui_kit::component::tooltip::Tooltip::new(
+                                                                composer_zoom_image_label,
+                                                            )
+                                                            .build(window, cx)
+                                                        })
+                                                        .on_click(cx.listener(
+                                                            move |this, _, _, cx| {
+                                                                this.open_draft_image_preview(idx, cx);
+                                                            },
+                                                        ))
                                                         .child(
                                                             gpui::img(gpui::ImageSource::Image(
                                                                 img_res,

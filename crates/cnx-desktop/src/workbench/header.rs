@@ -30,6 +30,47 @@ impl PiDesktopApp {
             && !self.settings_ui.show_settings
     }
 
+    /// Title of the page currently shown in the workbench (settings page, a nav page, or the
+    /// active thread title). Used by both the in-app header and the OS window title.
+    pub(crate) fn current_page_title(&self) -> String {
+        if self.settings_ui.show_settings {
+            self.t().settings.to_string()
+        } else {
+            match self.sidebar.selected_nav {
+                "code_review" => self.tr("PR / MR 评审", "PR / MR").to_string(),
+                "skills" => self.t().skills_tools.to_string(),
+                "automations" => self.t().automations.to_string(),
+                "history" => self.t().conversation_history.to_string(),
+                "activity" => self.tr("活动中心", "Activity").to_string(),
+                _ => {
+                    let clean = cnx_protocol::clean_session_title_text(&self.session.title, 56);
+                    if clean.is_empty() {
+                        self.session.title.clone()
+                    } else {
+                        clean
+                    }
+                }
+            }
+        }
+    }
+
+    /// Mirror the current thread/page into the OS window title so taskbar hover,
+    /// Alt+Tab and window managers can tell threads and windows apart.
+    pub(crate) fn sync_os_window_title(&mut self, window: &mut gpui::Window) {
+        let brand = self.identity.brand_name.trim();
+        let page = self.current_page_title();
+        let target = if page.trim().is_empty() || page.trim() == brand {
+            brand.to_string()
+        } else {
+            format!("{} - {brand}", page.trim())
+        };
+        if *self.caches.last_os_window_title.borrow() == target {
+            return;
+        }
+        window.set_window_title(&target);
+        *self.caches.last_os_window_title.borrow_mut() = target;
+    }
+
     pub(crate) fn window_caption_controls(
         &self,
         window: &gpui::Window,
@@ -167,23 +208,7 @@ impl PiDesktopApp {
         c: &ThemeColors,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let title = if self.settings_ui.show_settings {
-            self.t().settings.into()
-        } else {
-            match self.sidebar.selected_nav {
-                "code_review" => self.tr("PR / MR 评审", "PR / MR").into(),
-                "skills" => self.t().skills_tools.into(),
-                "automations" => self.t().automations.into(),
-                _ => {
-                    let clean = cnx_protocol::clean_session_title_text(&self.session.title, 56);
-                    if clean.is_empty() {
-                        self.session.title.clone()
-                    } else {
-                        clean
-                    }
-                }
-            }
-        };
+        let title = self.current_page_title();
         let sidebar_open = self.sidebar.sidebar_visible && !self.settings_ui.show_settings;
         let side_pane_shares_row = self.is_side_pane_docked_open(viewport_width);
         let mut header_width = viewport_width;
@@ -981,6 +1006,7 @@ impl PiDesktopApp {
                                         "将当前会话轨迹一键提炼为项目共享技能 (.codex/skills/*/SKILL.md)",
                                         "Crystallize session into a DLP-redacted project skill (.codex/skills/*/SKILL.md)",
                                     ))
+                                    .accessibility_label(self.tr("提炼技能", "Save Skill"))
                                     .child(
                                         div()
                                             .h_flex()

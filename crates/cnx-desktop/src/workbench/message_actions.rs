@@ -314,6 +314,7 @@ impl PiDesktopApp {
                         .rounded(px(6.))
                         .disabled(self.is_executing)
                         .tooltip(self.tr("重新生成此回复", "Regenerate response"))
+                        .accessibility_label(self.tr("重新生成此回复", "Regenerate response"))
                         .child(
                             Icon::new(Glyph::RefreshCw)
                                 .size(px(13.))
@@ -361,6 +362,7 @@ impl PiDesktopApp {
                         .rounded(px(6.))
                         .disabled(busy)
                         .tooltip(self.tr("从此节点分叉新对话", "Fork thread from here"))
+                        .accessibility_label(self.tr("从此节点分叉新对话", "Fork thread from here"))
                         .child(
                             Icon::new(Glyph::Blocks)
                                 .size(px(13.))
@@ -381,6 +383,7 @@ impl PiDesktopApp {
                             .rounded(px(6.))
                             .disabled(busy)
                             .tooltip(self.tr("撤销本轮文件修改", "Rewind files from this turn"))
+                            .accessibility_label(self.tr("撤销本轮文件修改", "Rewind files from this turn"))
                             .child(
                                 Icon::new(Glyph::RefreshCw)
                                     .size(px(13.))
@@ -449,6 +452,11 @@ impl PiDesktopApp {
                     } else {
                         self.tr("固定消息 (/compact 时原样保留)", "Pin across /compact")
                     })
+                    .accessibility_label(if is_pinned {
+                        self.tr("取消固定消息", "Unpin message")
+                    } else {
+                        self.tr("固定消息", "Pin message")
+                    })
                     .child(crate::brand_icons::vector_micro_icon(
                         crate::brand_icons::VectorMicroGlyph::Bookmark,
                         12.,
@@ -481,6 +489,7 @@ impl PiDesktopApp {
                                 .h(px(20.))
                                 .p_0()
                                 .disabled(self.is_executing)
+                                .accessibility_label(self.tr("上一分支", "Previous branch"))
                                 .child("<")
                                 .on_click(cx.listener(move |this, _, _, cx| {
                                     this.switch_message_branch(pos, -1, cx);
@@ -499,6 +508,7 @@ impl PiDesktopApp {
                                 .h(px(20.))
                                 .p_0()
                                 .disabled(self.is_executing)
+                                .accessibility_label(self.tr("下一分支", "Next branch"))
                                 .child(">")
                                 .on_click(cx.listener(move |this, _, _, cx| {
                                     this.switch_message_branch(pos, 1, cx);

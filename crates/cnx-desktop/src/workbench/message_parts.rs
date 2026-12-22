@@ -769,8 +769,11 @@ impl PiDesktopApp {
                         };
                         let action_label =
                             argument_text(arguments, "action").unwrap_or("screenshot");
+                        let preview_attachment = attachment.clone();
+                        let preview_prefix = format!("tool-{}-{}", message.id, tool.name);
                         cards = cards.child(
                             div()
+                                .id(format!("tool-img-card-{}-{idx}", message.id))
                                 .mt(px(6.))
                                 .mb(px(4.))
                                 .p(px(10.))
@@ -778,6 +781,16 @@ impl PiDesktopApp {
                                 .border_1()
                                 .border_color(rgba(c.settings_border))
                                 .bg(rgb(c.panel_bg))
+                                .cursor_pointer()
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    if let Some(path) = Self::write_image_attachment_preview(
+                                        &preview_prefix,
+                                        idx,
+                                        &preview_attachment,
+                                    ) {
+                                        this.open_file_preview(path, cx);
+                                    }
+                                }))
                                 .v_flex()
                                 .gap(px(8.))
                                 .child(

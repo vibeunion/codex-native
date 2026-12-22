@@ -681,6 +681,14 @@ impl PiDesktopApp {
                                                                             "添加文件、文件夹或图片…",
                                                                             "Attach files, folders, or images…",
                                                                         );
+                                                                        let attach_files_only_label = self.tr(
+                                                                            "添加文件或图片…",
+                                                                            "Attach files or images…",
+                                                                        );
+                                                                        let attach_folder_label = self.tr(
+                                                                            "添加文件夹…",
+                                                                            "Attach folder…",
+                                                                        );
                                                                         let paste_img_label = if cfg!(target_os = "macos") {
                                                                             self.tr(
                                                                                 "粘贴剪贴板图片 (⌘⇧V)",
@@ -736,8 +744,14 @@ impl PiDesktopApp {
                                                                         let audio_busy = self.aux_ui.audio_transcribing;
                                                                         let prompt_lib_open = self.skill_prompt.prompt_library_open;
                                                                         let xray_open = self.aux_ui.context_xray_open;
-                                                                        move |menu, _, _| {
+                                                                        move |menu, _, cx| {
+                                                                            // Windows' native open panel cannot select files and
+                                                                            // folders together, so it gets a files dialog plus a
+                                                                            // separate folder entry instead of a folder-only dialog.
+                                                                            let mixed_supported =
+                                                                                cx.can_select_mixed_files_and_dirs();
                                                                             let attach_app = app.clone();
+                                                                            let attach_folder_app = app.clone();
                                                                             let paste_app = app.clone();
                                                                             let paste_chip_app = app.clone();
                                                                             let capture_app = app.clone();
@@ -750,19 +764,39 @@ impl PiDesktopApp {
                                                                             let compact_app = app.clone();
                                                                             let fork_app = app.clone();
                                                                             let wt_app = app.clone();
-                                                                            menu.item(
-                                                                                PopupMenuItem::new(attach_files_label)
-                                                                                    .disabled(busy)
-                                                                                    .on_click(move |_, _, cx| {
-                                                                                        let _ = attach_app.update(
-                                                                                            cx,
-                                                                                            |this, cx| {
-                                                                                                this.pick_composer_attachments_action(cx);
+                                                                            let mut menu = menu.item(
+                                                                                PopupMenuItem::new(if mixed_supported {
+                                                                                    attach_files_label
+                                                                                } else {
+                                                                                    attach_files_only_label
+                                                                                })
+                                                                                .disabled(busy)
+                                                                                .on_click(move |_, _, cx| {
+                                                                                    let _ = attach_app.update(
+                                                                                        cx,
+                                                                                        |this, cx| {
+                                                                                            this.pick_composer_attachments_action(cx);
+                                                                                        },
+                                                                                    );
+                                                                                }),
+                                                                            );
+                                                                            if !mixed_supported {
+                                                                                menu = menu.item(
+                                                                                    PopupMenuItem::new(attach_folder_label)
+                                                                                        .disabled(busy)
+                                                                                        .on_click(
+                                                                                            move |_, _, cx| {
+                                                                                                let _ = attach_folder_app.update(
+                                                                                                    cx,
+                                                                                                    |this, cx| {
+                                                                                                        this.pick_composer_attachment_folder_action(cx);
+                                                                                                    },
+                                                                                                );
                                                                                             },
-                                                                                        );
-                                                                                    }),
-                                                                            )
-                                                                            .item(
+                                                                                        ),
+                                                                                );
+                                                                            }
+                                                                            menu.item(
                                                                                 PopupMenuItem::new(paste_img_label)
                                                                                     .disabled(busy)
                                                                                     .on_click(move |_, _, cx| {

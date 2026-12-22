@@ -49,6 +49,10 @@ pub struct TerminalUiState {
     pub terminal_pty_scroll: UniformListScrollHandle,
     pub terminal_last_ver: Cell<(u64, u64)>,
     pub terminal_notice: Option<String>,
+    /// Locally executed commands typed into the Logs-mode command box, shown alongside the
+    /// Agent bash tool results so the Logs drawer always reflects what the user ran.
+    pub log_mode_entries: Vec<crate::log_mode::LogModeEntry>,
+    pub next_log_mode_seq: usize,
 }
 
 impl StateSlot for TerminalUiState {
@@ -82,6 +86,8 @@ impl TerminalUiState {
             terminal_pty_scroll: UniformListScrollHandle::new(),
             terminal_last_ver: Cell::new((0, 0)),
             terminal_notice: None,
+            log_mode_entries: Vec::new(),
+            next_log_mode_seq: 0,
         }
     }
 

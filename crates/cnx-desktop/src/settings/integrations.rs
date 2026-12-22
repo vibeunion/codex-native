@@ -2443,7 +2443,14 @@ impl PiDesktopApp {
                                 div()
                                     .text_size(self.ui_text(12.))
                                     .text_color(rgba(c.foreground_subtle))
-                                    .child(self.tr("Quick Ask 全局热键 (⌘⇧Space)", "Quick Ask Hotkey")),
+                                    .child(format!(
+                                        "{} ({})",
+                                        self.tr("Quick Ask 全局热键", "Quick Ask Hotkey"),
+                                        crate::ui_primitives::shortcut_label(
+                                            "⌘⇧Space",
+                                            "Ctrl+Shift+Space"
+                                        )
+                                    )),
                             )
                             .child(SettingsSwitch::new(
                                 "quick-ask-hotkey-toggle",

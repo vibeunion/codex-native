@@ -1946,10 +1946,6 @@ impl PiDesktopApp {
     }
 
     pub(crate) fn capture_window_appshot_to_composer(&mut self, cx: &mut Context<Self>) {
-        let elapsed_secs = self
-            .aux_ui
-            .last_thread_interaction_at
-            .map(|t| t.elapsed().as_secs());
         self.status_message = self
             .tr(
                 "请点击要抓取的目标应用窗口 (Appshot)...",
@@ -1965,12 +1961,16 @@ impl PiDesktopApp {
             let _ = this.update(cx, |this, cx| {
                 match res {
                     Ok(Ok(Some(shot))) => {
+                        // The capture was explicitly triggered from the open conversation's
+                        // composer, so it attaches to that thread. Only an explicit
+                        // "Always New Thread" preference may switch threads; the default
+                        // "Automatic" routing no longer hijacks the user into a new chat.
                         let should_open_new = !this.session.messages.is_empty()
                             && !this.is_executing
-                            && this
-                                .preferences
-                                .window_capture_destination
-                                .resolve_to_new_thread(elapsed_secs);
+                            && matches!(
+                                this.preferences.window_capture_destination,
+                                desktop_state::WindowCaptureDestination::NewThread
+                            );
                         if should_open_new {
                             let win_title = shot
                                 .window_title
