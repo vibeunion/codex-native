@@ -2902,6 +2902,11 @@ impl PiDesktopApp {
 
     pub(crate) fn close_command_palette(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.overlay_ui.palette_open = false;
+        // Never keep a stale query around: reopening the palette must start from a clean search.
+        self.overlay_ui.palette_query.update(cx, |input, cx| {
+            input.clean(window, cx);
+        });
+        self.overlay_ui.palette_selected = 0;
         self.focus_composer(window, cx);
         cx.notify();
     }

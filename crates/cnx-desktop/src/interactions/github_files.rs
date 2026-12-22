@@ -1836,10 +1836,14 @@ impl PiDesktopApp {
         let weak = cx.weak_entity();
         list.set_scroll_handler(move |event, _window, cx| {
             let following = event.is_following_tail;
+            let scrolled = event.is_scrolled;
             let _ = weak.update(cx, |this, cx| {
                 if this.scroll_ui.scroll_pinned != following {
                     this.scroll_ui.scroll_pinned = following;
                     this.notify_transcript(cx);
+                }
+                if scrolled {
+                    this.note_transcript_user_scroll(cx);
                 }
             });
         });

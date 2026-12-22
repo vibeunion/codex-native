@@ -46,12 +46,15 @@ impl PiDesktopApp {
             .items_center()
             .gap(px(4.))
             .opacity(if always_visible { 1. } else { 0. })
-            .when(!always_visible, |row| {
-                row.group_hover(
-                    SharedString::from(format!("message-hover-{message_id}")),
-                    |s| s.opacity(1.),
-                )
-            })
+            .when(
+                !always_visible && !self.scroll_ui.transcript_scroll_hides_actions.get(),
+                |row| {
+                    row.group_hover(
+                        SharedString::from(format!("message-hover-{message_id}")),
+                        |s| s.opacity(1.),
+                    )
+                },
+            )
             .child(
                 Button::new(format!("copy-{message_id}"))
                     .ghost()

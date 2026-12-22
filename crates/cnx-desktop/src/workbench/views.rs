@@ -429,9 +429,11 @@ impl PiDesktopApp {
                             .gap_2()
                             .child(Icon::new(Glyph::Search).size(px(15.)))
                             .child(
-                                div()
-                                    .flex_1()
-                                    .child(Input::new(&self.overlay_ui.palette_query).h(px(34.))),
+                                div().flex_1().child(
+                                    Input::new(&self.overlay_ui.palette_query)
+                                        .cleanable(true)
+                                        .h(px(34.)),
+                                ),
                             )
                             .child(icon_button("close-palette", "Esc", Glyph::X).on_click(
                                 cx.listener(|this, _, window, cx| {

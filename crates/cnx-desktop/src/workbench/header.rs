@@ -71,6 +71,36 @@ impl PiDesktopApp {
         *self.caches.last_os_window_title.borrow_mut() = target;
     }
 
+    /// Keeps the workbench root as the live focus target on pages that do not render the
+    /// composer (settings, automations, skills, history, activity, PR review). When the focused
+    /// composer input unmounts, GPUI keeps pointing at the stale focus handle and falls back to
+    /// the window root for action dispatch, which drops the `Desktop` key context — every
+    /// `Ctrl+...` shortcut (including Ctrl+N for a new task) silently stops firing. Moving focus
+    /// back to the tracked workbench root restores the key context for those pages.
+    pub(crate) fn keep_workbench_shortcuts_focused(
+        &mut self,
+        window: &mut gpui::Window,
+        cx: &mut Context<Self>,
+    ) {
+        let composer_page = !self.settings_ui.show_settings && self.sidebar.selected_nav == "chat";
+        let page_key = format!(
+            "{}:{}",
+            self.settings_ui.show_settings, self.sidebar.selected_nav
+        );
+        let page_changed = {
+            let mut last = self.caches.last_page_key.borrow_mut();
+            if *last == page_key {
+                false
+            } else {
+                *last = page_key;
+                true
+            }
+        };
+        if page_changed && !composer_page {
+            self.scroll_ui.root_focus.focus(window, cx);
+        }
+    }
+
     pub(crate) fn window_caption_controls(
         &self,
         window: &gpui::Window,

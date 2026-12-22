@@ -459,6 +459,8 @@ impl PiDesktopApp {
             sub_views: ui_state::SubViews::default(),
             scroll_ui: ui_state::ScrollUiState {
                 root_focus: cx.focus_handle(),
+                transcript_scroll_hides_actions: std::cell::Cell::new(false),
+                transcript_scroll_idle_wake: std::cell::Cell::new(false),
                 transcript_focus: cx.focus_handle().tab_stop(true),
                 scroll_pinned: true,
                 scroll_memory: HashMap::new(),

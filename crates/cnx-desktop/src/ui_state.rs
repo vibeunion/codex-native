@@ -239,6 +239,7 @@ pub(crate) struct RenderCaches {
     pub(crate) tabular_filter_cache: TabularFilterCache,
     pub(crate) last_synced_theme: std::cell::Cell<Option<(bool, i32)>>,
     pub(crate) last_os_window_title: std::cell::RefCell<String>,
+    pub(crate) last_page_key: std::cell::RefCell<String>,
     pub(crate) context_usage_cache: ContextUsageCache,
     pub(crate) thread_find_cache: ThreadFindCache,
     pub(crate) thread_outline_cache: ThreadOutlineCache,
@@ -394,6 +395,10 @@ pub(crate) struct ScrollUiState {
     pub(crate) reasoning_roll_wake: std::cell::RefCell<Option<std::time::Instant>>,
     pub(crate) greeting_refresh: std::cell::RefCell<Option<Task<()>>>,
     pub(crate) copy_reset: std::cell::RefCell<Option<Task<()>>>,
+    /// True while the transcript is actively scrolling: message action bars skip their
+    /// hover reveal so buttons stop flashing as rows sweep under the pointer.
+    pub(crate) transcript_scroll_hides_actions: std::cell::Cell<bool>,
+    pub(crate) transcript_scroll_idle_wake: std::cell::Cell<bool>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
