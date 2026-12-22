@@ -43,6 +43,9 @@ pub struct SettingsChromeSnapshot {
     pub expert_mode: bool,
     pub reduced_motion: bool,
     pub settings_error: String,
+    /// True while desktop-state persistence is failing, so the footer never claims auto-save is
+    /// healthy on the same screen as the save-failure banner.
+    pub save_failed: bool,
     pub app_version: &'static str,
 }
 
@@ -114,6 +117,7 @@ impl<H: SettingsPaneHost> TypedSettingsSurface<H> {
         &self,
         shell: &ShellSnapshot,
         app_version: &'static str,
+        save_failed: bool,
         c: &ThemeColors,
     ) -> AnyElement {
         div()
@@ -134,8 +138,19 @@ impl<H: SettingsPaneHost> TypedSettingsSurface<H> {
             .child(
                 div()
                     .text_size(px(11.))
-                    .text_color(rgb(c.accent_green))
-                    .child(shell.tr("自动保存", "Auto-save").to_string()),
+                    .text_color(rgb(if save_failed {
+                        c.workflow_error
+                    } else {
+                        c.accent_green
+                    }))
+                    .child(
+                        if save_failed {
+                            shell.tr("保存失败", "Save failing")
+                        } else {
+                            shell.tr("自动保存", "Auto-save")
+                        }
+                        .to_string(),
+                    ),
             )
             .into_any_element()
     }
@@ -729,7 +744,12 @@ impl<H: SettingsPaneHost> ErasedSettingsSurface for TypedSettingsSurface<H> {
         }
         navigation = navigation.child(nav_items);
         if !compact {
-            navigation = navigation.child(self.render_footer(shell, chrome.app_version, c));
+            navigation = navigation.child(self.render_footer(
+                shell,
+                chrome.app_version,
+                chrome.save_failed,
+                c,
+            ));
         }
 
         let content_inset = if cfg!(target_os = "windows") { 6. } else { 4. };

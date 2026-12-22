@@ -202,10 +202,13 @@ impl PiDesktopApp {
                                 .items_center()
                                 .gap(px(6.))
                                 .min_w_0()
+                                .flex_1()
                                 .child(
                                     div()
                                         .text_size(px(11.))
                                         .truncate()
+                                        .min_w_0()
+                                        .flex_1()
                                         .font_medium()
                                         .child({
                                             let dirty = self.ws_ops.preview_edit_mode
@@ -245,6 +248,7 @@ impl PiDesktopApp {
                         .child(
                             div()
                                 .h_flex()
+                                .flex_shrink_0()
                                 .gap(px(4.))
                                 .child({
                                     let is_pinned = self

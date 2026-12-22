@@ -2322,15 +2322,22 @@ impl PiDesktopApp {
             enabled: true,
             custom_patterns: self.preferences.dlp_custom_patterns.clone(),
         };
+        let is_zh = self.language == Language::Chinese;
         let artifact = match cnx_runtime::skill_crystallizer::crystallize_session_to_skill(
             &self.session,
             custom_name.as_deref(),
             &dlp,
         ) {
             Ok(art) => art,
-            Err(err) => {
-                self.run_error = Some(err.to_string());
-                cx.notify();
+            Err(_err) => {
+                let msg = if is_zh {
+                    "提炼技能失败：当前会话还没有可提炼的内容，请先完成至少一轮对话后重试。"
+                } else {
+                    "Could not crystallize this session yet: finish at least one exchange first, then retry."
+                }
+                .to_string();
+                self.status_message = msg.clone();
+                self.push_toast(crate::toast_stack::ToastKind::Warning, msg, None, cx);
                 return None;
             }
         };
@@ -2364,9 +2371,32 @@ impl PiDesktopApp {
                 Some(saved_path)
             }
             Err(err) => {
-                self.run_error = Some(err.to_string());
-                cx.notify();
+                // Report locally (toast + status) with a localized reason instead of dumping a raw
+                // English path error into the conversation stream.
+                let msg = Self::skill_save_error_notice(&err, is_zh);
+                self.status_message = msg.clone();
+                self.push_toast(crate::toast_stack::ToastKind::Error, msg, None, cx);
                 None
+            }
+        }
+    }
+
+    fn skill_save_error_notice(error: &anyhow::Error, is_zh: bool) -> String {
+        let io_kind = error
+            .chain()
+            .find_map(|cause| cause.downcast_ref::<std::io::Error>().map(|io| io.kind()));
+        match (io_kind, is_zh) {
+            (Some(std::io::ErrorKind::PermissionDenied), true) => {
+                "提炼技能失败：技能目录不可写（权限被拒绝）。请检查目标文件夹权限后重试。".to_string()
+            }
+            (Some(std::io::ErrorKind::PermissionDenied), false) => {
+                "Could not save the skill: permission denied writing the skill folder. Check folder permissions and retry.".to_string()
+            }
+            (_, true) => {
+                "提炼技能失败：无法写入技能目录，请检查目录权限或磁盘空间后重试。".to_string()
+            }
+            (_, false) => {
+                "Could not save the skill: failed to write the skill folder. Check permissions and disk space, then retry.".to_string()
             }
         }
     }

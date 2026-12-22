@@ -1421,6 +1421,34 @@ impl PiDesktopApp {
         };
         (summary, label)
     }
+    /// Called for each user scroll tick of the transcript list. Action bars stop using hover
+    /// reveal while scrolling (so buttons no longer flash as rows pass under the pointer) and
+    /// re-enable it once scrolling has been idle for a moment.
+    pub(crate) fn note_transcript_user_scroll(&mut self, cx: &mut Context<Self>) {
+        if !self.scroll_ui.transcript_scroll_hides_actions.replace(true) {
+            self.notify_transcript(cx);
+        }
+        if self.scroll_ui.transcript_scroll_idle_wake.replace(true) {
+            return;
+        }
+        cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(std::time::Duration::from_millis(280))
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                this.scroll_ui.transcript_scroll_idle_wake.set(false);
+                if this
+                    .scroll_ui
+                    .transcript_scroll_hides_actions
+                    .replace(false)
+                {
+                    this.notify_transcript(cx);
+                }
+            });
+        })
+        .detach();
+    }
+
     pub(super) fn track_message_hover(
         &self,
         id: String,

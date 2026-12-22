@@ -514,6 +514,8 @@ impl cnx_desktop_settings::SettingsPaneHost for PiDesktopApp {
             expert_mode: self.preferences.settings_expert_mode,
             reduced_motion: self.preferences.reduced_motion,
             settings_error: self.settings_ui.settings_error.clone(),
+            save_failed: !self.persistence.storage_error.is_empty()
+                || self.persistence.storage_read_failed,
             app_version: env!("CARGO_PKG_VERSION"),
         }
     }
