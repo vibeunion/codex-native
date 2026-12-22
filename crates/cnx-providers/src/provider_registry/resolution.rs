@@ -1,7 +1,7 @@
-use crate::auth::{AuthProvider, CredentialStore};
+use crate::auth::{AuthProvider, CredentialStore, StoredApiKey};
 
 use super::{
-    AccountProfile, ManagedModel, ModelOrigin, ModelSource, ProviderRegistry,
+    AccountProfile, ChannelSource, ManagedModel, ModelOrigin, ModelSource, ProviderRegistry,
     ResolvedAccountCandidate, ResolvedModelTarget, WireApi,
 };
 
@@ -138,7 +138,7 @@ impl ProviderRegistry {
     pub fn resolve_active_target(
         &self,
         creds: &CredentialStore,
-        env_fallback_key: Option<&str>,
+        env_fallback_key: Option<&StoredApiKey>,
     ) -> Option<ResolvedModelTarget> {
         let active = self.active_model()?;
         self.resolve_target(&active.key, creds, env_fallback_key)
@@ -148,7 +148,7 @@ impl ProviderRegistry {
         &self,
         key_or_model_id: &str,
         creds: &CredentialStore,
-        env_fallback_key: Option<&str>,
+        env_fallback_key: Option<&StoredApiKey>,
     ) -> Option<ResolvedModelTarget> {
         let needle = key_or_model_id.trim();
         let model = self
@@ -181,8 +181,11 @@ impl ProviderRegistry {
                             .map(|k| k.api_key.clone())
                     })
                     .or_else(|| {
+                        // A migrated endpoint and the baked gateway can both be Legacy.
                         env_fallback_key
-                            .map(str::trim)
+                            .filter(|_| channel.source == ChannelSource::Legacy)
+                            .filter(|k| k.matches_api_base(&channel.base_url))
+                            .map(|k| k.api_key.trim())
                             .filter(|s| !s.is_empty())
                             .map(str::to_string)
                     });

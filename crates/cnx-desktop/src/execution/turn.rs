@@ -216,7 +216,7 @@ impl PiDesktopApp {
             tokio::sync::mpsc::unbounded_channel::<cnx_runtime::UserQuestionRequest>();
 
         let creds = CredentialStore::new(CredentialStore::default_path());
-        let env_fallback = (!self.api_key.trim().is_empty()).then_some(self.api_key.as_str());
+        let env_fallback = self.legacy_fallback.as_ref();
         let session_sticky_provider = self
             .session_ref(&session_id)
             .and_then(|s| s.model_provider.as_deref())
@@ -297,9 +297,7 @@ impl PiDesktopApp {
                     provider: resolved.wire_api.as_provider_tag().into(),
                     model: resolved.model_id,
                     api_base: Some(resolved.base_url),
-                    api_key: resolved.bearer_token.or_else(|| {
-                        (!self.api_key.trim().is_empty()).then(|| self.api_key.clone())
-                    }),
+                    api_key: resolved.bearer_token,
                     temperature: 0.2,
                     max_tokens: Some(8192),
                 };
@@ -861,9 +859,7 @@ impl PiDesktopApp {
                             provider: resolved.wire_api.as_provider_tag().into(),
                             model: resolved.model_id,
                             api_base: Some(resolved.base_url),
-                            api_key: resolved.bearer_token.or_else(|| {
-                                (!self.api_key.trim().is_empty()).then(|| self.api_key.clone())
-                            }),
+                            api_key: resolved.bearer_token,
                             temperature: 0.2,
                             max_tokens: Some(8192),
                         };

@@ -348,6 +348,7 @@ impl ProviderRegistry {
         &mut self,
         seed: &BakedProviderSeed,
         creds: &CredentialStore,
+        env_fallback_key: Option<&StoredApiKey>,
     ) -> bool {
         let norm_base = normalize_base_url(&seed.base_url);
         if norm_base.is_empty() {
@@ -406,6 +407,44 @@ impl ProviderRegistry {
         let source = ModelSource::Channel {
             channel_id: channel_id.clone(),
         };
+
+        // Resolve the credential first: a channel that already exists at the
+        // baked base URL without a key (a half-finished manual attempt, or a
+        // leftover from a failed save) must be adopted and enabled, otherwise
+        // `enabled_models()` keeps hiding the seeded model because its source
+        // stays disabled.
+        let mut baked_credential_ready = false;
+        if let Some(api_key) = seed
+            .api_key
+            .as_deref()
+            .map(str::trim)
+            .filter(|k| !k.is_empty())
+        {
+            let has_key = creds
+                .get_channel_key(&channel_id)
+                .ok()
+                .flatten()
+                .is_some_and(|stored| !stored.api_key.trim().is_empty());
+            baked_credential_ready = has_key
+                || creds
+                    .save_channel_key(
+                        &channel_id,
+                        StoredApiKey {
+                            api_key: api_key.to_string(),
+                            api_base: Some(norm_base.clone()),
+                        },
+                    )
+                    .is_ok();
+        }
+        if baked_credential_ready {
+            if let Some(channel) = self.channels.iter_mut().find(|c| c.id == channel_id) {
+                if !channel.enabled {
+                    channel.enabled = true;
+                    changed = true;
+                }
+            }
+        }
+
         if let Some(model_id) = seed
             .model
             .as_deref()
@@ -432,29 +471,49 @@ impl ProviderRegistry {
         }
         self.ensure_active_model_valid();
 
-        if let Some(api_key) = seed
-            .api_key
-            .as_deref()
-            .map(str::trim)
-            .filter(|k| !k.is_empty())
-        {
-            let has_key = creds
-                .get_channel_key(&channel_id)
-                .ok()
-                .flatten()
-                .is_some_and(|stored| !stored.api_key.trim().is_empty());
-            if !has_key {
-                let _ = creds.save_channel_key(
-                    &channel_id,
-                    StoredApiKey {
-                        api_key: api_key.to_string(),
-                        api_base: Some(norm_base),
-                    },
-                );
+        // A selection that resolves without any credential (for example a
+        // channel whose key never got saved) cannot work, while the baked
+        // gateway can. Promote the seeded model instead of leaving the user on
+        // a dead channel. Local endpoints need no key and are left untouched.
+        if baked_credential_ready && !is_local_endpoint(&norm_base) {
+            if let Some(model_id) = seed
+                .model
+                .as_deref()
+                .map(str::trim)
+                .filter(|m| !m.is_empty())
+            {
+                let active_lacks_credential = self
+                    .resolve_active_target(creds, env_fallback_key)
+                    .is_none_or(|target| {
+                        target.bearer_token.is_none() && !is_local_endpoint(&target.base_url)
+                    });
+                let baked_key = model_key_for(&source, model_id);
+                if active_lacks_credential
+                    && self.models.iter().any(|m| m.key == baked_key && m.enabled)
+                    && self.active_model_key.as_deref() != Some(baked_key.as_str())
+                {
+                    self.active_model_key = Some(baked_key);
+                    changed = true;
+                }
             }
         }
 
         changed
+    }
+}
+
+fn is_local_endpoint(base_url: &str) -> bool {
+    let Ok(url) = url::Url::parse(base_url) else {
+        return false;
+    };
+    match url.host() {
+        Some(url::Host::Domain(host)) => {
+            let host = host.trim_end_matches('.').to_ascii_lowercase();
+            host == "localhost" || host.ends_with(".localhost")
+        }
+        Some(url::Host::Ipv4(ip)) => ip.is_loopback() || ip.is_unspecified(),
+        Some(url::Host::Ipv6(ip)) => ip.is_loopback() || ip.is_unspecified(),
+        None => false,
     }
 }
 

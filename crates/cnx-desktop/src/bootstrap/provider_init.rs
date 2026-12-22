@@ -6,6 +6,7 @@ pub(super) struct BootstrappedProviderState {
     pub(super) model_identifier: String,
     pub(super) api_base: String,
     pub(super) api_key: String,
+    pub(super) legacy_fallback: Option<cnx_runtime::auth::StoredApiKey>,
     pub(super) need_codex_import_probe: bool,
 }
 
@@ -13,30 +14,34 @@ pub(super) fn bootstrap_provider_state(
     preferences: &desktop_state::Preferences,
     runtime_key: Option<String>,
 ) -> BootstrappedProviderState {
-    let baked_provider_base = cnx_runtime::AppIdentity::default_provider_base_url();
+    let baked_provider_base = cnx_runtime::AppIdentity::default_provider_base_url()
+        .as_deref()
+        .map(cnx_runtime::provider_registry::normalize_base_url)
+        .filter(|s| !s.is_empty());
     let user_explicit_api_base = std::env::var("OPENAI_BASE_URL")
         .ok()
         .or_else(|| preferences.api_base.clone())
         .map(|s| cnx_runtime::provider_registry::normalize_base_url(&s))
         .filter(|s| !s.is_empty());
-    let explicit_api_base = user_explicit_api_base.clone().or_else(|| {
-        baked_provider_base
-            .as_deref()
-            .map(cnx_runtime::provider_registry::normalize_base_url)
-            .filter(|s| !s.is_empty())
+    let configured_key = runtime_key.unwrap_or_else(|| {
+        preferences.startup_api_key(
+            std::env::var("SENSENOVA_API_KEY")
+                .or_else(|_| std::env::var("OPENAI_API_KEY"))
+                .ok(),
+        )
     });
-    let initial_api_base = explicit_api_base
-        .clone()
-        .unwrap_or_else(|| "https://token.sensenova.cn/v1".into());
-    let has_runtime_key = runtime_key.as_deref().is_some_and(|s| !s.trim().is_empty());
-    let baked_provider_key = cnx_runtime::AppIdentity::default_provider_api_key();
-    let user_has_env_api_key = has_runtime_key
-        || std::env::var("SENSENOVA_API_KEY")
-            .ok()
-            .is_some_and(|s| !s.trim().is_empty())
-        || std::env::var("OPENAI_API_KEY")
-            .ok()
-            .is_some_and(|s| !s.trim().is_empty());
+    let user_has_env_api_key = !configured_key.trim().is_empty();
+    // A key without an explicit endpoint belongs to the legacy default used
+    // by migrate_from_legacy, never to a different OEM gateway.
+    let initial_api_base = user_explicit_api_base
+        .as_deref()
+        .or(baked_provider_base
+            .as_deref()
+            .filter(|_| !user_has_env_api_key))
+        .unwrap_or("https://token.sensenova.cn/v1")
+        .to_owned();
+    let baked_provider_key =
+        cnx_runtime::AppIdentity::default_provider_api_key().filter(|key| !key.trim().is_empty());
     let credential_store = CredentialStore::new(CredentialStore::default_path());
     let oauth_token = preferences
         .auth_provider
@@ -58,30 +63,24 @@ pub(super) fn bootstrap_provider_state(
     } else {
         None
     };
-    let initial_api_key = runtime_key.unwrap_or_else(|| {
-        let configured = preferences.startup_api_key(
-            std::env::var("SENSENOVA_API_KEY")
-                .or_else(|_| std::env::var("OPENAI_API_KEY"))
-                .ok(),
-        );
-        if !configured.trim().is_empty() {
-            configured
-        } else if let Some(baked) = baked_provider_key
-            .clone()
-            .filter(|key| !key.trim().is_empty())
-            .filter(|_| {
-                baked_provider_base.as_deref().is_none_or(|base| {
-                    cnx_runtime::provider_registry::normalize_base_url(base) == initial_api_base
-                })
-            })
-        {
-            baked
-        } else if let Some(stored) = stored_api_key.filter(|key| !key.trim().is_empty()) {
-            stored
-        } else {
-            oauth_token.unwrap_or_default()
-        }
-    });
+    let legacy_fallback = user_has_env_api_key
+        .then_some(configured_key)
+        .or_else(|| {
+            baked_provider_key
+                .as_ref()
+                .filter(|_| baked_provider_base.as_ref() == Some(&initial_api_base))
+                .cloned()
+        })
+        .map(|api_key| cnx_runtime::auth::StoredApiKey {
+            api_key,
+            api_base: Some(initial_api_base.clone()),
+        });
+    let initial_api_key = legacy_fallback
+        .as_ref()
+        .map(|key| key.api_key.clone())
+        .or_else(|| stored_api_key.filter(|key| !key.trim().is_empty()))
+        .or(oauth_token)
+        .unwrap_or_default();
     let mut model_identifier = preferences.model.clone();
     let default_model_from_prefs = cnx_app::DEFAULT_MODELS[0].1;
     if let Some(baked_model) =
@@ -120,13 +119,11 @@ pub(super) fn bootstrap_provider_state(
         }
     } else {
         let channel_keys = credential_store.load_channel_keys().unwrap_or_default();
-        let baked_is_sensenova = baked_provider_base.as_deref().is_some_and(|base| {
-            cnx_runtime::provider_registry::normalize_base_url(base)
-                == "https://token.sensenova.cn/v1"
-        }) && baked_provider_key
-            .as_deref()
-            .is_some_and(|k| !k.trim().is_empty());
-        let has_legacy_sensenova_key = user_has_env_api_key
+        let baked_is_sensenova = baked_provider_base.as_deref()
+            == Some("https://token.sensenova.cn/v1")
+            && baked_provider_key.is_some();
+        let has_legacy_sensenova_key = (user_has_env_api_key
+            && api_base == "https://token.sensenova.cn/v1")
             || baked_is_sensenova
             || credential_store
                 .load_api_key()
@@ -149,25 +146,26 @@ pub(super) fn bootstrap_provider_state(
     // ones that already own a provider registry (upgrades, manual channels).
     let baked_seed = cnx_runtime::provider_registry::BakedProviderSeed {
         name: cnx_runtime::AppIdentity::default_provider_name().unwrap_or_default(),
-        base_url: baked_provider_base.clone().unwrap_or_default(),
+        base_url: baked_provider_base.unwrap_or_default(),
         wire_api: cnx_runtime::provider_registry::WireApi::from_codex_wire_api(Some(
             &cnx_runtime::AppIdentity::default_provider_wire_api(),
         )),
         model: cnx_runtime::AppIdentity::default_provider_model(),
-        api_key: baked_provider_key.clone(),
+        api_key: baked_provider_key,
     };
-    if provider_registry.ensure_baked_provider_channel(&baked_seed, &credential_store) {
+    if provider_registry.ensure_baked_provider_channel(
+        &baked_seed,
+        &credential_store,
+        legacy_fallback.as_ref(),
+    ) {
         let _ = provider_registry_store.save(&provider_registry);
     }
-    if let Some(target) = provider_registry.resolve_active_target(
-        &credential_store,
-        (!api_key.trim().is_empty()).then_some(api_key.as_str()),
-    ) {
+    if let Some(target) =
+        provider_registry.resolve_active_target(&credential_store, legacy_fallback.as_ref())
+    {
         model_identifier = target.model_id;
         api_base = target.base_url;
-        if let Some(token) = target.bearer_token.filter(|tok| !tok.trim().is_empty()) {
-            api_key = token;
-        }
+        api_key = target.bearer_token.unwrap_or_default();
     }
     let need_codex_import_probe = api_key.trim().is_empty()
         && provider_registry.accounts.is_empty()
@@ -179,6 +177,7 @@ pub(super) fn bootstrap_provider_state(
         model_identifier,
         api_base,
         api_key,
+        legacy_fallback,
         need_codex_import_probe,
     }
 }

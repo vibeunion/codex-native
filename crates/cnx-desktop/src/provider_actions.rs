@@ -39,7 +39,7 @@ impl PiDesktopApp {
         cx: &mut Context<Self>,
     ) {
         let creds = CredentialStore::new(CredentialStore::default_path());
-        let env_fallback = (!self.api_key.trim().is_empty()).then_some(self.api_key.as_str());
+        let env_fallback = self.legacy_fallback.as_ref();
         if let Some(target) = self
             .provider_ui
             .provider_registry
@@ -49,9 +49,7 @@ impl PiDesktopApp {
             self.preferences.model = target.model_id.clone();
             self.api_base = target.base_url.clone();
             self.preferences.api_base = Some(target.base_url.clone());
-            if let Some(token) = target.bearer_token.filter(|t| !t.trim().is_empty()) {
-                self.api_key = token;
-            }
+            self.api_key = target.bearer_token.unwrap_or_default();
             self.settings_ui
                 .settings_base_input
                 .update(cx, |input, cx| {
@@ -1814,7 +1812,7 @@ impl PiDesktopApp {
             self.commit_selected_channel_inline(window, cx);
         }
         let creds = CredentialStore::new(CredentialStore::default_path());
-        let env_fallback = (!self.api_key.trim().is_empty()).then_some(self.api_key.as_str());
+        let env_fallback = self.legacy_fallback.as_ref();
         let Some(target) =
             self.provider_ui
                 .provider_registry

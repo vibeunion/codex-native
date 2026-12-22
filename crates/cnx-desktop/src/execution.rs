@@ -361,7 +361,7 @@ impl PiDesktopApp {
             return None;
         }
         let creds = CredentialStore::new(CredentialStore::default_path());
-        let env_fallback = (!self.api_key.trim().is_empty()).then_some(self.api_key.as_str());
+        let env_fallback = self.legacy_fallback.as_ref();
         let resolved =
             self.provider_ui
                 .provider_registry
@@ -374,9 +374,7 @@ impl PiDesktopApp {
             provider: resolved.wire_api.as_provider_tag().into(),
             model: resolved.model_id,
             api_base: Some(resolved.base_url),
-            api_key: resolved
-                .bearer_token
-                .or_else(|| (!self.api_key.trim().is_empty()).then(|| self.api_key.clone())),
+            api_key: resolved.bearer_token,
             temperature: 0.2,
             max_tokens: Some(8192),
         };
@@ -385,7 +383,7 @@ impl PiDesktopApp {
 
     pub fn resolve_basic_model_config(&self) -> Option<(ModelConfig, Vec<(String, String)>)> {
         let creds = CredentialStore::new(CredentialStore::default_path());
-        let env_fallback = (!self.api_key.trim().is_empty()).then_some(self.api_key.as_str());
+        let env_fallback = self.legacy_fallback.as_ref();
         let preferred_model = self.effective_model_id();
         let has_override = self
             .session
@@ -427,9 +425,7 @@ impl PiDesktopApp {
                 provider: resolved.wire_api.as_provider_tag().into(),
                 model: resolved.model_id,
                 api_base: Some(resolved.base_url),
-                api_key: resolved
-                    .bearer_token
-                    .or_else(|| (!self.api_key.trim().is_empty()).then(|| self.api_key.clone())),
+                api_key: resolved.bearer_token,
                 temperature: 0.2,
                 max_tokens: Some(8192),
             };

@@ -172,6 +172,7 @@ impl PiDesktopApp {
             model_identifier,
             api_base,
             api_key,
+            legacy_fallback,
             need_codex_import_probe,
         } = provider_init::bootstrap_provider_state(&preferences, runtime_key);
         let agent = Arc::new(PiAgent::new(workspace_dir.clone(), ModelConfig::default()));
@@ -438,6 +439,7 @@ impl PiDesktopApp {
             preferences,
             api_base,
             api_key,
+            legacy_fallback,
             model_identifier,
             provider_ui,
             status_message: String::new(),
