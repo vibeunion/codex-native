@@ -117,11 +117,12 @@ impl PiDesktopApp {
                 self.persistence.pending_failed_save = Some(snapshot);
                 self.push_toast(
                     crate::toast_stack::ToastKind::Error,
-                    format!(
-                        "{}: {error}",
-                        self.tr("保存重试仍失败", "Retry save failed")
-                    ),
-                    None,
+                    self.tr(
+                        "保存重试仍失败：设置未保存，不影响当前对话",
+                        "Retry save still failed: settings were not saved; your chat is unaffected",
+                    )
+                    .to_string(),
+                    Some(error),
                     cx,
                 );
             }

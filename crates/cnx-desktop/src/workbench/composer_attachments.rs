@@ -10,20 +10,44 @@ fn format_attachment_size(bytes: usize) -> String {
     }
 }
 
-fn wrap_composer_suggestion_overlay(id: &'static str, panel: gpui::Stateful<Div>) -> Div {
+fn wrap_composer_suggestion_overlay(
+    id: &'static str,
+    panel: gpui::Stateful<Div>,
+    cx: &mut Context<PiDesktopApp>,
+) -> Div {
     div().w_full().h(px(0.)).relative().child(
         gpui::deferred(
             gpui::anchored()
                 .anchor(Anchor::BottomLeft)
                 .snap_to_window_with_margin(px(12.))
                 .offset(point(px(0.), px(-6.)))
-                .child(panel.id(id).w(px(468.)).max_h(px(268.)).overflow_y_scroll()),
+                .child(
+                    panel
+                        .id(id)
+                        .w(px(468.))
+                        .max_h(px(268.))
+                        .overflow_y_scroll()
+                        .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
+                            if this.aux_ui.composer_popup_hovered != *hovered {
+                                this.aux_ui.composer_popup_hovered = *hovered;
+                                this.sync_composer_pointer_dismissal();
+                                cx.notify();
+                            }
+                        })),
+                ),
         )
         .with_priority(4),
     )
 }
 
 impl PiDesktopApp {
+    /// Recomputes suggestion dismissal from the pointer being inside the
+    /// composer shell or its suggestion popup (#423).
+    pub(super) fn sync_composer_pointer_dismissal(&mut self) {
+        let inside = self.aux_ui.composer_shell_hovered || self.aux_ui.composer_popup_hovered;
+        self.aux_ui.composer_suggestions_dismissed = !inside;
+    }
+
     pub(super) fn append_composer_suggestions_and_header(
         &self,
         col: Div,
@@ -246,6 +270,7 @@ impl PiDesktopApp {
                                     }))
                             },
                         )),
+                    cx,
                 ))
             },
         )
@@ -326,6 +351,7 @@ impl PiDesktopApp {
                                     this.attach_draft_skill_inline(skill_id.clone(), cx);
                                 }))
                         })),
+                    cx,
                 ))
             },
         )
@@ -529,6 +555,7 @@ impl PiDesktopApp {
                                     }))
                             },
                         )),
+                    cx,
                 ))
             },
         )

@@ -1193,7 +1193,9 @@ impl PiDesktopApp {
             _ => None,
         };
         let is_secondary_active = secondary_label.is_some();
-        let trigger_text = secondary_label.unwrap_or_else(|| self.tr("更多", "More"));
+        // Always keep the dropdown trigger labeled "More" so the current panel
+        // name does not look like a standalone search button (#424).
+        let trigger_text = self.tr("更多", "More");
 
         let problems_lbl = self.tr("问题", "Problems").to_string();
         let logs_lbl = self.tr("诊断日志", "Logs").to_string();

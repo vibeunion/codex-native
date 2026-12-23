@@ -14,7 +14,7 @@ impl PiDesktopApp {
         let mut stack = div()
             .id("floating-toast-stack")
             .absolute()
-            .bottom(px(20.))
+            .top(px(56.))
             .right(px(20.))
             .w(px(336.))
             .v_flex()
@@ -22,6 +22,8 @@ impl PiDesktopApp {
 
         for entry in entries {
             let toast_id = entry.id;
+            let detail = entry.detail.clone();
+            let detail_open = self.overlay_ui.toast_expanded_ids.contains(&toast_id);
             let (glyph, icon_hex) = match entry.kind {
                 ToastKind::Success => (Glyph::CircleCheck, colors.accent_green),
                 ToastKind::Info => (Glyph::Info, colors.link),
@@ -69,14 +71,37 @@ impl PiDesktopApp {
                                 .text_color(rgb(colors.text_primary))
                                 .child(entry.title),
                         )
-                        .when_some(entry.detail, |col, detail| {
+                        .when_some(detail, |col, detail| {
                             col.child(
                                 div()
-                                    .text_size(self.ui_text(11.5))
-                                    .line_height(px(16.))
-                                    .text_color(rgba(colors.muted_foreground))
-                                    .child(detail),
+                                    .id(SharedString::from(format!(
+                                        "floating-toast-detail-toggle-{toast_id}"
+                                    )))
+                                    .cursor_pointer()
+                                    .text_size(self.ui_text(11.))
+                                    .text_color(rgb(colors.link))
+                                    .hover(|s| s.underline())
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        if !this.overlay_ui.toast_expanded_ids.remove(&toast_id) {
+                                            this.overlay_ui.toast_expanded_ids.insert(toast_id);
+                                        }
+                                        cx.notify();
+                                    }))
+                                    .child(if detail_open {
+                                        self.tr("收起详情", "Hide details")
+                                    } else {
+                                        self.tr("详情", "Details")
+                                    }),
                             )
+                            .when(detail_open, |col| {
+                                col.child(
+                                    div()
+                                        .text_size(self.ui_text(11.5))
+                                        .line_height(px(16.))
+                                        .text_color(rgba(colors.muted_foreground))
+                                        .child(detail),
+                                )
+                            })
                         }),
                 )
                 .child(

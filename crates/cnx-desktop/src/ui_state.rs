@@ -633,6 +633,7 @@ pub(crate) struct OverlayUiState {
     pub(crate) active_pinned_tab_id: Option<String>,
     pub(crate) focused_island_index: u8,
     pub(crate) toast_stack: crate::toast_stack::ToastStack,
+    pub(crate) toast_expanded_ids: HashSet<u64>,
     pub(crate) toast_expiry_task: Option<Task<()>>,
     pub(crate) admission_popover_open: bool,
     pub(crate) read_admission_digests: HashSet<String>,
