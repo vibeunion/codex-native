@@ -7,6 +7,10 @@ const MAX_DIRECTORY_ATTACHMENT_FILES: usize = 64;
 const MAX_DIRECTORY_ATTACHMENT_DEPTH: usize = 16;
 const IGNORED_DIRECTORY_NAMES: &[&str] = &[".git", ".hg", ".svn", "node_modules", "target"];
 const IGNORED_ATTACHMENT_FILE_NAMES: &[&str] = &[".DS_Store", "Thumbs.db"];
+const VIDEO_EXTENSIONS: &[&str] = &[
+    "mp4", "mov", "avi", "mkv", "webm", "wmv", "flv", "m4v", "3gp", "mpeg", "mpg", "ts", "rmvb",
+    "rm", "mts", "m2ts", "vob", "ogv",
+];
 
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum ClassifiedAttachment {
@@ -27,6 +31,21 @@ pub(crate) struct AttachmentBatch {
     pub(crate) skipped_folder_entries: usize,
     pub(crate) skipped_oversized_images: usize,
     pub(crate) skipped_unsupported: usize,
+    pub(crate) skipped_video_files: usize,
+}
+
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub(crate) struct AttachmentDropPreview {
+    pub(crate) supported: usize,
+    pub(crate) videos: usize,
+    pub(crate) unsupported: usize,
+    pub(crate) oversized_images: usize,
+}
+
+impl AttachmentDropPreview {
+    pub(crate) fn is_acceptable(&self) -> bool {
+        self.supported > 0
+    }
 }
 
 pub(crate) fn try_wrap_selection_with_pasted_url(
@@ -118,6 +137,10 @@ fn classify_file_entry(
             ));
             return;
         }
+    }
+    if VIDEO_EXTENSIONS.contains(&ext.as_str()) {
+        batch.skipped_video_files += 1;
+        return;
     }
     let extracted_office = if cnx_runtime::is_supported_office_document_path(path) {
         cnx_runtime::extract_office_document_text(path, MAX_EXTERNAL_TEXT_CHARS)
@@ -274,14 +297,140 @@ pub(crate) fn classify_attachment_paths(
     batch
 }
 
+pub(crate) fn preview_attachment_drop(
+    ws: &std::path::Path,
+    paths: &[PathBuf],
+) -> AttachmentDropPreview {
+    let canonical_ws = fs::canonicalize(ws).ok();
+    let mut preview = AttachmentDropPreview::default();
+    for path in paths {
+        let Ok(meta) = fs::metadata(path) else {
+            preview.unsupported += 1;
+            continue;
+        };
+        if meta.is_dir() {
+            preview.supported += 1;
+            continue;
+        }
+        if !meta.is_file() {
+            preview.unsupported += 1;
+            continue;
+        }
+        let ext = path
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(|e| e.to_ascii_lowercase())
+            .unwrap_or_default();
+        if matches!(
+            ext.as_str(),
+            "png" | "jpg" | "jpeg" | "webp" | "gif" | "bmp" | "tiff" | "tif"
+        ) {
+            if meta.len() > MAX_IMAGE_ATTACHMENT_BYTES {
+                preview.oversized_images += 1;
+            } else {
+                preview.supported += 1;
+            }
+            continue;
+        }
+        if let (Some(ws_root), Ok(canon)) = (canonical_ws.as_ref(), fs::canonicalize(path)) {
+            if canon.strip_prefix(ws_root).is_ok() {
+                preview.supported += 1;
+                continue;
+            }
+        }
+        if VIDEO_EXTENSIONS.contains(&ext.as_str()) {
+            preview.videos += 1;
+            continue;
+        }
+        if cnx_runtime::is_supported_office_document_path(path) {
+            preview.supported += 1;
+            continue;
+        }
+        let mut buf = [0u8; 4096];
+        let readable_text = fs::File::open(path)
+            .ok()
+            .and_then(|mut file| {
+                use std::io::Read;
+                file.read(&mut buf).ok()
+            })
+            .is_some_and(|n| {
+                n > 0
+                    && !buf[..n].contains(&0)
+                    && !String::from_utf8_lossy(&buf[..n]).trim().is_empty()
+            });
+        if readable_text {
+            preview.supported += 1;
+        } else {
+            preview.unsupported += 1;
+        }
+    }
+    preview
+}
+
+pub(crate) fn format_drop_preview_feedback(
+    preview: &AttachmentDropPreview,
+    is_zh: bool,
+) -> Option<(bool, String)> {
+    let total = preview.supported + preview.videos + preview.unsupported + preview.oversized_images;
+    if total == 0 {
+        return None;
+    }
+    let acceptable = preview.is_acceptable();
+    let has_skipped = preview.videos + preview.unsupported + preview.oversized_images > 0;
+    let msg = if acceptable {
+        if !has_skipped {
+            if is_zh {
+                "松手添加附件".to_string()
+            } else {
+                "Release to attach".to_string()
+            }
+        } else if preview.videos > 0 && preview.unsupported == 0 && preview.oversized_images == 0 {
+            if is_zh {
+                "松手后添加支持的附件；暂不支持视频文件，视频会被跳过".to_string()
+            } else {
+                "Release to attach supported files; video files are not supported yet and will be skipped".to_string()
+            }
+        } else if is_zh {
+            "松手后添加支持的附件；暂不支持的文件会被跳过".to_string()
+        } else {
+            "Release to attach supported files; unsupported files will be skipped".to_string()
+        }
+    } else if preview.videos > 0 && preview.unsupported == 0 && preview.oversized_images == 0 {
+        if is_zh {
+            "暂不支持视频文件，松手后不会添加".to_string()
+        } else {
+            "Video files are not supported yet; releasing will not attach them".to_string()
+        }
+    } else if preview.videos > 0 {
+        if is_zh {
+            "暂不支持视频文件及该类型文件，松手后不会添加".to_string()
+        } else {
+            "Video files and these file types are not supported yet; releasing will not attach them"
+                .to_string()
+        }
+    } else if preview.oversized_images > 0 && preview.unsupported == 0 {
+        if is_zh {
+            "图片超过 20 MB 限制，松手后不会添加".to_string()
+        } else {
+            "Images exceed the 20 MB limit; releasing will not attach them".to_string()
+        }
+    } else if is_zh {
+        "暂不支持这些文件类型，松手后不会添加".to_string()
+    } else {
+        "These file types are not supported yet; releasing will not add them".to_string()
+    };
+    Some((acceptable, msg))
+}
+
 pub(crate) fn format_attachment_feedback(
     attached: usize,
     skipped_folder_entries: usize,
     skipped_oversized: usize,
     skipped_unsupported: usize,
+    skipped_video_files: usize,
     is_zh: bool,
 ) -> Option<String> {
-    if skipped_folder_entries + skipped_oversized + skipped_unsupported == 0 {
+    if skipped_folder_entries + skipped_oversized + skipped_unsupported + skipped_video_files == 0 {
         return None;
     }
     let mut reasons = Vec::new();
@@ -303,12 +452,19 @@ pub(crate) fn format_attachment_feedback(
             format!("{skipped_oversized} image(s) exceeded the 20 MB limit")
         });
     }
+    if skipped_video_files > 0 {
+        reasons.push(if is_zh {
+            format!("视频文件暂不支持（{skipped_video_files} 个）")
+        } else {
+            format!("{skipped_video_files} video file(s) are not supported yet")
+        });
+    }
     if skipped_unsupported > 0 {
         reasons.push(if is_zh {
-            format!("{skipped_unsupported} 个不支持的二进制或空文件（支持图片、PDF/DOCX/XLSX/PPTX 及文本/代码文件）")
+            format!("{skipped_unsupported} 个不支持的文件类型或空文件（支持图片、PDF/DOCX/XLSX/PPTX 及文本/代码文件）")
         } else {
             format!(
-                "{skipped_unsupported} unsupported binary or empty file(s) (images, PDF/DOCX/XLSX/PPTX, and text/code files are supported)"
+                "{skipped_unsupported} unsupported file type(s) or empty file(s) (images, PDF/DOCX/XLSX/PPTX, and text/code files are supported)"
             )
         });
     }
@@ -1444,6 +1600,27 @@ impl PiDesktopApp {
         .detach();
     }
 
+    pub(crate) fn update_composer_drop_preview(
+        &mut self,
+        paths: &[PathBuf],
+        cx: &mut Context<Self>,
+    ) {
+        let key = paths
+            .iter()
+            .map(|p| p.to_string_lossy())
+            .collect::<Vec<_>>()
+            .join("\n");
+        if self.aux_ui.composer_drop_preview_key == key {
+            return;
+        }
+        let ws = self.active_workspace_dir();
+        let preview = preview_attachment_drop(&ws, paths);
+        let is_zh = self.language == Language::Chinese;
+        self.aux_ui.composer_drop_preview = format_drop_preview_feedback(&preview, is_zh);
+        self.aux_ui.composer_drop_preview_key = key;
+        cx.notify();
+    }
+
     pub(crate) fn attach_external_paths(
         &mut self,
         paths: &[PathBuf],
@@ -1493,6 +1670,7 @@ impl PiDesktopApp {
                     batch.skipped_folder_entries,
                     batch.skipped_oversized_images,
                     batch.skipped_unsupported,
+                    batch.skipped_video_files,
                     is_zh,
                 ) {
                     this.status_message = feedback.clone();
@@ -4438,8 +4616,9 @@ fn this_notify_composer_and_root(app: &mut PiDesktopApp, cx: &mut Context<PiDesk
 #[cfg(test)]
 mod attachment_tests {
     use super::{
-        classify_attachment_paths, format_attachment_feedback, fs,
-        try_wrap_selection_with_pasted_url, ClassifiedAttachment, MAX_IMAGE_ATTACHMENT_BYTES,
+        classify_attachment_paths, format_attachment_feedback, format_drop_preview_feedback, fs,
+        preview_attachment_drop, try_wrap_selection_with_pasted_url, ClassifiedAttachment,
+        MAX_IMAGE_ATTACHMENT_BYTES,
     };
 
     #[test]
@@ -4569,19 +4748,51 @@ mod attachment_tests {
     }
 
     #[test]
-    fn format_attachment_feedback_silent_when_clean_and_explains_skips() {
-        assert_eq!(format_attachment_feedback(3, 0, 0, 0, true), None);
-        assert_eq!(format_attachment_feedback(0, 0, 0, 0, false), None);
+    fn classify_and_preview_external_video_as_unsupported_video() {
+        let ws = tempfile::tempdir().expect("ws tempdir");
+        let ext = tempfile::tempdir().expect("ext tempdir");
+        let video = ext.path().join("clip.mp4");
+        fs::write(&video, b"\x00\x00\x00\x18ftypmp42").expect("write video");
+        let txt = ext.path().join("notes.txt");
+        fs::write(&txt, "hello").expect("write text");
 
-        let partial = format_attachment_feedback(2, 1, 1, 1, true).expect("partial notice");
+        let batch = classify_attachment_paths(ws.path(), std::slice::from_ref(&video));
+        assert_eq!(batch.skipped_video_files, 1);
+        assert_eq!(batch.skipped_unsupported, 0);
+        assert!(batch.items.is_empty());
+
+        let preview = preview_attachment_drop(ws.path(), std::slice::from_ref(&video));
+        assert!(!preview.is_acceptable());
+        let (acceptable, msg) = format_drop_preview_feedback(&preview, true).expect("video hint");
+        assert!(!acceptable);
+        assert!(msg.contains("暂不支持视频文件"));
+
+        let mixed = preview_attachment_drop(ws.path(), &[video, txt]);
+        assert!(mixed.is_acceptable());
+        let (acceptable, msg) = format_drop_preview_feedback(&mixed, true).expect("mixed hint");
+        assert!(acceptable);
+        assert!(msg.contains("视频文件"));
+
+        let feedback = format_attachment_feedback(0, 0, 0, 0, 1, true).expect("video notice");
+        assert!(feedback.contains("视频文件暂不支持（1 个）"));
+        assert!(!feedback.contains("二进制或空文件"));
+    }
+
+    #[test]
+    fn format_attachment_feedback_silent_when_clean_and_explains_skips() {
+        assert_eq!(format_attachment_feedback(3, 0, 0, 0, 0, true), None);
+        assert_eq!(format_attachment_feedback(0, 0, 0, 0, 0, false), None);
+
+        let partial = format_attachment_feedback(2, 1, 1, 1, 1, true).expect("partial notice");
         assert!(partial.contains("已添加 2 个附件"));
         assert!(partial.contains("1 个文件夹条目"));
         assert!(partial.contains("1 张图片超过 20 MB"));
-        assert!(partial.contains("1 个不支持的二进制或空文件"));
+        assert!(partial.contains("视频文件暂不支持（1 个）"));
+        assert!(partial.contains("1 个不支持的文件类型或空文件"));
 
-        let none_added = format_attachment_feedback(0, 0, 0, 2, false).expect("skip notice");
+        let none_added = format_attachment_feedback(0, 0, 0, 2, 0, false).expect("skip notice");
         assert!(none_added.starts_with("No attachments added:"));
-        assert!(none_added.contains("2 unsupported binary or empty file(s)"));
+        assert!(none_added.contains("2 unsupported file type(s) or empty file(s)"));
     }
 
     fn build_test_stored_zip(entries: &[(&str, &[u8])]) -> Vec<u8> {
