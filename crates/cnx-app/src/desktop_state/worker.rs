@@ -221,11 +221,22 @@ impl SaveWorker {
                         || !merged_removed.is_empty()
                     {
                         let outcome = {
-                            let locked = store.lock().unwrap_or_else(|e| e.into_inner());
-                            if let Some(meta) = latest_meta.as_ref() {
-                                locked.save_delta_ops(meta, &merged_dirty, &merged_removed)
-                            } else {
-                                locked.save_session_ops_only(&merged_dirty, &merged_removed)
+                            let mut locked = store.lock().unwrap_or_else(|e| e.into_inner());
+                            let run_save = |s: &Store| {
+                                if let Some(meta) = latest_meta.as_ref() {
+                                    s.save_delta_ops(meta, &merged_dirty, &merged_removed)
+                                } else {
+                                    s.save_session_ops_only(&merged_dirty, &merged_removed)
+                                }
+                            };
+                            match run_save(&locked) {
+                                Ok(()) => Ok(()),
+                                Err(err)
+                                    if locked.try_migrate_to_fallback_on_permission_error(&err) =>
+                                {
+                                    run_save(&locked)
+                                }
+                                Err(err) => Err(err),
                             }
                         }
                         .map_err(|e| format!("{e:#}"));
@@ -498,5 +509,76 @@ mod tests {
             .expect("session history must still reach SQLite when metadata save fails");
         assert_eq!(loaded.messages.len(), 1);
         assert_eq!(loaded.messages[0].content, "do not lose me");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn save_worker_migrates_to_fallback_on_runtime_permission_denied_and_reopens_newer_fallback() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempdir().unwrap();
+        let primary_root = dir.path().join("primary");
+        let fallback_root = dir.path().join("fallback");
+        let ws = dir.path().join("repo-runtime-fallback");
+        std::fs::create_dir_all(&primary_root).unwrap();
+
+        let store = Arc::new(Mutex::new(Store::for_workspace_with_fallback(
+            &primary_root,
+            Some(&fallback_root),
+            &ws,
+        )));
+        assert!(store.lock().unwrap().path().starts_with(&primary_root));
+
+        let mut session = Session::new("s-runtime-fb", "Runtime Fallback");
+        session.messages.push(Message::user("first turn"));
+        let session_id = session.id.clone();
+
+        let mut meta = SavedDesktopMeta {
+            active_id: session_id.clone(),
+            ..SavedDesktopMeta::default()
+        };
+        meta.session_files
+            .insert(session_id.clone(), Store::session_filename(&session_id));
+
+        let worker = SaveWorker::spawn(Arc::clone(&store));
+        let mut init_ops = HashMap::new();
+        init_ops.insert(session_id.clone(), SessionSaveOp::Full(session.clone()));
+        worker
+            .save_delta_ops_sync(meta.clone(), init_ops, HashSet::new())
+            .expect("initial save to primary should succeed");
+
+        let primary_sessions_dir = store.lock().unwrap().sessions_dir();
+        std::fs::set_permissions(
+            &primary_sessions_dir,
+            std::fs::Permissions::from_mode(0o555),
+        )
+        .unwrap();
+
+        session
+            .messages
+            .push(Message::assistant("saved after fallback"));
+        let mut next_ops = HashMap::new();
+        next_ops.insert(session_id.clone(), SessionSaveOp::Full(session));
+        let res = worker.save_delta_ops_sync(meta, next_ops, HashSet::new());
+
+        // Restore permissions before assertions so tempdir cleanup always succeeds.
+        std::fs::set_permissions(
+            &primary_sessions_dir,
+            std::fs::Permissions::from_mode(0o755),
+        )
+        .unwrap();
+
+        res.expect("runtime PermissionDenied should migrate to fallback and succeed");
+        assert!(store.lock().unwrap().path().starts_with(&fallback_root));
+
+        // Reopening the workspace should continue using the newer fallback store.
+        let reopened = Store::for_workspace_with_fallback(&primary_root, Some(&fallback_root), &ws);
+        assert!(reopened.path().starts_with(&fallback_root));
+        let loaded = reopened
+            .load_session(&session_id)
+            .unwrap()
+            .expect("migrated session must be readable on reopen");
+        assert_eq!(loaded.messages.len(), 2);
+        assert_eq!(loaded.messages[1].content, "saved after fallback");
     }
 }

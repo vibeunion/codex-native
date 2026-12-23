@@ -60,7 +60,7 @@ pub fn resolve_managed_data_dir(
     }
     home_dir
         .filter(|path| !path.as_os_str().is_empty())
-        .map(|home| home.join(".local/share/codex-native"))
+        .map(|home| home.join(".local").join("share").join("codex-native"))
 }
 
 #[cfg_attr(not(unix), allow(clippy::permissions_set_readonly_false))]
@@ -132,8 +132,27 @@ pub fn is_workspace_state_dir_writable(sub: &Path) -> bool {
             return false;
         }
         let sessions_dir = sub.join("sessions");
-        if sessions_dir.is_dir() && !probe_dir_write(&sessions_dir) {
-            return false;
+        if sessions_dir.exists() {
+            if !sessions_dir.is_dir() || !probe_dir_write(&sessions_dir) {
+                return false;
+            }
+            match fs::read_dir(&sessions_dir) {
+                Ok(entries) => {
+                    for entry in entries.flatten() {
+                        let path = entry.path();
+                        if path.is_file()
+                            && matches!(
+                                path.extension().and_then(|e| e.to_str()),
+                                Some("json" | "jsonl")
+                            )
+                            && file_denies_write(&path)
+                        {
+                            return false;
+                        }
+                    }
+                }
+                Err(_) => return false,
+            }
         }
         return true;
     }
@@ -189,14 +208,24 @@ fn is_retryable_replace_error(err: &std::io::Error) -> bool {
 
 fn write_target_in_place(target: &Path, payload: &[u8], sync: bool) -> std::io::Result<()> {
     clear_readonly_attr(target);
-    let mut direct_opts = fs::OpenOptions::new();
-    direct_opts.write(true).create(true).truncate(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        direct_opts.mode(0o600);
-    }
-    let mut direct = direct_opts.open(target)?;
+    // On Windows, opening an existing hidden/system file with CREATE_ALWAYS fails with
+    // ERROR_ACCESS_DENIED (os error 5), whereas TRUNCATE_EXISTING on an existing file succeeds.
+    let mut existing_opts = fs::OpenOptions::new();
+    existing_opts.write(true).truncate(true);
+    let mut direct = match existing_opts.open(target) {
+        Ok(file) => file,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            let mut create_opts = fs::OpenOptions::new();
+            create_opts.write(true).create(true).truncate(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                create_opts.mode(0o600);
+            }
+            create_opts.open(target)?
+        }
+        Err(err) => return Err(err),
+    };
     use std::io::Write as _;
     direct.write_all(payload)?;
     if sync {
@@ -224,7 +253,7 @@ pub fn write_atomic_file_secure(target: &Path, payload: &[u8], sync: bool) -> st
     use std::io::Write as _;
     use std::sync::atomic::{AtomicU64, Ordering};
     static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
-    const RETRY_DELAYS_MS: [u64; 6] = [5, 10, 20, 40, 80, 120];
+    const RETRY_DELAYS_MS: [u64; 6] = [10, 20, 40, 80, 150, 250];
 
     let parent = target
         .parent()
@@ -287,9 +316,11 @@ pub fn write_atomic_file_secure(target: &Path, payload: &[u8], sync: bool) -> st
 
     if is_retryable_replace_error(&last_err) {
         clear_readonly_attr(target);
+        clear_readonly_attr(&temp);
         for delay_ms in RETRY_DELAYS_MS {
             std::thread::sleep(std::time::Duration::from_millis(delay_ms));
             clear_readonly_attr(target);
+            clear_readonly_attr(&temp);
             match fs::rename(&temp, target) {
                 Ok(()) => return Ok(()),
                 Err(err) => {
@@ -300,11 +331,17 @@ pub fn write_atomic_file_secure(target: &Path, payload: &[u8], sync: bool) -> st
                 }
             }
         }
-        if last_err.kind() == std::io::ErrorKind::PermissionDenied
-            && write_target_in_place(target, payload, sync).is_ok()
-        {
-            let _ = fs::remove_file(&temp);
-            return Ok(());
+        if is_retryable_replace_error(&last_err) {
+            if write_target_in_place(target, payload, sync).is_ok() {
+                let _ = fs::remove_file(&temp);
+                return Ok(());
+            }
+            // When the parent directory allows deletion (e.g. FILE_DELETE_CHILD on Windows)
+            // but the existing target file has a restrictive ACL denying in-place write,
+            // unlinking target and renaming the already-synced temp file recovers cleanly.
+            if remove_file_clearing_readonly(target).is_ok() && fs::rename(&temp, target).is_ok() {
+                return Ok(());
+            }
         }
     }
 
@@ -665,6 +702,46 @@ mod tests {
         assert!(super::migrate_workspace_state_dir(&poisoned_sub, &dst_ws));
         assert!(dst_ws.join("desktop.json").is_file());
         assert!(!dst_ws.join("desktop.lock").exists());
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn unwritable_sessions_subdir_triggers_fallback_migration() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let base = std::env::temp_dir().join(format!("cnx_sessions_subdir_{nanos}"));
+        let primary = base.join("primary");
+        let fallback_parent = base.join("localappdata");
+        let ws_sub = primary.join("b13556def555ae57");
+        let sessions_dir = ws_sub.join("sessions");
+        std::fs::create_dir_all(&sessions_dir).unwrap();
+        std::fs::write(ws_sub.join("desktop.json"), br#"{"store_revision":1}"#).unwrap();
+        std::fs::write(
+            sessions_dir.join("5ef17893d92c523e.json"),
+            br#"{"id":"s1"}"#,
+        )
+        .unwrap();
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&sessions_dir, std::fs::Permissions::from_mode(0o555))
+                .unwrap();
+            assert!(!super::is_workspace_state_dir_writable(&ws_sub));
+            let chosen = super::ensure_writable_managed_data_dir(
+                primary.clone(),
+                Some(fallback_parent.clone()),
+            );
+            std::fs::set_permissions(&sessions_dir, std::fs::Permissions::from_mode(0o755))
+                .unwrap();
+            assert_eq!(chosen, fallback_parent.join("codex-native"));
+            assert!(chosen
+                .join("b13556def555ae57/sessions/5ef17893d92c523e.json")
+                .is_file());
+        }
+
         let _ = std::fs::remove_dir_all(&base);
     }
 }

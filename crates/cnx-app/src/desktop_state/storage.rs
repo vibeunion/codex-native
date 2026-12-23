@@ -257,6 +257,7 @@ impl SavedDesktop {
 }
 pub struct Store {
     pub(super) path: PathBuf,
+    fallback_path: Option<PathBuf>,
     pub(super) observed_revision: Mutex<Option<u64>>,
     #[cfg(unix)]
     observed_file_stamp: Mutex<Option<FileStamp>>,
@@ -570,10 +571,27 @@ pub type LoadedMetadataAndActive = (
     HashSet<String>,
 );
 
+fn read_desktop_revision(path: &Path) -> Option<u64> {
+    let bytes = fs::read(path).ok()?;
+    serde_json::from_slice::<StateRevision>(&bytes)
+        .ok()
+        .map(|rev| rev.store_revision)
+}
+
+fn is_permission_denied_error(err: &anyhow::Error) -> bool {
+    err.chain().any(|cause| {
+        cause.downcast_ref::<std::io::Error>().is_some_and(|io| {
+            io.kind() == std::io::ErrorKind::PermissionDenied
+                || matches!(io.raw_os_error(), Some(5))
+        })
+    })
+}
+
 impl Store {
     pub fn for_path(path: PathBuf) -> Self {
         Self {
             path,
+            fallback_path: None,
             observed_revision: Mutex::new(None),
             #[cfg(unix)]
             observed_file_stamp: Mutex::new(None),
@@ -605,18 +623,69 @@ impl Store {
     ) -> Self {
         let hash_hex = Self::workspace_hash_hex(workspace);
         let primary_ws_dir = root.join(&hash_hex);
-        if !cnx_protocol::paths::is_workspace_state_dir_writable(&primary_ws_dir) {
-            if let Some(fb_root) = fallback_root.filter(|fb| *fb != root) {
-                let fallback_ws_dir = fb_root.join(&hash_hex);
+        let primary_json = primary_ws_dir.join("desktop.json");
+        if let Some(fb_root) = fallback_root.filter(|fb| *fb != root) {
+            let fallback_ws_dir = fb_root.join(&hash_hex);
+            let fallback_json = fallback_ws_dir.join("desktop.json");
+            if !cnx_protocol::paths::is_workspace_state_dir_writable(&primary_ws_dir) {
                 if cnx_protocol::paths::migrate_workspace_state_dir(
                     &primary_ws_dir,
                     &fallback_ws_dir,
                 ) {
-                    return Self::for_path(fallback_ws_dir.join("desktop.json"));
+                    return Self::for_path(fallback_json);
+                }
+            } else if fallback_json.is_file()
+                && cnx_protocol::paths::is_workspace_state_dir_writable(&fallback_ws_dir)
+            {
+                // Keep using a previously migrated fallback store if it holds newer state
+                // than the primary tree so restarts never lose fallback-saved sessions.
+                let fallback_rev = read_desktop_revision(&fallback_json);
+                let primary_rev = read_desktop_revision(&primary_json);
+                if fallback_rev.is_some() && (primary_rev.is_none() || fallback_rev > primary_rev) {
+                    return Self::for_path(fallback_json);
                 }
             }
+            let mut store = Self::for_path(primary_json);
+            store.fallback_path = Some(fallback_json);
+            return store;
         }
-        Self::for_path(primary_ws_dir.join("desktop.json"))
+        Self::for_path(primary_json)
+    }
+
+    /// Migrates this store to its configured user-writable fallback directory when a runtime
+    /// save hits `PermissionDenied` (`os error 5` on Windows) due to ACLs or security filters.
+    pub fn try_migrate_to_fallback_on_permission_error(&mut self, err: &anyhow::Error) -> bool {
+        if !is_permission_denied_error(err) {
+            return false;
+        }
+        let Some(fallback_path) = self.fallback_path.take() else {
+            return false;
+        };
+        if fallback_path == self.path {
+            return false;
+        }
+        let (Some(src_ws_dir), Some(dst_ws_dir)) = (self.path.parent(), fallback_path.parent())
+        else {
+            return false;
+        };
+        if !cnx_protocol::paths::migrate_workspace_state_dir(src_ws_dir, dst_ws_dir) {
+            return false;
+        }
+        tracing::warn!(
+            "Migrating desktop state store from {} to {} after permission error: {err:#}",
+            self.path.display(),
+            fallback_path.display()
+        );
+        self.path = fallback_path;
+        #[cfg(unix)]
+        {
+            *lock_unpoisoned(&self.observed_file_stamp) = None;
+        }
+        *lock_unpoisoned(&self.last_written_meta_hash) = None;
+        if let Ok(rev) = self.disk_revision() {
+            *lock_unpoisoned(&self.observed_revision) = rev;
+        }
+        true
     }
 
     pub fn for_workspace_in_root(root: &Path, workspace: &Path) -> Self {
@@ -1070,14 +1139,10 @@ impl Store {
                                 buf.push(b'\n');
                             }
                             let created_new_journal = !journal_path.exists();
-                            let mut options = OpenOptions::new();
-                            options.create(true).append(true);
-                            #[cfg(unix)]
-                            {
-                                use std::os::unix::fs::OpenOptionsExt;
-                                options.mode(0o600);
-                            }
-                            let mut file = options.open(&journal_path)?;
+                            let mut file =
+                                open_journal_for_append(&journal_path).with_context(|| {
+                                    format!("failed writing {}", journal_path.display())
+                                })?;
                             file.write_all(&buf)?;
                             file.sync_data()?;
                             let byte_len = file.metadata().map(|m| m.len()).unwrap_or(0);
@@ -1425,6 +1490,42 @@ fn open_state_lock_file(lock_path: &Path) -> anyhow::Result<fs::File> {
     }
 }
 
+fn open_journal_for_append(path: &Path) -> std::io::Result<fs::File> {
+    const RETRY_DELAYS_MS: [u64; 5] = [10, 20, 40, 80, 150];
+    let mut options = OpenOptions::new();
+    options.create(true).append(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    clear_readonly_if_set(path);
+    let mut last_err = match options.open(path) {
+        Ok(file) => return Ok(file),
+        Err(err) => err,
+    };
+    if last_err.kind() == std::io::ErrorKind::PermissionDenied
+        || matches!(last_err.raw_os_error(), Some(5 | 32 | 33))
+    {
+        for delay_ms in RETRY_DELAYS_MS {
+            std::thread::sleep(std::time::Duration::from_millis(delay_ms));
+            clear_readonly_if_set(path);
+            match options.open(path) {
+                Ok(file) => return Ok(file),
+                Err(err) => {
+                    last_err = err;
+                    if last_err.kind() != std::io::ErrorKind::PermissionDenied
+                        && !matches!(last_err.raw_os_error(), Some(5 | 32 | 33))
+                    {
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    Err(last_err)
+}
+
 fn write_atomic_file(dir: &Path, target: &Path, bytes: &[u8], sync: bool) -> anyhow::Result<()> {
     let _ = new_id;
     cnx_protocol::paths::write_atomic_file_secure(target, bytes, sync)
@@ -1684,7 +1785,9 @@ pub(super) fn resolve_state_root(
     home_dir
         .filter(|path| !path.as_os_str().is_empty())
         .unwrap_or_default()
-        .join(".local/share/codex-native")
+        .join(".local")
+        .join("share")
+        .join("codex-native")
 }
 
 #[cfg(test)]
