@@ -567,8 +567,12 @@ fn transcribe_with_whisper(config: &VoiceInputConfig, samples: &[f32]) -> anyhow
     let output_prefix = root.join("transcript");
     write_wav(&input, config.sample_rate, samples)?;
 
+    let whisper_status = detect_whisper_cli(&config.binary_path);
+    let whisper_bin = whisper_status
+        .resolved_path
+        .unwrap_or_else(|| config.binary_path.clone());
     let result = (|| {
-        let mut cmd = Command::new(&config.binary_path);
+        let mut cmd = Command::new(&whisper_bin);
         cmd.arg("--model")
             .arg(model)
             .arg("--file")
@@ -589,9 +593,7 @@ fn transcribe_with_whisper(config: &VoiceInputConfig, samples: &[f32]) -> anyhow
             Duration::from_secs(60),
             512 * 1024,
         )
-        .map_err(|error| {
-            anyhow::anyhow!("could not run {}: {error}", config.binary_path.display())
-        })?;
+        .map_err(|error| anyhow::anyhow!("could not run {}: {error}", whisper_bin.display()))?;
         if !output.status.success() {
             let stderr = String::from_utf8_lossy(&output.stderr);
             anyhow::bail!("whisper-cli failed: {}", stderr.trim());
@@ -616,12 +618,26 @@ pub struct WhisperBinaryStatus {
     pub brew_available: bool,
 }
 
+fn binary_name_candidates(bin: &str) -> Vec<String> {
+    let mut names = vec![bin.to_string()];
+    // On Windows the executable lives as `foo.exe` even when referenced as
+    // `foo`; also probe the explicit extension everywhere so vendored copies
+    // dropped next to the app are found on any host.
+    if !bin.to_ascii_lowercase().ends_with(".exe") {
+        names.push(format!("{bin}.exe"));
+    }
+    names
+}
+
 fn command_in_path(bin: &str) -> Option<PathBuf> {
     let paths = std::env::var_os("PATH")?;
+    let names = binary_name_candidates(bin);
     for dir in std::env::split_paths(&paths) {
-        let cand = dir.join(bin);
-        if cand.is_file() {
-            return Some(cand);
+        for name in &names {
+            let cand = dir.join(name);
+            if cand.is_file() {
+                return Some(cand);
+            }
         }
     }
     None
@@ -634,13 +650,35 @@ pub fn detect_whisper_cli(configured: &Path) -> WhisperBinaryStatus {
     if !cfg_str.is_empty() {
         let p = PathBuf::from(&cfg_str);
         if p.is_absolute() || cfg_str.contains('/') || cfg_str.contains('\\') {
-            candidates.push(p);
+            candidates.push(p.clone());
+            if !p.to_string_lossy().to_ascii_lowercase().ends_with(".exe") {
+                candidates.push(PathBuf::from(format!("{cfg_str}.exe")));
+            }
         } else if let Some(resolved) = command_in_path(&cfg_str) {
             candidates.push(resolved);
         }
     }
-    if let Some(p) = command_in_path("whisper-cli") {
-        candidates.push(p);
+    for name in binary_name_candidates("whisper-cli") {
+        if let Some(p) = command_in_path(&name) {
+            candidates.push(p);
+        }
+    }
+    // Bundled / side-by-side layouts: `<app dir>/whisper-cli(.exe)`,
+    // `<app dir>/bin/...`, `<app dir>/whisper-cli/whisper-cli.exe`, and the
+    // macOS `.app/Contents/Resources` sibling.
+    if let Ok(executable) = std::env::current_exe() {
+        if let Some(dir) = executable.parent() {
+            let mut dirs = vec![dir.to_path_buf(), dir.join("bin"), dir.join("whisper-cli")];
+            if let Some(parent) = dir.parent() {
+                dirs.push(parent.join("Resources/bin"));
+                dirs.push(parent.join("Resources"));
+            }
+            for search_dir in dirs {
+                for name in binary_name_candidates("whisper-cli") {
+                    candidates.push(search_dir.join(name));
+                }
+            }
+        }
     }
     for fixed in [
         "/opt/homebrew/bin/whisper-cli",
@@ -648,14 +686,18 @@ pub fn detect_whisper_cli(configured: &Path) -> WhisperBinaryStatus {
     ] {
         candidates.push(PathBuf::from(fixed));
     }
-    if let Some(home) = std::env::var_os("HOME").map(PathBuf::from) {
-        candidates.push(home.join(".codex-native/bin/whisper-cli"));
+    if let Some(home) = user_home_dir() {
+        for name in binary_name_candidates("whisper-cli") {
+            candidates.push(home.join(".codex-native/bin").join(name));
+        }
     }
     let resolved = candidates.into_iter().find(|p| p.is_file());
     let install_hint = if brew_available {
         "brew install whisper-cpp".to_string()
     } else if cfg!(target_os = "macos") {
         "Install Homebrew then run: brew install whisper-cpp".to_string()
+    } else if cfg!(windows) {
+        "Install whisper.cpp and put whisper-cli.exe in PATH or next to the app".to_string()
     } else {
         "Build whisper.cpp and place `whisper-cli` in PATH".to_string()
     };
@@ -667,10 +709,106 @@ pub fn detect_whisper_cli(configured: &Path) -> WhisperBinaryStatus {
     }
 }
 
-pub fn is_offline_transcription_ready(config: &VoiceInputConfig) -> bool {
+/// Reasons voice input cannot start in the current environment, checked before
+/// opening a recording session so the UI can explain the missing piece instead
+/// of failing silently.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum VoiceReadinessIssue {
+    MissingModel,
+    MissingCli { install_hint: String },
+}
+
+pub fn voice_readiness_issue(config: &VoiceInputConfig) -> Option<VoiceReadinessIssue> {
     let has_model =
         config.model_path.as_ref().is_some_and(|p| p.is_file()) || discover_model_path().is_some();
-    has_model && detect_whisper_cli(&config.binary_path).found
+    if !has_model {
+        return Some(VoiceReadinessIssue::MissingModel);
+    }
+    let status = detect_whisper_cli(&config.binary_path);
+    if !status.found {
+        return Some(VoiceReadinessIssue::MissingCli {
+            install_hint: status.install_hint,
+        });
+    }
+    None
+}
+
+pub fn voice_readiness_message(issue: &VoiceReadinessIssue, chinese: bool) -> String {
+    match issue {
+        VoiceReadinessIssue::MissingModel if chinese => {
+            "未找到本地语音识别模型（ggml-base-q5_1.bin）。请在 设置 → 集成 → 本地语音识别 下载模型或填写模型路径。"
+                .to_string()
+        }
+        VoiceReadinessIssue::MissingModel => {
+            "No local Whisper model found (ggml-base-q5_1.bin). Download one or set the model path in Settings → Integrations → Local Whisper Voice."
+                .to_string()
+        }
+        VoiceReadinessIssue::MissingCli { install_hint } if chinese => {
+            format!(
+                "未找到本地语音识别组件 whisper-cli（{install_hint}）。请在 设置 → 集成 → 本地语音识别 填写 whisper-cli 路径。"
+            )
+        }
+        VoiceReadinessIssue::MissingCli { install_hint } => {
+            format!(
+                "Local Whisper binary `whisper-cli` was not found ({install_hint}). Set its path in Settings → Integrations → Local Whisper Voice."
+            )
+        }
+    }
+}
+
+/// Maps raw worker errors to actionable localized messages so microphone/
+/// permission/model failures never look like an unresponsive button.
+pub fn localize_voice_error(raw: &str, chinese: bool) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return if chinese {
+            "语音输入失败，请稍后重试。".to_string()
+        } else {
+            "Voice input failed; please try again.".to_string()
+        };
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.contains("no microphone input device") {
+        return if chinese {
+            "未检测到可用的麦克风输入设备，请检查麦克风连接与系统隐私设置。".to_string()
+        } else {
+            "No microphone input device is available. Check your microphone and system privacy settings."
+                .to_string()
+        };
+    }
+    if lower.contains("could not open microphone input")
+        || lower.contains("microphone permission")
+        || lower.contains("microphone stream")
+    {
+        return if chinese {
+            format!(
+                "无法打开麦克风：请确认系统已允许桌面应用访问麦克风（Windows 设置 → 隐私和安全性 → 麦克风），并确认没有被其他程序独占。原因：{trimmed}"
+            )
+        } else {
+            format!(
+                "Could not open the microphone. Allow desktop apps to use the microphone (Windows Settings → Privacy & security → Microphone) and make sure no other app owns it. Reason: {trimmed}"
+            )
+        };
+    }
+    if lower.contains("whisper model") || lower.contains("whisper base model") {
+        return voice_readiness_message(&VoiceReadinessIssue::MissingModel, chinese);
+    }
+    if lower.contains("could not run") || lower.contains("whisper-cli failed") {
+        return if chinese {
+            format!(
+                "本地语音识别组件 whisper-cli 执行失败，请检查 whisper-cli 与模型路径设置（设置 → 集成 → 本地语音识别）。原因：{trimmed}"
+            )
+        } else {
+            format!(
+                "Local Whisper binary `whisper-cli` failed to run. Check the binary and model paths in Settings → Integrations → Local Whisper Voice. Reason: {trimmed}"
+            )
+        };
+    }
+    trimmed.to_string()
+}
+
+pub fn is_offline_transcription_ready(config: &VoiceInputConfig) -> bool {
+    voice_readiness_issue(config).is_none()
 }
 
 pub fn infer_audio_extension(hint: &str, audio_bytes: &[u8]) -> &'static str {
@@ -934,20 +1072,34 @@ pub fn compose_transcript(prefix: &str, transcript: &str) -> String {
     }
 }
 
+fn user_home_dir() -> Option<PathBuf> {
+    std::env::var_os("USERPROFILE")
+        .or_else(|| std::env::var_os("HOME"))
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from)
+}
+
 fn discover_model_path() -> Option<PathBuf> {
-    let home = std::env::var_os("HOME").map(PathBuf::from);
+    let home = user_home_dir();
     let mut candidates = Vec::new();
     if let Ok(executable) = std::env::current_exe() {
         if let Some(directory) = executable.parent() {
             candidates.push(directory.join("models/ggml-base-q5_1.bin"));
-            candidates.push(directory.join("../Resources/models/ggml-base-q5_1.bin"));
             candidates.push(directory.join("models/ggml-base.bin"));
-            candidates.push(directory.join("../Resources/models/ggml-base.bin"));
+            candidates.push(directory.join("ggml-base-q5_1.bin"));
+            candidates.push(directory.join("ggml-base.bin"));
+            if let Some(parent) = directory.parent() {
+                candidates.push(parent.join("Resources/models/ggml-base-q5_1.bin"));
+                candidates.push(parent.join("Resources/models/ggml-base.bin"));
+            }
         }
     }
     if let Some(home) = home {
         candidates
             .push(home.join("Library/Application Support/Codex Native/models/ggml-base-q5_1.bin"));
+        // Default download directory used by the in-app Whisper model manager.
+        candidates.push(home.join(".codex-native/models/whisper/ggml-base-q5_1.bin"));
+        candidates.push(home.join(".codex-native/models/whisper/ggml-base.bin"));
         candidates.push(home.join(".cache/whisper/ggml-base-q5_1.bin"));
         candidates.push(home.join(".cache/whisper/ggml-base.bin"));
     }
@@ -1096,5 +1248,48 @@ mod tests {
             "webm"
         );
         assert_eq!(infer_audio_extension("clip.mp3|audio/mpeg", b"raw"), "mp3");
+    }
+
+    #[test]
+    fn binary_name_candidates_include_windows_exe_variant() {
+        assert_eq!(
+            binary_name_candidates("whisper-cli"),
+            vec!["whisper-cli".to_string(), "whisper-cli.exe".to_string()]
+        );
+        assert_eq!(
+            binary_name_candidates("whisper-cli.exe"),
+            vec!["whisper-cli.exe".to_string()]
+        );
+    }
+
+    #[test]
+    fn localize_voice_error_explains_microphone_permission_and_binary_failures() {
+        let zh_mic =
+            localize_voice_error("could not open microphone input: device unavailable", true);
+        assert!(zh_mic.contains("麦克风"));
+        let en_mic = localize_voice_error("no microphone input device is available", false);
+        assert!(en_mic.contains("microphone"));
+        let zh_bin = localize_voice_error("could not run whisper-cli: not found", true);
+        assert!(zh_bin.contains("whisper-cli"));
+        let en_model = localize_voice_error("Whisper base model is not configured", false);
+        assert!(en_model.contains("Whisper model"));
+        assert_eq!(
+            localize_voice_error("something odd", false),
+            "something odd"
+        );
+    }
+
+    #[test]
+    fn voice_readiness_message_is_localized() {
+        let zh = voice_readiness_message(&VoiceReadinessIssue::MissingModel, true);
+        assert!(zh.contains("语音识别模型"));
+        let en = voice_readiness_message(
+            &VoiceReadinessIssue::MissingCli {
+                install_hint: "put whisper-cli.exe in PATH".to_string(),
+            },
+            false,
+        );
+        assert!(en.contains("whisper-cli"));
+        assert!(en.contains("put whisper-cli.exe in PATH"));
     }
 }

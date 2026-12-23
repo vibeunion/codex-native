@@ -713,7 +713,6 @@ mod tests {
             .as_nanos();
         let base = std::env::temp_dir().join(format!("cnx_sessions_subdir_{nanos}"));
         let primary = base.join("primary");
-        let fallback_parent = base.join("localappdata");
         let ws_sub = primary.join("b13556def555ae57");
         let sessions_dir = ws_sub.join("sessions");
         std::fs::create_dir_all(&sessions_dir).unwrap();
@@ -727,6 +726,7 @@ mod tests {
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
+            let fallback_parent = base.join("localappdata");
             std::fs::set_permissions(&sessions_dir, std::fs::Permissions::from_mode(0o555))
                 .unwrap();
             assert!(!super::is_workspace_state_dir_writable(&ws_sub));
