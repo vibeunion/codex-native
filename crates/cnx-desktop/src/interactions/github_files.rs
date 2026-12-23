@@ -1157,7 +1157,7 @@ impl PiDesktopApp {
             .trim()
             .to_string();
         if new_rel.is_empty() {
-            self.ws_ops.file_tree_notice = self
+            self.ws_ops.preview_rename_notice = self
                 .tr("请输入新文件名。", "Enter new relative path.")
                 .into();
             self.notify_review(cx);
@@ -1167,6 +1167,7 @@ impl PiDesktopApp {
         let new_clone = new_rel.clone();
         match crate::file_browser::rename_workspace_entry(&ws, &old_rel, &new_rel) {
             Ok(_) => {
+                self.ws_ops.preview_rename_notice.clear();
                 self.ws_ops
                     .file_tree_rename_input
                     .update(cx, |i, cx| i.set_value("", window, cx));
@@ -1185,7 +1186,7 @@ impl PiDesktopApp {
                 self.open_file_preview(new_clone, cx);
             }
             Err(err) => {
-                self.ws_ops.file_tree_notice = format!("{err:#}");
+                self.ws_ops.preview_rename_notice = format!("{err:#}");
                 self.notify_review(cx);
             }
         }
@@ -1452,6 +1453,7 @@ impl PiDesktopApp {
         }
         self.ensure_open_file_tab(&rel_path, target_line);
         let ws = self.active_workspace_dir();
+        self.ws_ops.preview_rename_notice.clear();
         self.ws_ops.file_preview_generation = self.ws_ops.file_preview_generation.wrapping_add(1);
         let generation = self.ws_ops.file_preview_generation;
         self.ws_ops.file_preview_pdf = None;

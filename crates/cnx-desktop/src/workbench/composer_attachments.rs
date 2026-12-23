@@ -1340,8 +1340,12 @@ impl PiDesktopApp {
                                         ))
                                         .children(attached_images.iter().enumerate().filter_map(
                                             |(idx, img_att)| {
-                                                let key =
-                                                    format!("draft-img-{}-{idx}", self.session.id);
+                                                let fingerprint =
+                                                    Self::image_attachment_fingerprint(img_att);
+                                                let key = format!(
+                                                    "draft-img-{}-{idx}-{fingerprint}",
+                                                    self.session.id
+                                                );
                                                 let img_res =
                                                     self.cached_tool_image(&key, img_att)?;
                                                 Some(
