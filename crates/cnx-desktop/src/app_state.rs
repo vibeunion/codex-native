@@ -138,6 +138,10 @@ pub(crate) struct AuxUiState {
     pub(crate) composer_popup_hovered: bool,
     /// Suggestions were dismissed because the pointer left the composer area.
     pub(crate) composer_suggestions_dismissed: bool,
+    /// Cache key for the currently dragged external path set.
+    pub(crate) composer_drop_preview_key: String,
+    /// Pre-classified hover hint for external file drag over the composer.
+    pub(crate) composer_drop_preview: Option<(bool, String)>,
 }
 
 macro_rules! impl_domain_state_slots {

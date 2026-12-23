@@ -15,6 +15,16 @@ pub(super) struct ComposerShellParams {
 }
 
 impl PiDesktopApp {
+    pub(super) fn clear_composer_drop_preview(&mut self, cx: &mut Context<Self>) {
+        if self.aux_ui.composer_drop_preview.is_some()
+            || !self.aux_ui.composer_drop_preview_key.is_empty()
+        {
+            self.aux_ui.composer_drop_preview = None;
+            self.aux_ui.composer_drop_preview_key.clear();
+            cx.notify();
+        }
+    }
+
     pub(super) fn composer_input_shell(
         &self,
         params: ComposerShellParams,
@@ -60,6 +70,7 @@ impl PiDesktopApp {
         };
         let drag_border = rgb(c.link);
         let drag_bg = rgba(c.card_user_bg);
+        let drag_border_unsupported = rgb(c.workflow_error);
         let is_dark = Theme::global(cx).is_dark();
         let reduced_motion = self.preferences.reduced_motion;
         let active_provider_brand = {
@@ -238,13 +249,39 @@ impl PiDesktopApp {
                                     let _ = key;
                                 }
                             }))
+                            .on_drag_move::<gpui::ExternalPaths>(cx.listener(
+                                |this, ev: &gpui::DragMoveEvent<gpui::ExternalPaths>, _, cx| {
+                                    let paths = ev.drag(cx).paths().to_vec();
+                                    this.update_composer_drop_preview(&paths, cx);
+                                },
+                            ))
                             .on_drop::<gpui::ExternalPaths>(cx.listener(
                                 |this, paths: &gpui::ExternalPaths, _, cx| {
+                                    this.clear_composer_drop_preview(cx);
                                     this.attach_external_paths(paths.paths(), cx);
                                 },
                             ))
-                            .drag_over::<gpui::ExternalPaths>(move |style, _, _, _| {
-                                style.border_color(drag_border).bg(drag_bg)
+                            .drag_over::<gpui::ExternalPaths>(move |style, paths, _, _| {
+                                let any_acceptable = paths.paths().iter().any(|p| {
+                                    let ext = p
+                                        .extension()
+                                        .and_then(|e| e.to_str())
+                                        .map(|e| e.to_ascii_lowercase())
+                                        .unwrap_or_default();
+                                    p.is_dir()
+                                        || !matches!(
+                                            ext.as_str(),
+                                            "mp4" | "mov" | "avi" | "mkv" | "webm" | "wmv" | "flv"
+                                                | "m4v" | "3gp" | "mpeg" | "mpg" | "ts" | "rmvb"
+                                                | "rm" | "mts" | "m2ts" | "vob" | "ogv"
+                                        )
+                                });
+                                let border = if any_acceptable {
+                                    drag_border
+                                } else {
+                                    drag_border_unsupported
+                                };
+                                style.border_color(border).bg(drag_bg)
                             })
                             .hover(|style| style.border_color(rgba(c.dock_border_active)))
                             .focus(|style| {
@@ -497,6 +534,37 @@ impl PiDesktopApp {
                                     cx,
                                 ),
                                 |s, bar| s.child(bar),
+                            )
+                            .when_some(
+                                self.aux_ui
+                                    .composer_drop_preview
+                                    .clone()
+                                    .filter(|_| cx.has_active_drag()),
+                                |s, (acceptable, message)| {
+                                    s.child(
+                                        div()
+                                            .id("composer-drop-hint")
+                                            .w_full()
+                                            .px(px(8.))
+                                            .py(px(4.))
+                                            .rounded(px(6.))
+                                            .border_1()
+                                            .border_color(rgba(if acceptable {
+                                                c.link
+                                            } else {
+                                                c.workflow_error
+                                            }))
+                                            .bg(rgba(c.card_user_bg))
+                                            .whitespace_normal()
+                                            .text_size(self.ui_text(11.))
+                                            .text_color(rgb(if acceptable {
+                                                c.link
+                                            } else {
+                                                c.workflow_error
+                                            }))
+                                            .child(message),
+                                    )
+                                },
                             )
                             .when_some(composer_hint, |s, hint| {
                                 s.child(

@@ -1112,6 +1112,8 @@ pub(super) fn init_aux_ui_state(
         composer_shell_hovered: true,
         composer_popup_hovered: false,
         composer_suggestions_dismissed: false,
+        composer_drop_preview_key: String::new(),
+        composer_drop_preview: None,
     }
 }
 
