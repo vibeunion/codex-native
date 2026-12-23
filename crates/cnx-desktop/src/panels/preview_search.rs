@@ -419,57 +419,56 @@ impl PiDesktopApp {
                                         hit.source
                                     )
                                 };
+                                let hover_bg = rgba(colors.card_user_bg);
                                 div()
                                     .h_flex()
                                     .items_center()
                                     .gap(px(2.))
                                     .w_full()
                                     .child(
-                                        div().flex_1().min_w_0().child(
-                                            Button::new(format!("ws-hyb-{idx}"))
-                                                .ghost()
-                                                .small()
-                                                .w_full()
-                                                .justify_start()
-                                                .px_2()
-                                                .py_1()
-                                                .child(
-                                                    div()
-                                                        .v_flex()
-                                                        .w_full()
-                                                        .min_w_0()
-                                                        .child(
-                                                            div()
-                                                                .text_size(px(11.))
-                                                                .font_medium()
-                                                                .text_color(rgb(colors.link))
-                                                                .truncate()
-                                                                .child(header),
-                                                        )
-                                                        .child(
-                                                            div()
-                                                                .text_size(px(11.))
-                                                                .text_color(rgba(
-                                                                    colors.foreground_subtle,
-                                                                ))
-                                                                .truncate()
-                                                                .child(
-                                                                    hit.snippet
-                                                                        .lines()
-                                                                        .next()
-                                                                        .unwrap_or("")
-                                                                        .to_string(),
-                                                                ),
-                                                        ),
-                                                )
-                                                .on_click(cx.listener(move |this, _, _, cx| {
-                                                    this.open_file_preview_at_line(
-                                                        rel.clone(),
-                                                        ln,
-                                                        cx,
-                                                    );
-                                                })),
-                                        ),
+                                        div()
+                                            .id(SharedString::from(format!("ws-hyb-{idx}")))
+                                            .flex_1()
+                                            .min_w_0()
+                                            .cursor_pointer()
+                                            .rounded(px(6.))
+                                            .hover(move |s| s.bg(hover_bg))
+                                            .px(px(8.))
+                                            .py(px(4.))
+                                            .child(
+                                                div()
+                                                    .v_flex()
+                                                    .w_full()
+                                                    .min_w_0()
+                                                    .child(
+                                                        div()
+                                                            .text_size(px(11.))
+                                                            .line_height(px(15.))
+                                                            .font_medium()
+                                                            .text_color(rgb(colors.link))
+                                                            .truncate()
+                                                            .child(header),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .text_size(px(11.))
+                                                            .line_height(px(15.))
+                                                            .text_color(rgba(
+                                                                colors.foreground_subtle,
+                                                            ))
+                                                            .truncate()
+                                                            .child(
+                                                                hit.snippet
+                                                                    .lines()
+                                                                    .next()
+                                                                    .unwrap_or("")
+                                                                    .to_string(),
+                                                            ),
+                                                    ),
+                                            )
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                this.open_file_preview_at_line(rel.clone(), ln, cx);
+                                            })),
                                     )
                                     .child(
                                         Button::new(format!("ws-hyb-ide-{idx}"))
@@ -489,6 +488,7 @@ impl PiDesktopApp {
                 let hits_arc = std::sync::Arc::clone(&self.ws_ops.ws_search_results);
                 let link_col = colors.link;
                 let subtle_col = colors.foreground_subtle;
+                let hover_bg = rgba(colors.card_user_bg);
                 col.child(
                     div().flex_1().min_h_0().v_flex().child(
                         gpui::uniform_list(
@@ -510,53 +510,51 @@ impl PiDesktopApp {
                                             .gap(px(2.))
                                             .w_full()
                                             .child(
-                                                div().flex_1().min_w_0().child(
-                                                    Button::new(format!("ws-hit-{idx}"))
-                                                        .ghost()
-                                                        .small()
-                                                        .w_full()
-                                                        .justify_start()
-                                                        .px_2()
-                                                        .py_1()
-                                                        .child(
-                                                            div()
-                                                                .v_flex()
-                                                                .w_full()
-                                                                .min_w_0()
-                                                                .child(
-                                                                    div()
-                                                                        .text_size(px(11.))
-                                                                        .font_medium()
-                                                                        .text_color(rgb(link_col))
-                                                                        .truncate()
-                                                                        .child(format!(
-                                                                            "{}:L{}",
-                                                                            hit.rel_path,
-                                                                            hit.line_number
-                                                                        )),
-                                                                )
-                                                                .child(
-                                                                    div()
-                                                                        .text_size(px(11.))
-                                                                        .text_color(rgba(
-                                                                            subtle_col,
-                                                                        ))
-                                                                        .truncate()
-                                                                        .child(
-                                                                            hit.line_text.clone(),
-                                                                        ),
-                                                                ),
-                                                        )
-                                                        .on_click(move |_, _, cx| {
-                                                            app_open.update(cx, |this, cx| {
-                                                                this.open_file_preview_at_line(
-                                                                    rel.clone(),
-                                                                    ln,
-                                                                    cx,
-                                                                );
-                                                            });
-                                                        }),
-                                                ),
+                                                div()
+                                                    .id(SharedString::from(format!("ws-hit-{idx}")))
+                                                    .flex_1()
+                                                    .min_w_0()
+                                                    .cursor_pointer()
+                                                    .rounded(px(6.))
+                                                    .hover(move |s| s.bg(hover_bg))
+                                                    .px(px(8.))
+                                                    .py(px(4.))
+                                                    .child(
+                                                        div()
+                                                            .v_flex()
+                                                            .w_full()
+                                                            .min_w_0()
+                                                            .child(
+                                                                div()
+                                                                    .text_size(px(11.))
+                                                                    .line_height(px(15.))
+                                                                    .font_medium()
+                                                                    .text_color(rgb(link_col))
+                                                                    .truncate()
+                                                                    .child(format!(
+                                                                        "{}:L{}",
+                                                                        hit.rel_path,
+                                                                        hit.line_number
+                                                                    )),
+                                                            )
+                                                            .child(
+                                                                div()
+                                                                    .text_size(px(11.))
+                                                                    .line_height(px(15.))
+                                                                    .text_color(rgba(subtle_col))
+                                                                    .truncate()
+                                                                    .child(hit.line_text.clone()),
+                                                            ),
+                                                    )
+                                                    .on_click(move |_, _, cx| {
+                                                        app_open.update(cx, |this, cx| {
+                                                            this.open_file_preview_at_line(
+                                                                rel.clone(),
+                                                                ln,
+                                                                cx,
+                                                            );
+                                                        });
+                                                    }),
                                             )
                                             .child(
                                                 Button::new(format!("ws-hit-ide-{idx}"))

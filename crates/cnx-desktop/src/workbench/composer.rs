@@ -50,7 +50,16 @@ impl PiDesktopApp {
         let active_mention = (!self.is_executing && active_slash_q.is_none())
             .then(|| mentions::extract_active_mention(&draft_text))
             .flatten();
-        let popup_data = self.composer_popup_data(&draft_text, active_slash_q, active_mention, cx);
+        // Suggestions only show while the composer is focused and the pointer
+        // has not left the composer/popup area (#423).
+        let input_focused = self
+            .input_state
+            .read(cx)
+            .focus_handle(cx)
+            .is_focused(window);
+        let popup_data = (input_focused && !self.aux_ui.composer_suggestions_dismissed)
+            .then(|| self.composer_popup_data(&draft_text, active_slash_q, active_mention, cx))
+            .flatten();
         let model_label = if self.provider_ui.provider_registry.active_model().is_none()
             && self.api_key.trim().is_empty()
         {

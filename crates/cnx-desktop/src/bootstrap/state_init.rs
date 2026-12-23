@@ -1108,6 +1108,9 @@ pub(super) fn init_aux_ui_state(
         composer_ext_status_collapsed: false,
         stopped_extension_ids: HashSet::new(),
         pending_codex_rollbacks: HashMap::new(),
+        composer_shell_hovered: true,
+        composer_popup_hovered: false,
+        composer_suggestions_dismissed: false,
     }
 }
 
@@ -1161,6 +1164,7 @@ pub(super) fn init_overlay_ui_state(
         active_pinned_tab_id: None,
         focused_island_index: 0,
         toast_stack: crate::toast_stack::ToastStack::new(),
+        toast_expanded_ids: HashSet::new(),
         toast_expiry_task: None,
         admission_popover_open: false,
         read_admission_digests: HashSet::new(),

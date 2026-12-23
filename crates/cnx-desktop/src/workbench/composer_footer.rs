@@ -97,7 +97,26 @@ impl PiDesktopApp {
                             .shadow(crate::theme::composer_soft_shadows(is_dark))
                             .id("composer-shell")
                             .track_focus(&self.input_state.read(cx).focus_handle(cx))
+                            .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
+                                if this.aux_ui.composer_shell_hovered != *hovered {
+                                    this.aux_ui.composer_shell_hovered = *hovered;
+                                    this.sync_composer_pointer_dismissal();
+                                    cx.notify();
+                                }
+                            }))
+                            .on_mouse_down(
+                                gpui::MouseButton::Left,
+                                cx.listener(|this, _, _, cx| {
+                                    if this.aux_ui.composer_suggestions_dismissed {
+                                        this.aux_ui.composer_suggestions_dismissed = false;
+                                        cx.notify();
+                                    }
+                                }),
+                            )
                             .on_key_down(cx.listener(|this, event: &gpui::KeyDownEvent, window, cx| {
+                                if this.aux_ui.composer_suggestions_dismissed {
+                                    this.aux_ui.composer_suggestions_dismissed = false;
+                                }
                                 let modifiers = event.keystroke.modifiers;
                                 let key = event.keystroke.key.as_str();
                                 if key == "tab"

@@ -333,6 +333,7 @@ impl PiDesktopApp {
 
     pub(crate) fn dismiss_toast(&mut self, id: u64, cx: &mut Context<Self>) {
         if self.overlay_ui.toast_stack.dismiss(id) {
+            self.overlay_ui.toast_expanded_ids.remove(&id);
             self.schedule_toast_expiry_timer(cx);
             cx.notify();
         }

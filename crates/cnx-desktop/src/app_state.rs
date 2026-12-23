@@ -132,6 +132,12 @@ pub(crate) struct AuxUiState {
     pub(crate) composer_ext_status_collapsed: bool,
     pub(crate) stopped_extension_ids: HashSet<String>,
     pub(crate) pending_codex_rollbacks: HashMap<String, u32>,
+    /// Pointer is inside the composer input shell (for suggestion visibility).
+    pub(crate) composer_shell_hovered: bool,
+    /// Pointer is inside the composer suggestion popup.
+    pub(crate) composer_popup_hovered: bool,
+    /// Suggestions were dismissed because the pointer left the composer area.
+    pub(crate) composer_suggestions_dismissed: bool,
 }
 
 macro_rules! impl_domain_state_slots {
