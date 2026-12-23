@@ -1622,23 +1622,26 @@ impl PiDesktopApp {
         self.aux_ui.session_archive_busy = true;
         let write_target = target.clone();
         let worker = cx.background_executor().spawn(async move {
-            for id in missing_ids {
-                if let Ok(Some(sess)) =
-                    desktop_state::Store::load_session_from_dir(&store_sessions_dir, &id)
-                {
-                    collected.insert(id, sess);
+            github::guard_export_panic("all sessions archive", move || {
+                for id in missing_ids {
+                    if let Ok(Some(sess)) =
+                        desktop_state::Store::load_session_from_dir(&store_sessions_dir, &id)
+                    {
+                        collected.insert(id, sess);
+                    }
                 }
-            }
-            let mut sessions: Vec<Session> = collected.into_values().collect();
-            sessions.sort_by_key(|s| std::cmp::Reverse(s.updated_at));
-            let count = sessions.len();
-            let json = github::export_all_sessions_archive_json(&sessions)
-                .map_err(|err| format!("{err:#}"))?;
-            if let Some(parent) = write_target.parent() {
-                let _ = std::fs::create_dir_all(parent);
-            }
-            std::fs::write(&write_target, json).map_err(|err| format!("Write failed: {err}"))?;
-            Ok::<usize, String>(count)
+                let mut sessions: Vec<Session> = collected.into_values().collect();
+                sessions.sort_by_key(|s| std::cmp::Reverse(s.updated_at));
+                let count = sessions.len();
+                let json = github::export_all_sessions_archive_json(&sessions)
+                    .map_err(|err| format!("{err:#}"))?;
+                if let Some(parent) = write_target.parent() {
+                    let _ = std::fs::create_dir_all(parent);
+                }
+                std::fs::write(&write_target, json)
+                    .map_err(|err| format!("Write failed: {err}"))?;
+                Ok::<usize, String>(count)
+            })
         });
         cx.spawn(async move |this, cx| {
             let res = worker.await;

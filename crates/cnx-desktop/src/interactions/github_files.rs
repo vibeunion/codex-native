@@ -1964,10 +1964,14 @@ impl PiDesktopApp {
             let res = cx
                 .background_executor()
                 .spawn(async move {
-                    let (redacted_session, redacted_count) =
-                        github::redact_session_for_sharing(&session);
-                    let md = github::export_session_markdown(&redacted_session);
-                    std::fs::write(&dest, md).map(|()| (dest, redacted_count))
+                    github::guard_export_panic("export markdown", move || {
+                        let (redacted_session, redacted_count) =
+                            github::redact_session_for_sharing(&session);
+                        let md = github::export_session_markdown(&redacted_session);
+                        std::fs::write(&dest, md)
+                            .map(|()| (dest, redacted_count))
+                            .map_err(|err| err.to_string())
+                    })
                 })
                 .await;
             let _ = this.update(cx, |this, cx| {
@@ -2003,9 +2007,12 @@ impl PiDesktopApp {
             let res = cx
                 .background_executor()
                 .spawn(async move {
-                    let json = github::export_session_json(&session)?;
-                    std::fs::write(&dest, json)?;
-                    Ok::<_, anyhow::Error>(dest)
+                    github::guard_export_panic("export json", move || {
+                        let json = github::export_session_json(&session)
+                            .map_err(|err| format!("{err:#}"))?;
+                        std::fs::write(&dest, json).map_err(|err| err.to_string())?;
+                        Ok(dest)
+                    })
                 })
                 .await;
             let _ = this.update(cx, |this, cx| {
@@ -2030,10 +2037,14 @@ impl PiDesktopApp {
             let res = cx
                 .background_executor()
                 .spawn(async move {
-                    let (redacted_session, redacted_count) =
-                        github::redact_session_for_sharing(&session);
-                    let html = github::export_session_html(&redacted_session);
-                    std::fs::write(&dest, html).map(|()| (dest, redacted_count))
+                    github::guard_export_panic("export html", move || {
+                        let (redacted_session, redacted_count) =
+                            github::redact_session_for_sharing(&session);
+                        let html = github::export_session_html(&redacted_session);
+                        std::fs::write(&dest, html)
+                            .map(|()| (dest, redacted_count))
+                            .map_err(|err| err.to_string())
+                    })
                 })
                 .await;
             let _ = this.update(cx, |this, cx| {
@@ -2061,8 +2072,27 @@ impl PiDesktopApp {
     }
 
     pub fn share_active_session_gist(&mut self, cx: &mut Context<Self>) {
-        let (redacted_session, redacted_count) = github::redact_session_for_sharing(&self.session);
-        let md = github::export_session_markdown(&redacted_session);
+        let prepared = github::guard_export_panic("prepare gist", || {
+            let (redacted_session, redacted_count) =
+                github::redact_session_for_sharing(&self.session);
+            let md = github::export_session_markdown(&redacted_session);
+            Ok::<_, String>((redacted_session, redacted_count, md))
+        });
+        let (redacted_session, redacted_count, md) = match prepared {
+            Ok(prepared) => prepared,
+            Err(err) => {
+                self.aux_ui.export_notice = format!("Gist error: {err}");
+                self.status_message = self.aux_ui.export_notice.clone();
+                self.push_toast(
+                    crate::toast_stack::ToastKind::Error,
+                    self.tr("导出失败", "Export failed").to_string(),
+                    Some(err),
+                    cx,
+                );
+                cx.notify();
+                return;
+            }
+        };
         let filename = format!("codex-session-{}.md", redacted_session.id);
         let desc = format!("Codex Native session: {}", redacted_session.title);
         let ws = self.active_workspace_dir();
@@ -2074,7 +2104,10 @@ impl PiDesktopApp {
             )
             .into();
         let worker = self.runtime.spawn_blocking(move || {
-            github::create_github_gist(&ws, &filename, &md, false, &desc, &proxy)
+            github::guard_export_panic("gist upload", move || {
+                github::create_github_gist(&ws, &filename, &md, false, &desc, &proxy)
+                    .map_err(|err| format!("{err:#}"))
+            })
         });
         cx.spawn(async move |this, cx| {
             let res = worker.await;

@@ -86,13 +86,14 @@ lto = "thin"
 strip = "symbols"
 codegen-units = 1
 
-# Distribution installer profile: full cross-crate Fat LTO + panic=abort omits
-# unwinding tables (.eh_frame / .pdata) while keeping `[profile.release]` compatible
-# with `#[should_panic]` tests under `cargo test --release`.
+# Distribution installer profile: full cross-crate Fat LTO + strip. Keeps the
+# default `panic = "unwind"` strategy so background export/share jobs can be
+# isolated with `catch_unwind` (a panic there must surface as an error toast, not
+# terminate the GUI process).
 [profile.dist]
 inherits = "release"
 opt-level = 3
 lto = "fat"
-panic = "abort"
+panic = "unwind"
 strip = "symbols"
 codegen-units = 1

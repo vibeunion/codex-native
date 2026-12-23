@@ -55,9 +55,9 @@ fn redact_prefixed_tokens(input: &str) -> (String, usize) {
                 continue;
             }
 
-            // Check Bearer <token>
+            // Check Bearer <token>. Byte-index checks only: `i` walks bytes and may
+            // sit inside a multi-byte UTF-8 character, so never slice `input` here.
             if i + 7 < bytes.len()
-                && input[i..].len() >= 7
                 && bytes[i..i + 6].eq_ignore_ascii_case(b"bearer")
                 && bytes[i + 6].is_ascii_whitespace()
             {
@@ -439,6 +439,32 @@ fn escape_html(s: &str) -> String {
     out
 }
 
+/// Runs an export/redaction job behind a panic boundary.
+///
+/// Export code handles untrusted transcript text and must never take the GUI
+/// process down. With `panic = "unwind"` builds this converts a panic into a
+/// user-visible error instead of propagating to the executor/process boundary.
+pub fn guard_export_panic<T>(
+    label: &str,
+    job: impl FnOnce() -> Result<T, String>,
+) -> Result<T, String> {
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(job)) {
+        Ok(result) => result,
+        Err(payload) => {
+            let detail = if let Some(s) = payload.downcast_ref::<&str>() {
+                (*s).to_string()
+            } else if let Some(s) = payload.downcast_ref::<String>() {
+                s.clone()
+            } else {
+                "non-string panic payload".to_string()
+            };
+            Err(format!(
+                "导出任务内部错误（{label}）：{detail} / Export job panicked ({label}): {detail}"
+            ))
+        }
+    }
+}
+
 pub fn export_session_html(session: &Session) -> String {
     let (redacted, _) = redact_session_for_sharing(session);
     let session = &redacted;
@@ -588,6 +614,35 @@ mod tests {
         assert!(!redacted.contains("b3BlbnNzaC1rZXktdjEAAAA="));
         assert!(redacted.contains("[REDACTED_PRIVATE_KEY]"));
         assert!(redacted.contains("let task_id = \"step_1\";"));
+    }
+
+    #[test]
+    fn export_guard_converts_panics_to_errors() {
+        let ok = super::guard_export_panic("ok", || Ok::<_, String>(7));
+        assert_eq!(ok, Ok(7));
+        let panicked =
+            super::guard_export_panic::<()>("boom", || panic!("slice not on char boundary"));
+        let err = panicked.expect_err("panic must be converted into an error");
+        assert!(err.contains("boom"));
+        assert!(err.contains("slice not on char boundary"));
+    }
+
+    #[test]
+    fn redaction_handles_unicode_corpus_and_keeps_secrets_scrubbed() {
+        let long_para = "长段落：".repeat(200);
+        let corpus = [
+            "纯中文消息没有任何 ASCII 分隔符，模拟长对话内容。",
+            "Mix 中英 emoji 🚀🔥 and combining e\u{301} accents — 测试边界。",
+            "العربية والروسский 文本与 JSON {\"api_key\": \"super_secret_value_123\"}",
+            long_para.as_str(),
+            "Authorization: Bearer secret_bearer_token_987654321 中文尾巴",
+            "-----BEGIN PRIVATE KEY-----\n中文\n-----END PRIVATE KEY-----\n普通文本",
+        ];
+        for text in corpus {
+            let (redacted, _) = redact_secrets_in_text(text);
+            assert!(!redacted.contains("super_secret_value_123"));
+            assert!(!redacted.contains("secret_bearer_token_987654321"));
+        }
     }
 
     #[test]

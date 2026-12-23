@@ -2298,14 +2298,29 @@ impl PiDesktopApp {
             .copied()
             .collect();
         selected.sort_unstable();
-        let Ok(report) = cnx_app::github::build_turn_selective_share_bundle(
-            &self.session,
-            &selected,
-            access_mode,
-            ttl_hours,
-            &self.preferences.dlp_custom_patterns,
-        ) else {
-            return;
+        let report = match cnx_app::github::guard_export_panic("share bundle", || {
+            cnx_app::github::build_turn_selective_share_bundle(
+                &self.session,
+                &selected,
+                access_mode,
+                ttl_hours,
+                &self.preferences.dlp_custom_patterns,
+            )
+            .map_err(|err| format!("{err:#}"))
+        }) {
+            Ok(report) => report,
+            Err(err) => {
+                self.aux_ui.export_notice = format!("Share bundle error: {err}");
+                self.status_message = self.aux_ui.export_notice.clone();
+                self.push_toast(
+                    crate::toast_stack::ToastKind::Error,
+                    self.tr("导出失败", "Export failed").to_string(),
+                    Some(err),
+                    cx,
+                );
+                cx.notify();
+                return;
+            }
         };
         let out_dir = cnx_app::desktop_state::state_root().join("shares");
         let _ = std::fs::create_dir_all(&out_dir);

@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // Cross-Platform Installer Size, Embedded Asset Budget & Multicall Packaging Gate.
 //
-// 1. Verifies `[profile.dist]` (Fat LTO + panic=abort + strip=symbols + codegen-units=1)
+// 1. Verifies `[profile.dist]` (Fat LTO + panic=unwind + strip=symbols + codegen-units=1)
 //    and `[profile.release]` size-reduction invariants in root `Cargo.toml`.
 // 2. Verifies Multicall single-binary deduplication across macOS (`package-macos.sh`),
 //    Linux (`package-linux.sh`), and Windows (`installer.iss`), plus macOS `ULMO` LZMA DMG.
@@ -58,7 +58,7 @@ for (const token of [
   "[profile.dist]",
   'inherits = "release"',
   'lto = "fat"',
-  'panic = "abort"',
+  'panic = "unwind"',
   'strip = "symbols"',
   "codegen-units = 1",
 ]) {
@@ -183,7 +183,7 @@ if (jsonMode) {
   console.log(JSON.stringify(summary, null, 2));
 } else if (failures.length === 0) {
   console.log(
-    `Bundle size & packaging policy check PASSED (dist profile=fat-lto+abort, multicall=macos/linux/win, non-test embedded=${totalNonTestEmbeddedBytes} B across ${embeddedItems.length} asset(s), icon=${(macIconBytes / 1024).toFixed(1)} KiB).`,
+    `Bundle size & packaging policy check PASSED (dist profile=fat-lto+unwind, multicall=macos/linux/win, non-test embedded=${totalNonTestEmbeddedBytes} B across ${embeddedItems.length} asset(s), icon=${(macIconBytes / 1024).toFixed(1)} KiB).`,
   );
 }
 
