@@ -1,6 +1,6 @@
 {
   "name": "mimosa-security-guard",
-  "version": "0.4.28",
+  "version": "0.4.29",
   "description": "Mimosa-inspired local workflow security soft-guardrail pack: pre-write sensitive path & secret protection, outbound prompt redaction warning, and Git commit/push safety gates complementing cnx-sandboxd hard isolation.",
   "keywords": ["security", "hooks", "dlp", "git-gate", "mimosa"],
   "skills": "./skills/",
