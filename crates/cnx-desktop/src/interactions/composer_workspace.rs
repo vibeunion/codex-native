@@ -1157,6 +1157,18 @@ impl PiDesktopApp {
             .unwrap_or(&[])
     }
 
+    /// Stable content fingerprint for an image attachment, so cache keys and temp preview
+    /// paths never collide when draft images shift index (detach/append with annotations).
+    pub(crate) fn image_attachment_fingerprint(
+        attachment: &cnx_runtime::ImageAttachment,
+    ) -> String {
+        use std::hash::{Hash, Hasher};
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        attachment.mime_type.hash(&mut h);
+        attachment.data_base64.hash(&mut h);
+        format!("{:016x}", h.finish())
+    }
+
     /// Writes an image attachment to a private temp file and returns its path, so image
     /// chips and screenshot cards can be opened at full size in the file preview pane.
     pub(crate) fn write_image_attachment_preview(
@@ -1184,7 +1196,8 @@ impl PiDesktopApp {
             .chars()
             .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
             .collect();
-        let path = dir.join(format!("cnx-{}-{idx}.{ext}", safe_prefix));
+        let fingerprint = Self::image_attachment_fingerprint(attachment);
+        let path = dir.join(format!("cnx-{}-{idx}-{fingerprint}.{ext}", safe_prefix));
         std::fs::write(&path, bytes).ok()?;
         Some(path.to_string_lossy().to_string())
     }

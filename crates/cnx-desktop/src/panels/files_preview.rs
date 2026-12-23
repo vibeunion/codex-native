@@ -646,6 +646,17 @@ impl PiDesktopApp {
                                     })),
                             ),
                     )
+                    .when(!self.ws_ops.preview_rename_notice.is_empty(), |col| {
+                        col.child(
+                            div()
+                                .px_2()
+                                .pb(px(3.))
+                                .whitespace_normal()
+                                .text_size(px(10.5))
+                                .text_color(rgb(colors.workflow_error))
+                                .child(self.ws_ops.preview_rename_notice.clone()),
+                        )
+                    })
                 })
                 .when(
                     self.dev_tools.file_outline_open
@@ -866,7 +877,7 @@ impl PiDesktopApp {
                                 div()
                                     .flex_1()
                                     .min_w_0()
-                                    .truncate()
+                                    .whitespace_normal()
                                     .text_size(px(10.5))
                                     .text_color(rgb(colors.link))
                                     .child(msg),
@@ -1055,6 +1066,8 @@ impl PiDesktopApp {
                             .border_b_1()
                             .border_color(rgba(colors.card_border))
                             .bg(rgba(colors.card_user_bg))
+                            .min_w_0()
+                            .whitespace_normal()
                             .text_size(px(10.))
                             .text_color(rgba(colors.foreground_subtle))
                             .child(self.tr(

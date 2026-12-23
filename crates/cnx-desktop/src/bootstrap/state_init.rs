@@ -663,6 +663,7 @@ pub(super) fn init_workspace_ops_state(
         file_tree_new_path_input: new_input("path/to/new_file.rs", window, cx),
         file_tree_rename_input: new_input("path/to/renamed.rs", window, cx),
         file_tree_notice: String::new(),
+        preview_rename_notice: String::new(),
         selected_checkpoint_turn: None,
         selected_checkpoint_file: None,
         checkpoint_diff_preview: String::new(),

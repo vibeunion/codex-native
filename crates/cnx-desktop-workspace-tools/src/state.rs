@@ -169,6 +169,7 @@ pub struct WorkspaceOpsState {
     pub file_tree_new_path_input: Entity<InputState>,
     pub file_tree_rename_input: Entity<InputState>,
     pub file_tree_notice: String,
+    pub preview_rename_notice: String,
     pub selected_checkpoint_turn: Option<String>,
     pub selected_checkpoint_file: Option<String>,
     pub checkpoint_diff_preview: String,
