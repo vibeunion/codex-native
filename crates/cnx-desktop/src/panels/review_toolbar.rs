@@ -8,13 +8,10 @@ impl PiDesktopApp {
         colors: &ThemeColors,
         cx: &mut Context<Self>,
     ) -> Div {
-        let content = div()
+        let controls_inner = div()
             .v_flex()
-            .flex_1()
-            .min_h_0()
-            .h_full()
+            .w_full()
             .min_w_0()
-            .p_3()
             .gap_3()
             .child(
                 div()
@@ -1014,6 +1011,26 @@ impl PiDesktopApp {
                     )
                 },
             );
+        // Header controls scroll independently inside a capped area so they can
+        // never squash into each other (or into the file list / diff body) when
+        // the inspector pane is short.
+        let controls = div()
+            .id("review-diff-controls-scroll")
+            .v_flex()
+            .flex_shrink(1.)
+            .min_h_0()
+            .max_h(relative(0.45))
+            .min_w_0()
+            .overflow_y_scroll()
+            .child(controls_inner);
+        let content = div()
+            .v_flex()
+            .flex_1()
+            .min_h_0()
+            .min_w_0()
+            .p_3()
+            .gap_3()
+            .child(controls);
         self.append_review_diff_workspace_pane(content, files, state, colors, cx)
     }
 

@@ -189,6 +189,7 @@ impl PiDesktopApp {
                 .child(
                     div()
                         .h_flex()
+                        .flex_wrap()
                         .items_center()
                         .justify_between()
                         .gap(px(6.))
@@ -248,7 +249,9 @@ impl PiDesktopApp {
                         .child(
                             div()
                                 .h_flex()
-                                .flex_shrink_0()
+                                .flex_wrap()
+                                .items_center()
+                                .min_w_0()
                                 .gap(px(4.))
                                 .child({
                                     let is_pinned = self

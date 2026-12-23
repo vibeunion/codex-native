@@ -55,9 +55,9 @@ fn redact_prefixed_tokens(input: &str) -> (String, usize) {
                 continue;
             }
 
-            // Check Bearer <token>
+            // Check Bearer <token>. Byte-index checks only: `i` walks bytes and may
+            // sit inside a multi-byte UTF-8 character, so never slice `input` here.
             if i + 7 < bytes.len()
-                && input[i..].len() >= 7
                 && bytes[i..i + 6].eq_ignore_ascii_case(b"bearer")
                 && bytes[i + 6].is_ascii_whitespace()
             {
@@ -588,6 +588,30 @@ mod tests {
         assert!(!redacted.contains("b3BlbnNzaC1rZXktdjEAAAA="));
         assert!(redacted.contains("[REDACTED_PRIVATE_KEY]"));
         assert!(redacted.contains("let task_id = \"step_1\";"));
+    }
+
+    #[test]
+    fn redaction_and_html_export_handle_multibyte_text_without_panicking() {
+        let mut session = Session::new("s-zh", "检测委托单：中文标题 sk-1234567890abcdefghijkl");
+        session
+            .messages
+            .push(Message::user("请确认：你是要修改这两处文字，还是按标注给截图添加操作说明？图片中的主要内容如下：陕西思瑞电子科技有限公司的检测委托单，包含批次号、文件名、状态、提交人、页码与字段信息。"));
+        session.messages.push(Message::assistant(
+            "已解析出 51 条字段记录，将拆成 39 条器件明细。读取时遇到 BOM 导致的首列名识别问题，已处理；数据内容未改动。\nAuthorization: Bearer secret_bearer_token_987654321",
+        ));
+
+        let (redacted, count) = redact_secrets_in_text("中文中文中文中文中文中文中文");
+        assert_eq!(count, 0);
+        assert_eq!(redacted, "中文中文中文中文中文中文中文");
+
+        let (_, session_redactions) = redact_session_for_sharing(&session);
+        assert!(session_redactions >= 2);
+        let html = export_session_html(&session);
+        assert!(html.contains("陕西思瑞电子科技有限公司"));
+        assert!(!html.contains("secret_bearer_token_987654321"));
+        assert!(!html.contains("1234567890abcdefghijkl"));
+        let md = export_session_markdown(&session);
+        assert!(md.contains("陕西思瑞电子科技有限公司"));
     }
 
     #[test]
