@@ -20,20 +20,21 @@ fn wrap_composer_suggestion_overlay(
             gpui::anchored()
                 .anchor(Anchor::BottomLeft)
                 .snap_to_window_with_margin(px(12.))
-                .offset(point(px(0.), px(-6.)))
+                .offset(point(px(0.), px(0.)))
                 .child(
-                    panel
-                        .id(id)
-                        .w(px(468.))
-                        .max_h(px(268.))
-                        .overflow_y_scroll()
+                    // Bridge the 6px visual gap above the composer shell so moving the
+                    // pointer into the popup never triggers an intermediate hover-leave (#423).
+                    div()
+                        .id(SharedString::from(format!("{id}-hover-bridge")))
+                        .pb(px(6.))
                         .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
                             if this.aux_ui.composer_popup_hovered != *hovered {
                                 this.aux_ui.composer_popup_hovered = *hovered;
                                 this.sync_composer_pointer_dismissal();
                                 cx.notify();
                             }
-                        })),
+                        }))
+                        .child(panel.id(id).w(px(468.)).max_h(px(268.)).overflow_y_scroll()),
                 ),
         )
         .with_priority(4),

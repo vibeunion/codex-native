@@ -4443,6 +4443,35 @@ mod attachment_tests {
     };
 
     #[test]
+    fn image_attachment_fingerprint_tracks_content_and_mime() {
+        let img = cnx_runtime::ImageAttachment {
+            mime_type: "image/png".to_string(),
+            data_base64: "AAAA".to_string(),
+            width: Some(32),
+            height: Some(32),
+        };
+        let same = img.clone();
+        let diff_data = cnx_runtime::ImageAttachment {
+            data_base64: "BBBB".to_string(),
+            ..img.clone()
+        };
+        let diff_mime = cnx_runtime::ImageAttachment {
+            mime_type: "image/jpeg".to_string(),
+            ..img.clone()
+        };
+        let fp = crate::PiDesktopApp::image_attachment_fingerprint(&img);
+        assert_eq!(fp, crate::PiDesktopApp::image_attachment_fingerprint(&same));
+        assert_ne!(
+            fp,
+            crate::PiDesktopApp::image_attachment_fingerprint(&diff_data)
+        );
+        assert_ne!(
+            fp,
+            crate::PiDesktopApp::image_attachment_fingerprint(&diff_mime)
+        );
+    }
+
+    #[test]
     fn wraps_non_url_selection_as_markdown_link_on_http_paste() {
         let text = "See official docs for details";
         let start = text.find("official docs").unwrap();

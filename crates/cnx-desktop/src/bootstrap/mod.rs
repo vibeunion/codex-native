@@ -327,6 +327,7 @@ impl PiDesktopApp {
         self.overlay_ui
             .toast_stack
             .push(kind, title, detail, now_ms);
+        self.prune_toast_expanded_ids();
         self.schedule_toast_expiry_timer(cx);
         cx.notify();
     }
@@ -337,6 +338,16 @@ impl PiDesktopApp {
             self.schedule_toast_expiry_timer(cx);
             cx.notify();
         }
+    }
+
+    fn prune_toast_expanded_ids(&mut self) {
+        self.overlay_ui.toast_expanded_ids.retain(|id| {
+            self.overlay_ui
+                .toast_stack
+                .entries()
+                .iter()
+                .any(|entry| entry.id == *id)
+        });
     }
 
     fn schedule_toast_expiry_timer(&mut self, cx: &mut Context<Self>) {
@@ -354,6 +365,7 @@ impl PiDesktopApp {
             let _ = this.update(cx, |this, cx| {
                 let now = Self::now_unix_ms();
                 this.overlay_ui.toast_stack.prune_expired(now);
+                this.prune_toast_expanded_ids();
                 this.schedule_toast_expiry_timer(cx);
                 cx.notify();
             });
