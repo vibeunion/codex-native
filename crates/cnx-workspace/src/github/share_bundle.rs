@@ -8,7 +8,7 @@
 //! 2. Staging a local web prototype / static report directory for shareable preview while
 //!    automatically stripping `.env*`, `.git`, key material, and credential files.
 
-use super::export::{export_session_html, redact_secrets_in_text, redact_session_for_sharing};
+use super::export::{redact_secrets_in_text, redact_session_for_sharing, render_session_html};
 use anyhow::{bail, Context, Result};
 use cnx_policy::dlp::{redact_outbound_text, DlpConfig};
 use cnx_protocol::{unix_timestamp_now, Role, Session};
@@ -193,7 +193,7 @@ pub fn build_turn_selective_share_bundle(
         session: scrubbed_session.clone(),
     };
     let bundle_json = serde_json::to_string_pretty(&bundle)?;
-    let standalone_html = export_session_html(&scrubbed_session);
+    let standalone_html = render_session_html(&scrubbed_session);
 
     Ok(SharePreflightReport {
         share_id,

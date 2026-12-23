@@ -1957,17 +1957,16 @@ impl PiDesktopApp {
 
     pub fn export_active_session_markdown(&mut self, cx: &mut Context<Self>) {
         let session = self.session.clone();
-        let dest = self
-            .active_workspace_dir()
-            .join(format!("{}.md", session.id));
+        let export_dir = desktop_state::state_root().join("exports");
+        let dest = export_dir.join(github::build_session_export_filename(&session, "md"));
         cx.spawn(async move |this, cx| {
             let res = cx
                 .background_executor()
                 .spawn(async move {
-                    let (redacted_session, redacted_count) =
-                        github::redact_session_for_sharing(&session);
-                    let md = github::export_session_markdown(&redacted_session);
-                    std::fs::write(&dest, md).map(|()| (dest, redacted_count))
+                    std::fs::create_dir_all(&export_dir)?;
+                    let (md, redacted_count) = github::export_session_markdown_with_count(&session);
+                    std::fs::write(&dest, md)?;
+                    Ok::<_, anyhow::Error>((dest, redacted_count))
                 })
                 .await;
             let _ = this.update(cx, |this, cx| {
@@ -1996,13 +1995,16 @@ impl PiDesktopApp {
 
     pub fn export_active_session_json(&mut self, cx: &mut Context<Self>) {
         let session = self.session.clone();
-        let dest = self
-            .active_workspace_dir()
-            .join(format!("{}.session.json", session.id));
+        let export_dir = desktop_state::state_root().join("exports");
+        let dest = export_dir.join(github::build_session_export_filename(
+            &session,
+            "session.json",
+        ));
         cx.spawn(async move |this, cx| {
             let res = cx
                 .background_executor()
                 .spawn(async move {
+                    std::fs::create_dir_all(&export_dir)?;
                     let json = github::export_session_json(&session)?;
                     std::fs::write(&dest, json)?;
                     Ok::<_, anyhow::Error>(dest)
@@ -2012,6 +2014,7 @@ impl PiDesktopApp {
                 match res {
                     Ok(dest) => {
                         this.aux_ui.export_notice = format!("Exported JSON: {}", dest.display());
+                        this.status_message = this.aux_ui.export_notice.clone();
                     }
                     Err(err) => this.aux_ui.export_notice = err.to_string(),
                 }
@@ -2023,22 +2026,22 @@ impl PiDesktopApp {
 
     pub fn export_active_session_html(&mut self, cx: &mut Context<Self>) {
         let session = self.session.clone();
-        let dest = self
-            .active_workspace_dir()
-            .join(format!("{}.html", session.id));
+        let export_dir = desktop_state::state_root().join("exports");
+        let dest = export_dir.join(github::build_session_export_filename(&session, "html"));
         cx.spawn(async move |this, cx| {
             let res = cx
                 .background_executor()
                 .spawn(async move {
-                    let (redacted_session, redacted_count) =
-                        github::redact_session_for_sharing(&session);
-                    let html = github::export_session_html(&redacted_session);
-                    std::fs::write(&dest, html).map(|()| (dest, redacted_count))
+                    std::fs::create_dir_all(&export_dir)?;
+                    let (html, redacted_count) = github::export_session_html_with_count(&session);
+                    std::fs::write(&dest, html)?;
+                    Ok::<_, anyhow::Error>((dest, redacted_count))
                 })
                 .await;
             let _ = this.update(cx, |this, cx| {
                 match res {
                     Ok((dest, redacted_count)) => {
+                        let _ = crate::open_external::launch_in_default_browser(dest.as_os_str());
                         let suffix = if redacted_count > 0 {
                             if this.language == Language::Chinese {
                                 format!("（已自动脱敏 {redacted_count} 处敏感密钥）")
@@ -2061,10 +2064,9 @@ impl PiDesktopApp {
     }
 
     pub fn share_active_session_gist(&mut self, cx: &mut Context<Self>) {
-        let (redacted_session, redacted_count) = github::redact_session_for_sharing(&self.session);
-        let md = github::export_session_markdown(&redacted_session);
-        let filename = format!("codex-session-{}.md", redacted_session.id);
-        let desc = format!("Codex Native session: {}", redacted_session.title);
+        let (md, redacted_count) = github::export_session_markdown_with_count(&self.session);
+        let filename = format!("codex-session-{}.md", self.session.id);
+        let desc = format!("Codex Native session: {}", self.session.title);
         let ws = self.active_workspace_dir();
         let proxy = self.preferences.proxy.clone();
         self.aux_ui.export_notice = self

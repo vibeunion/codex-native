@@ -1070,11 +1070,7 @@ impl Store {
     ) -> anyhow::Result<()> {
         let parent = self.path.parent().expect("state parent");
         fs::create_dir_all(parent)?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            fs::set_permissions(parent, fs::Permissions::from_mode(0o700))?;
-        }
+        ensure_private_writable_state_dir(parent)?;
         let _lock = self.lock_state()?;
         let disk_revision = self.disk_revision()?;
         let observed = *lock_unpoisoned(&self.observed_revision);
@@ -1089,11 +1085,7 @@ impl Store {
         let sessions_dir = self.sessions_dir();
         if !dirty_ops.is_empty() {
             fs::create_dir_all(&sessions_dir)?;
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                fs::set_permissions(&sessions_dir, fs::Permissions::from_mode(0o700))?;
-            }
+            ensure_private_writable_state_dir(&sessions_dir)?;
             for (id, op) in dirty_ops {
                 let base_path = sessions_dir.join(Self::session_filename(id));
                 let journal_path = sessions_dir.join(Self::session_journal_filename(id));
@@ -1276,6 +1268,29 @@ impl Store {
             Err(error) => Err(error.into()),
         }
     }
+}
+
+fn ensure_private_writable_state_dir(dir: &Path) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let meta = fs::metadata(dir)?;
+        let mode = meta.permissions().mode();
+        if mode & 0o200 == 0 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                format!("state directory is not writable: {}", dir.display()),
+            ));
+        }
+        if mode & 0o077 != 0 {
+            fs::set_permissions(dir, fs::Permissions::from_mode(0o700))?;
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = dir;
+    }
+    Ok(())
 }
 
 fn sync_parent_dir(dir: &Path) {
@@ -1763,11 +1778,7 @@ impl ProjectRegistryStore {
     pub fn save(&self, registry: &ProjectRegistry) -> anyhow::Result<()> {
         let parent = self.path.parent().expect("registry parent");
         fs::create_dir_all(parent)?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            fs::set_permissions(parent, fs::Permissions::from_mode(0o700))?;
-        }
+        ensure_private_writable_state_dir(parent)?;
         let _lock = acquire_state_lock(&parent.join("projects.lock"))
             .context("Failed locking project registry for save")?;
         let encoded = serde_json::to_vec_pretty(registry)?;

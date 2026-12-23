@@ -278,8 +278,8 @@ impl PiDesktopApp {
                 .filter_map(|(idx, img_att)| {
                     let key = format!("msg-img-{}-{idx}", message.id);
                     let img_res = self.cached_tool_image(&key, img_att)?;
-                    let mime = img_att.mime_type.clone();
-                    let b64 = img_att.data_base64.clone();
+                    let preview_att = img_att.clone();
+                    let preview_prefix = format!("sent-{}", message.id);
                     Some(
                         div()
                             .id(format!("user-msg-img-{}-{idx}", message.id))
@@ -290,25 +290,29 @@ impl PiDesktopApp {
                             .border_color(rgba(c.card_border))
                             .bg(rgb(c.card_bg))
                             .on_click(cx.listener(move |this, _, _, cx| {
-                                use base64::Engine as _;
-                                if let Ok(bytes) =
-                                    base64::engine::general_purpose::STANDARD.decode(&b64)
-                                {
-                                    let ext = if mime.contains("jpeg") || mime.contains("jpg") {
-                                        "jpg"
-                                    } else if mime.contains("webp") {
-                                        "webp"
-                                    } else {
-                                        "png"
-                                    };
-                                    let tmp_path = std::env::temp_dir()
-                                        .join(format!("cnx-sent-img-{idx}.{ext}"));
-                                    if std::fs::write(&tmp_path, bytes).is_ok() {
-                                        this.open_file_preview(
-                                            tmp_path.to_string_lossy().to_string(),
-                                            cx,
-                                        );
-                                    }
+                                // Write into the shared `cnx-image-previews` temp dir so
+                                // `review::load_preview_image_bytes` accepts the absolute
+                                // preview path; plain temp-dir files are rejected.
+                                let path = Self::write_image_attachment_preview(
+                                    &preview_prefix,
+                                    idx,
+                                    &preview_att,
+                                );
+                                if let Some(path) = path {
+                                    this.open_file_preview(path, cx);
+                                } else {
+                                    this.push_toast(
+                                        crate::toast_stack::ToastKind::Error,
+                                        this.tr("图片预览失败", "Image preview failed").to_string(),
+                                        Some(
+                                            this.tr(
+                                                "无法解码对话中的图片附件",
+                                                "Could not decode the chat image attachment",
+                                            )
+                                            .to_string(),
+                                        ),
+                                        cx,
+                                    );
                                 }
                             }))
                             .child(

@@ -1237,10 +1237,8 @@ impl PiDesktopApp {
                     } else {
                         self.export_active_session_markdown(cx);
                     }
-                    self.session
-                        .messages
-                        .push(Message::assistant(self.aux_ui.export_notice.clone()));
-                    self.persist_active_session();
+                    self.status_message =
+                        self.tr("正在导出会话…", "Exporting session…").to_string();
                     cx.notify();
                     return;
                 }

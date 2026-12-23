@@ -438,7 +438,16 @@ async fn git_output(
             if stderr.truncated {
                 diagnostic.push_str("\n[Git diagnostics truncated at 64 KiB]");
             }
-            bail!("Git exited with {status}: {}", diagnostic.trim());
+            // Never dump git's full usage/help output into the UI error banner.
+            let trimmed = diagnostic.trim();
+            let concise: String = trimmed.lines().take(4).collect::<Vec<_>>().join("\n");
+            let concise: String = concise.chars().take(600).collect();
+            let suffix = if concise.len() < trimmed.len() {
+                "\n…"
+            } else {
+                ""
+            };
+            bail!("Git exited with {status}: {concise}{suffix}");
         }
         Ok(stdout)
     })

@@ -83,7 +83,7 @@ impl PiDesktopApp {
                     div()
                         .v_flex()
                         .flex_1()
-                        .min_h_0()
+                        .min_h(px(160.))
                         .rounded(px(8.))
                         .border_1()
                         .border_color(rgba(colors.card_border))
@@ -181,6 +181,7 @@ impl PiDesktopApp {
                     .child(
                         div()
                             .v_flex()
+                            .flex_shrink_0()
                             .gap_1()
                             .child({
                                 let viewed_cnt = files
@@ -439,7 +440,7 @@ impl PiDesktopApp {
                         div()
                             .v_flex()
                             .flex_1()
-                            .min_h_0()
+                            .min_h(px(160.))
                             .rounded(px(8.))
                             .border_1()
                             .border_color(rgba(colors.card_border))

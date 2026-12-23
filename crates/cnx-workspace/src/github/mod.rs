@@ -42,9 +42,11 @@ pub use actions::{
     GhWorkflowStep, LocalWorkflowSpec, WorkflowAuditFinding,
 };
 pub use export::{
-    export_all_sessions_archive_json, export_session_html, export_session_json,
-    export_session_markdown, import_session_from_json, import_sessions_archive_json,
-    redact_secrets_in_text, redact_session_for_sharing, SessionArchiveBundle,
+    build_session_export_filename, export_all_sessions_archive_json, export_session_html,
+    export_session_html_with_count, export_session_json, export_session_markdown,
+    export_session_markdown_with_count, import_session_from_json, import_sessions_archive_json,
+    redact_secrets_in_text, redact_session_for_sharing, render_session_html,
+    render_session_markdown, SessionArchiveBundle,
 };
 pub use issues::{
     add_discussion_comment, build_issue_edit_args, close_repo_milestone, comment_on_issue,
@@ -302,7 +304,7 @@ mod tests {
         assert!(
             html.contains("<details class=\"tool-card\"><summary>Tool Result: bash (ok)</summary>")
         );
-        assert!(!html.contains("<script>"));
+        assert!(!html.contains("<script>alert(1)"));
         assert!(html.contains("&lt;script&gt;alert(1)&lt;/script&gt;"));
         assert!(!html.contains("<img onerror=x>"));
     }

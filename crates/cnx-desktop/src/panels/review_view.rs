@@ -39,6 +39,7 @@ impl PiDesktopApp {
         let header = div()
             .id("side-pane-island-header")
             .h_flex()
+            .flex_shrink_0()
             .items_center()
             .h(px(48.))
             .pl_3()
@@ -206,6 +207,7 @@ impl PiDesktopApp {
         let tabs_bar =
             div()
                 .h_flex()
+                .flex_shrink_0()
                 .items_center()
                 .justify_between()
                 .gap(px(4.))
@@ -391,7 +393,7 @@ impl PiDesktopApp {
                 )
             })
             .child(content)
-            .child(div().px_3().pb_3().child(git_footer))
+            .child(div().flex_shrink_0().px_3().pb_3().child(git_footer))
             .into_any_element()
     }
 }
