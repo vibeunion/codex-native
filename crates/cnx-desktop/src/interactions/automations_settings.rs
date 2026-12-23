@@ -261,10 +261,26 @@ impl PiDesktopApp {
             return;
         }
 
-        self.native_ui
-            .voice_input
-            .update_config(self.effective_voice_config());
+        let chinese = self.language == Language::Chinese;
+        let config = self.effective_voice_config();
+        self.native_ui.voice_input.update_config(config.clone());
         self.aux_ui.voice_prefix = Some(self.input_state.read(cx).value().to_string());
+        if let Some(issue) = voice_input::voice_readiness_issue(&config) {
+            let message = voice_input::voice_readiness_message(&issue, chinese);
+            self.aux_ui.voice_prefix = None;
+            self.native_ui.voice_status = voice_input::VoiceStatus::Error(message.clone());
+            self.status_message = message.clone();
+            self.push_toast(
+                crate::toast_stack::ToastKind::Error,
+                self.tr("语音输入不可用", "Voice input unavailable")
+                    .to_string(),
+                Some(message),
+                cx,
+            );
+            self.focus_composer(window, cx);
+            cx.notify();
+            return;
+        }
         match self.native_ui.voice_input.start() {
             Ok(()) => {
                 self.native_ui.voice_status = voice_input::VoiceStatus::Recording;
@@ -277,9 +293,17 @@ impl PiDesktopApp {
                 self.poll_voice_events(window, cx);
             }
             Err(error) => {
+                let message = voice_input::localize_voice_error(&error.to_string(), chinese);
                 self.aux_ui.voice_prefix = None;
-                self.native_ui.voice_status = voice_input::VoiceStatus::Error(error.to_string());
-                self.status_message = error.to_string();
+                self.native_ui.voice_status = voice_input::VoiceStatus::Error(message.clone());
+                self.status_message = message.clone();
+                self.push_toast(
+                    crate::toast_stack::ToastKind::Error,
+                    self.tr("语音输入不可用", "Voice input unavailable")
+                        .to_string(),
+                    Some(message),
+                    cx,
+                );
             }
         }
         self.focus_composer(window, cx);
@@ -348,8 +372,16 @@ impl PiDesktopApp {
                 self.focus_composer(window, cx);
             }
             voice_input::VoiceEvent::Error(error) => {
-                self.native_ui.voice_status = voice_input::VoiceStatus::Error(error.clone());
-                self.status_message = error;
+                let message =
+                    voice_input::localize_voice_error(&error, self.language == Language::Chinese);
+                self.native_ui.voice_status = voice_input::VoiceStatus::Error(message.clone());
+                self.status_message = message.clone();
+                self.push_toast(
+                    crate::toast_stack::ToastKind::Error,
+                    self.tr("语音输入出错", "Voice input error").to_string(),
+                    Some(message),
+                    cx,
+                );
             }
             voice_input::VoiceEvent::Finished => {
                 if !matches!(

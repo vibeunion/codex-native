@@ -46,17 +46,29 @@ impl PiDesktopApp {
             self.native_ui.voice_status,
             voice_input::VoiceStatus::Transcribing
         );
+        let voice_error = match &self.native_ui.voice_status {
+            voice_input::VoiceStatus::Error(message) if !message.trim().is_empty() => {
+                Some(message.clone())
+            }
+            _ => None,
+        };
         let voice_icon = if voice_recording {
             Glyph::MicOff
         } else {
             Glyph::Mic
         };
         let voice_label = if voice_recording {
-            self.tr("停止语音输入", "Stop voice input")
+            self.tr("停止语音输入", "Stop voice input").to_string()
         } else if voice_transcribing {
-            self.tr("正在转写", "Transcribing")
+            self.tr("正在转写", "Transcribing").to_string()
+        } else if let Some(error) = voice_error.as_ref() {
+            format!(
+                "{}: {}",
+                self.tr("语音输入不可用", "Voice input unavailable"),
+                error
+            )
         } else {
-            self.tr("语音输入", "Voice input")
+            self.tr("语音输入", "Voice input").to_string()
         };
         let drag_border = rgb(c.link);
         let drag_bg = rgba(c.card_user_bg);
@@ -1022,8 +1034,8 @@ impl PiDesktopApp {
                                                                 composer_toolbar::icon_button("voice-input", voice_icon)
                                                                     .ghost()
                                                                     .disabled(voice_transcribing || self.aux_ui.audio_transcribing)
-                                                                    .tooltip(voice_label)
-                                                                    .accessibility_label(voice_label)
+                                                                    .tooltip(voice_label.clone())
+                                                                    .accessibility_label(voice_label.clone())
                                                                     .on_click(cx.listener(
                                                                         |this, _, window, cx| {
                                                                             this.toggle_voice_input(window, cx)
