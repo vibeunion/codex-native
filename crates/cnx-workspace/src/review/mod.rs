@@ -349,6 +349,43 @@ pub fn is_git_unavailable_message(text: &str) -> bool {
         || text.contains("Git could not be started")
 }
 
+pub(crate) fn not_a_git_repository_error() -> anyhow::Error {
+    anyhow::anyhow!(
+        "当前目录尚未初始化 Git 仓库：无法查看未暂存 / 已暂存变更。可点击下方按钮初始化 Git 仓库，或切换到已有 Git 仓库目录。 / Current directory is not a Git repository: unstaged and staged diffs require Git version control. Click below to initialize a Git repository or open an existing repository."
+    )
+}
+
+/// Returns true when an error message means the workspace directory is outside
+/// a Git working tree (as opposed to `git` being uninstalled or broken).
+pub fn is_not_git_repository_message(text: &str) -> bool {
+    let trimmed = text.trim();
+    let lower = trimmed.to_ascii_lowercase();
+    trimmed.contains("尚未初始化 Git 仓库")
+        || trimmed.contains("不是 Git 仓库")
+        || lower.contains("not a git repository")
+        || (lower.contains("unknown option") && lower.contains("cached") && lower.contains("129"))
+}
+
+pub(crate) async fn ensure_git_worktree(workspace: &Path) -> Result<()> {
+    match git_output(workspace, &["rev-parse", "--is-inside-work-tree"], 256).await {
+        Ok(out) => {
+            if String::from_utf8_lossy(&out.bytes).trim() == "true" {
+                Ok(())
+            } else {
+                Err(not_a_git_repository_error())
+            }
+        }
+        Err(err) => {
+            let msg = format!("{err:#}");
+            if is_git_unavailable_message(&msg) || msg.contains("Git timed out") {
+                Err(err)
+            } else {
+                Err(not_a_git_repository_error())
+            }
+        }
+    }
+}
+
 fn map_git_spawn_error(err: std::io::Error) -> anyhow::Error {
     if err.kind() == std::io::ErrorKind::NotFound {
         git_missing_error()
@@ -779,9 +816,25 @@ mod tests {
     #[tokio::test]
     async fn non_repository_is_an_error_not_a_clean_tree() {
         let directory = tempfile::tempdir().unwrap();
-        assert!(snapshot(directory.path(), ReviewMode::Unstaged, None)
-            .await
-            .is_err());
+        for mode in [
+            ReviewMode::Unstaged,
+            ReviewMode::Staged,
+            ReviewMode::Untracked,
+        ] {
+            let err = snapshot(directory.path(), mode, None)
+                .await
+                .err()
+                .expect("non-git workspace must return an error");
+            let msg = format!("{err:#}");
+            assert!(
+                is_not_git_repository_message(&msg) || is_git_unavailable_message(&msg),
+                "unexpected non-repo message for {mode:?}: {msg}"
+            );
+            assert!(
+                !msg.contains("unknown option"),
+                "leaked git 129 error: {msg}"
+            );
+        }
     }
 
     #[tokio::test]

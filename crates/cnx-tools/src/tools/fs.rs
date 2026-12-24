@@ -280,10 +280,14 @@ impl Tool for WriteFileTool {
             tracker.check_before_modify(&full_path, !force)?;
         }
         if let Some(parent) = full_path.parent() {
-            tokio::fs::create_dir_all(parent).await?;
+            tokio::fs::create_dir_all(parent)
+                .await
+                .map_err(|err| annotate_fs_write_error(err, parent))?;
         }
 
-        tokio::fs::write(&full_path, content).await?;
+        tokio::fs::write(&full_path, content)
+            .await
+            .map_err(|err| annotate_fs_write_error(err, &full_path))?;
         if let Some(tracker) = &self.read_tracker {
             tracker.record_write(&full_path, content);
         }
@@ -389,7 +393,9 @@ impl Tool for EditFileTool {
         new_content.push_str(&content[..first_pos]);
         new_content.push_str(replacement);
         new_content.push_str(&content[first_pos + target.len()..]);
-        tokio::fs::write(&full_path, &new_content).await?;
+        tokio::fs::write(&full_path, &new_content)
+            .await
+            .map_err(|err| annotate_fs_write_error(err, &full_path))?;
         if let Some(tracker) = &self.read_tracker {
             tracker.record_write(&full_path, &new_content);
         }
@@ -400,6 +406,24 @@ impl Tool for EditFileTool {
             full_path
         ))
     }
+}
+
+fn annotate_fs_write_error(err: std::io::Error, target: &std::path::Path) -> anyhow::Error {
+    let is_perm =
+        err.kind() == std::io::ErrorKind::PermissionDenied || err.raw_os_error() == Some(5);
+    if is_perm {
+        if cnx_protocol::paths::is_current_process_low_integrity() {
+            return anyhow::Error::new(err).context(format!(
+                "Write blocked on '{}' because the host process token is running at Windows Low Integrity (MIC S-1-16-4096 No-Write-Up). Modifying target folder NTFS DACLs without fixing the application install directory integrity label `(OI)(CI)M` from an elevated Administrator prompt (or clicking the host banner repair button) will not resolve this",
+                target.display()
+            ));
+        }
+        return anyhow::Error::new(err).context(format!(
+            "Permission denied writing '{}' (check file read-only attributes, process file locks, or directory ACLs)",
+            target.display()
+        ));
+    }
+    anyhow::Error::new(err).context(format!("Failed writing '{}'", target.display()))
 }
 
 #[cfg(test)]

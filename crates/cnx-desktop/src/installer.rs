@@ -591,13 +591,18 @@ fn install_from_exe_to_dir(source_exe: &Path, install_dir: &Path) -> Result<Vec<
     let (info, copied_companions) = copy_install_payload_to_dir(source_exe, install_dir)?;
 
     #[cfg(windows)]
-    if info
-        .install_dir
-        .join(windows_tools::COREUTILS_DIR_NAME)
-        .join(windows_tools::COREUTILS_EXE_NAME)
-        .is_file()
     {
-        windows::setup_bundled_coreutils(&info.install_dir)?;
+        if info
+            .install_dir
+            .join(windows_tools::COREUTILS_DIR_NAME)
+            .join(windows_tools::COREUTILS_EXE_NAME)
+            .is_file()
+        {
+            windows::setup_bundled_coreutils(&info.install_dir)?;
+        }
+        // Ensure the installation tree carries Medium Integrity (OI)(CI)M so upgrades into
+        // previously polluted directories never cause Windows MIC to launch the app at Low IL.
+        let _ = cnx_protocol::paths::ensure_windows_medium_integrity_tree(&info.install_dir);
     }
 
     Ok(copied_companions)

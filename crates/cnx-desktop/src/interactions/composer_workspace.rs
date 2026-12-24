@@ -2725,6 +2725,15 @@ impl PiDesktopApp {
         cx: &mut Context<Self>,
     ) {
         self.preferences.sandbox_mode = mode;
+        if self.session.sandbox_mode_override.is_some() {
+            self.session.sandbox_mode_override = None;
+        }
+        if self.project_overrides.sandbox_mode.is_some() {
+            self.project_overrides.sandbox_mode = None;
+        }
+        if mode != cnx_runtime::SandboxMode::ReadOnly {
+            self.plan_mode_sessions.remove(&self.session.id);
+        }
         self.persist_active_session();
         cx.notify();
     }

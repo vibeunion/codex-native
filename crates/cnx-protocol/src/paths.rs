@@ -7,28 +7,113 @@ pub fn user_home_dir() -> Option<PathBuf> {
         .map(PathBuf::from)
 }
 
-fn default_fallback_parent_dir() -> Option<PathBuf> {
+/// Queries the Windows Mandatory Integrity Control (MIC) RID of the current process token
+/// (e.g. `0x1000` Low, `0x2000` Medium, `0x3000` High). Returns `None` on non-Windows.
+pub fn current_process_integrity_rid() -> Option<u32> {
+    #[cfg(windows)]
+    {
+        windows_integrity::current_process_integrity_rid()
+    }
+    #[cfg(not(windows))]
+    {
+        None
+    }
+}
+
+/// Returns `true` when the current Windows process is running below Medium Integrity (`RID < 0x2000`),
+/// where Windows MIC `No-Write-Up` blocks writes to normal Medium-IL user directories (`os error 5`).
+pub fn is_current_process_low_integrity() -> bool {
+    current_process_integrity_rid().is_some_and(|rid| rid < 0x2000)
+}
+
+/// Normalizes `dir` and its descendants to Windows Medium Integrity (`(OI)(CI)M`) via hidden
+/// `icacls.exe`, clearing accidental Low-IL `(OI)(CI)L` inheritance on install or state trees.
+pub fn ensure_windows_medium_integrity_tree(dir: &Path) -> bool {
+    #[cfg(windows)]
+    {
+        if !dir.exists() {
+            return false;
+        }
+        let mut cmd = std::process::Command::new("icacls.exe");
+        crate::process::hide_std_console_window(&mut cmd);
+        cmd.arg(dir)
+            .args(["/setintegritylevel", "(OI)(CI)M", "/T", "/C", "/Q"])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .is_ok_and(|s| s.success())
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = dir;
+        true
+    }
+}
+
+/// Returns `%USERPROFILE%\AppData\LocalLow` when derivable from Windows environment variables.
+pub fn windows_locallow_parent_dir() -> Option<PathBuf> {
+    if let Some(profile) = std::env::var_os("USERPROFILE")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+    {
+        return Some(profile.join("AppData").join("LocalLow"));
+    }
     std::env::var_os("LOCALAPPDATA")
         .filter(|v| !v.is_empty())
         .map(PathBuf::from)
-        .or_else(|| {
-            std::env::var_os("XDG_DATA_HOME")
-                .filter(|v| !v.is_empty())
-                .map(PathBuf::from)
-        })
-        .or_else(|| Some(std::env::temp_dir()))
+        .and_then(|local| local.parent().map(|appdata| appdata.join("LocalLow")))
 }
 
-/// Returns a user-writable fallback managed state root (e.g. `%LOCALAPPDATA%\codex-native`)
-/// distinct from `current_root`, used when an individual workspace state subdirectory under
-/// `current_root` has broken or Administrator-owned permissions.
-pub fn default_fallback_managed_data_dir(current_root: &Path) -> Option<PathBuf> {
-    let parent = default_fallback_parent_dir().filter(|p| !p.as_os_str().is_empty())?;
-    let mut fallback = parent.join("codex-native");
-    if fallback == current_root {
-        fallback = parent.join("codex-native-user");
+pub fn default_fallback_parent_dirs() -> Vec<PathBuf> {
+    let mut out = Vec::with_capacity(4);
+    let mut push_unique = |cand: Option<PathBuf>| {
+        if let Some(p) = cand.filter(|p| !p.as_os_str().is_empty()) {
+            if !out.contains(&p) {
+                out.push(p);
+            }
+        }
+    };
+    push_unique(
+        std::env::var_os("LOCALAPPDATA")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from),
+    );
+    push_unique(
+        std::env::var_os("XDG_DATA_HOME")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from),
+    );
+    if cfg!(windows) || is_current_process_low_integrity() {
+        push_unique(windows_locallow_parent_dir());
     }
-    Some(fallback)
+    push_unique(Some(std::env::temp_dir()));
+    out
+}
+
+/// Returns ordered user-writable fallback managed state roots distinct from `current_root`
+/// (on Windows: `%LOCALAPPDATA%\codex-native`, `%USERPROFILE%\AppData\LocalLow\codex-native`,
+/// then `%TEMP%\codex-native`). `LocalLow` carries `(OI)(CI)LW` so even a Low-IL process can
+/// persist sessions and settings without `ERROR_ACCESS_DENIED (os error 5)`.
+pub fn default_fallback_managed_data_dirs(current_root: &Path) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    for parent in default_fallback_parent_dirs() {
+        let mut fallback = parent.join("codex-native");
+        if fallback == current_root {
+            fallback = parent.join("codex-native-user");
+        }
+        if fallback != current_root && !out.contains(&fallback) {
+            out.push(fallback);
+        }
+    }
+    out
+}
+
+/// Returns the highest-priority fallback managed state root distinct from `current_root`.
+pub fn default_fallback_managed_data_dir(current_root: &Path) -> Option<PathBuf> {
+    default_fallback_managed_data_dirs(current_root)
+        .into_iter()
+        .next()
 }
 
 pub fn default_managed_data_dir() -> Option<PathBuf> {
@@ -43,9 +128,9 @@ pub fn default_managed_data_dir() -> Option<PathBuf> {
     DEFAULT_DIR
         .get_or_init(|| {
             let primary = resolve_managed_data_dir(None, user_home_dir())?;
-            Some(ensure_writable_managed_data_dir(
-                primary,
-                default_fallback_parent_dir(),
+            let fallbacks = default_fallback_parent_dirs();
+            Some(ensure_writable_managed_data_dir_candidates(
+                primary, &fallbacks,
             ))
         })
         .clone()
@@ -379,6 +464,40 @@ fn copy_readable_state_tree(src: &Path, dst: &Path, depth: usize) {
     }
 }
 
+/// Ensures the managed state directory is writable across an ordered chain of fallback parents
+/// (for example `%LOCALAPPDATA%` -> `%USERPROFILE%\AppData\LocalLow` -> `%TEMP%` on Windows),
+/// migrating readable history into the first fully writable candidate.
+pub fn ensure_writable_managed_data_dir_candidates(
+    primary: PathBuf,
+    fallback_parents: &[PathBuf],
+) -> PathBuf {
+    if is_state_tree_writable(&primary) {
+        return primary;
+    }
+    let mut readable_sources = vec![primary.clone()];
+    for parent in fallback_parents {
+        if parent.as_os_str().is_empty() {
+            continue;
+        }
+        let mut fallback = parent.join("codex-native");
+        if fallback == primary {
+            fallback = parent.join("codex-native-user");
+        }
+        if is_state_tree_writable(&fallback) {
+            for src in &readable_sources {
+                if src != &fallback && src.is_dir() {
+                    copy_readable_state_tree(src, &fallback, 0);
+                }
+            }
+            return fallback;
+        }
+        if fallback.is_dir() && !readable_sources.contains(&fallback) {
+            readable_sources.push(fallback);
+        }
+    }
+    primary
+}
+
 /// Ensures the managed state directory is writable, falling back to `<fallback_parent>/codex-native`
 /// (e.g. `%LOCALAPPDATA%\codex-native` on Windows) and migrating readable history if the primary
 /// `.local/share/codex-native` tree has broken or Administrator-owned permissions.
@@ -386,21 +505,128 @@ pub fn ensure_writable_managed_data_dir(
     primary: PathBuf,
     fallback_parent: Option<PathBuf>,
 ) -> PathBuf {
-    if is_state_tree_writable(&primary) {
-        return primary;
+    match fallback_parent.filter(|p| !p.as_os_str().is_empty()) {
+        Some(parent) => ensure_writable_managed_data_dir_candidates(primary, &[parent]),
+        None => {
+            let _ = is_state_tree_writable(&primary);
+            primary
+        }
     }
-    let Some(parent) = fallback_parent.filter(|p| !p.as_os_str().is_empty()) else {
-        return primary;
-    };
-    let mut fallback = parent.join("codex-native");
-    if fallback == primary {
-        fallback = parent.join("codex-native-user");
+}
+
+#[cfg(windows)]
+mod windows_integrity {
+    use core::ffi::c_void;
+    use std::ptr::null_mut;
+
+    const TOKEN_QUERY: u32 = 0x0008;
+    const TOKEN_INTEGRITY_LEVEL_CLASS: u32 = 25;
+
+    #[repr(C)]
+    struct SidAndAttributes {
+        sid: *mut c_void,
+        attributes: u32,
     }
-    if fs::create_dir_all(&fallback).is_ok() && probe_dir_write(&fallback) {
-        copy_readable_state_tree(&primary, &fallback, 0);
-        return fallback;
+
+    #[repr(C)]
+    struct TokenMandatoryLabel {
+        label: SidAndAttributes,
     }
-    primary
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetCurrentProcess() -> isize;
+        fn CloseHandle(handle: isize) -> i32;
+    }
+
+    #[link(name = "advapi32")]
+    extern "system" {
+        fn OpenProcessToken(
+            process_handle: isize,
+            desired_access: u32,
+            token_handle: *mut isize,
+        ) -> i32;
+        fn GetTokenInformation(
+            token_handle: isize,
+            token_information_class: u32,
+            token_information: *mut c_void,
+            token_information_length: u32,
+            return_length: *mut u32,
+        ) -> i32;
+        fn GetSidSubAuthorityCount(psid: *mut c_void) -> *mut u8;
+        fn GetSidSubAuthority(psid: *mut c_void, n_sub_authority: u32) -> *mut u32;
+    }
+
+    struct HandleGuard(isize);
+    impl Drop for HandleGuard {
+        fn drop(&mut self) {
+            if self.0 != 0 {
+                // SAFETY: Valid Win32 token handle opened by `OpenProcessToken`.
+                unsafe {
+                    let _ = CloseHandle(self.0);
+                }
+            }
+        }
+    }
+
+    pub(super) fn current_process_integrity_rid() -> Option<u32> {
+        let mut token: isize = 0;
+        // SAFETY: `GetCurrentProcess` pseudo-handle passed to `OpenProcessToken`.
+        if unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) } == 0
+            || token == 0
+        {
+            return None;
+        }
+        let _guard = HandleGuard(token);
+        let mut needed: u32 = 0;
+        // SAFETY: First call queries required buffer size for `TokenIntegrityLevel`.
+        unsafe {
+            let _ = GetTokenInformation(
+                token,
+                TOKEN_INTEGRITY_LEVEL_CLASS,
+                null_mut(),
+                0,
+                &mut needed,
+            );
+        }
+        if needed == 0 || needed > 4096 {
+            return None;
+        }
+        let mut aligned = vec![0u64; (needed as usize).div_ceil(8)];
+        // SAFETY: `aligned` is 8-byte aligned and holds at least `needed` bytes.
+        let ok = unsafe {
+            GetTokenInformation(
+                token,
+                TOKEN_INTEGRITY_LEVEL_CLASS,
+                aligned.as_mut_ptr().cast::<c_void>(),
+                needed,
+                &mut needed,
+            )
+        };
+        if ok == 0 {
+            return None;
+        }
+        // SAFETY: `TokenMandatoryLabel` was populated by `GetTokenInformation`.
+        unsafe {
+            let tml = &*(aligned.as_ptr().cast::<TokenMandatoryLabel>());
+            if tml.label.sid.is_null() {
+                return None;
+            }
+            let count_ptr = GetSidSubAuthorityCount(tml.label.sid);
+            if count_ptr.is_null() {
+                return None;
+            }
+            let count = u32::from(*count_ptr);
+            if count == 0 {
+                return None;
+            }
+            let rid_ptr = GetSidSubAuthority(tml.label.sid, count - 1);
+            if rid_ptr.is_null() {
+                return None;
+            }
+            Some(*rid_ptr)
+        }
+    }
 }
 
 /// Strips Windows extended-length verbatim prefixes (`\\?\C:\...` -> `C:\...` and
@@ -742,6 +968,40 @@ mod tests {
                 .is_file());
         }
 
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn multi_tier_fallback_skips_unwritable_first_tier_and_migrates_history() {
+        use std::os::unix::fs::PermissionsExt;
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let base = std::env::temp_dir().join(format!("cnx_multitier_fb_{nanos}"));
+        let primary = base.join("primary");
+        let tier1_parent = base.join("localappdata");
+        let tier1_root = tier1_parent.join("codex-native");
+        let tier2_parent = base.join("locallow");
+        let ws_sub = primary.join("c224c53bad607ffb");
+        std::fs::create_dir_all(&ws_sub).unwrap();
+        std::fs::create_dir_all(&tier1_root).unwrap();
+        std::fs::write(ws_sub.join("desktop.json"), br#"{"store_revision":9}"#).unwrap();
+
+        std::fs::set_permissions(&ws_sub, std::fs::Permissions::from_mode(0o555)).unwrap();
+        std::fs::set_permissions(&tier1_root, std::fs::Permissions::from_mode(0o555)).unwrap();
+
+        let chosen = super::ensure_writable_managed_data_dir_candidates(
+            primary.clone(),
+            &[tier1_parent.clone(), tier2_parent.clone()],
+        );
+
+        std::fs::set_permissions(&ws_sub, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::fs::set_permissions(&tier1_root, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        assert_eq!(chosen, tier2_parent.join("codex-native"));
+        assert!(chosen.join("c224c53bad607ffb/desktop.json").is_file());
         let _ = std::fs::remove_dir_all(&base);
     }
 }

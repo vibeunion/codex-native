@@ -257,7 +257,7 @@ impl SavedDesktop {
 }
 pub struct Store {
     pub(super) path: PathBuf,
-    fallback_path: Option<PathBuf>,
+    fallback_paths: Vec<PathBuf>,
     pub(super) observed_revision: Mutex<Option<u64>>,
     #[cfg(unix)]
     observed_file_stamp: Mutex<Option<FileStamp>>,
@@ -591,7 +591,7 @@ impl Store {
     pub fn for_path(path: PathBuf) -> Self {
         Self {
             path,
-            fallback_path: None,
+            fallback_paths: Vec::new(),
             observed_revision: Mutex::new(None),
             #[cfg(unix)]
             observed_file_stamp: Mutex::new(None),
@@ -612,8 +612,9 @@ impl Store {
 
     pub fn for_workspace(workspace: &Path) -> Self {
         let root = state_root();
-        let fallback_root = cnx_protocol::paths::default_fallback_managed_data_dir(&root);
-        Self::for_workspace_with_fallback(&root, fallback_root.as_deref(), workspace)
+        let fallback_roots = cnx_protocol::paths::default_fallback_managed_data_dirs(&root);
+        let refs: Vec<&Path> = fallback_roots.iter().map(PathBuf::as_path).collect();
+        Self::for_workspace_with_fallbacks(&root, &refs, workspace)
     }
 
     pub fn for_workspace_with_fallback(
@@ -621,71 +622,126 @@ impl Store {
         fallback_root: Option<&Path>,
         workspace: &Path,
     ) -> Self {
+        match fallback_root {
+            Some(fb) => Self::for_workspace_with_fallbacks(root, &[fb], workspace),
+            None => Self::for_workspace_with_fallbacks(root, &[], workspace),
+        }
+    }
+
+    pub fn for_workspace_with_fallbacks(
+        root: &Path,
+        fallback_roots: &[&Path],
+        workspace: &Path,
+    ) -> Self {
         let hash_hex = Self::workspace_hash_hex(workspace);
         let primary_ws_dir = root.join(&hash_hex);
         let primary_json = primary_ws_dir.join("desktop.json");
-        if let Some(fb_root) = fallback_root.filter(|fb| *fb != root) {
-            let fallback_ws_dir = fb_root.join(&hash_hex);
-            let fallback_json = fallback_ws_dir.join("desktop.json");
-            if !cnx_protocol::paths::is_workspace_state_dir_writable(&primary_ws_dir) {
-                if cnx_protocol::paths::migrate_workspace_state_dir(
-                    &primary_ws_dir,
-                    &fallback_ws_dir,
-                ) {
-                    return Self::for_path(fallback_json);
-                }
-            } else if fallback_json.is_file()
-                && cnx_protocol::paths::is_workspace_state_dir_writable(&fallback_ws_dir)
-            {
-                // Keep using a previously migrated fallback store if it holds newer state
-                // than the primary tree so restarts never lose fallback-saved sessions.
-                let fallback_rev = read_desktop_revision(&fallback_json);
-                let primary_rev = read_desktop_revision(&primary_json);
-                if fallback_rev.is_some() && (primary_rev.is_none() || fallback_rev > primary_rev) {
-                    return Self::for_path(fallback_json);
+        let mut candidates: Vec<(PathBuf, PathBuf)> = Vec::new();
+        for fb_root in fallback_roots {
+            if *fb_root == root || fb_root.as_os_str().is_empty() {
+                continue;
+            }
+            let ws_dir = fb_root.join(&hash_hex);
+            let json = ws_dir.join("desktop.json");
+            if json != primary_json && !candidates.iter().any(|(_, existing)| existing == &json) {
+                candidates.push((ws_dir, json));
+            }
+        }
+        if candidates.is_empty() {
+            return Self::for_path(primary_json);
+        }
+
+        if !cnx_protocol::paths::is_workspace_state_dir_writable(&primary_ws_dir) {
+            for (idx, (fb_ws_dir, fb_json)) in candidates.iter().enumerate() {
+                if cnx_protocol::paths::migrate_workspace_state_dir(&primary_ws_dir, fb_ws_dir)
+                    && cnx_protocol::paths::is_workspace_state_dir_writable(fb_ws_dir)
+                {
+                    for (earlier_ws_dir, _) in &candidates[..idx] {
+                        if earlier_ws_dir.is_dir() {
+                            let _ = cnx_protocol::paths::migrate_workspace_state_dir(
+                                earlier_ws_dir,
+                                fb_ws_dir,
+                            );
+                        }
+                    }
+                    let mut store = Self::for_path(fb_json.clone());
+                    store.fallback_paths = candidates[idx + 1..]
+                        .iter()
+                        .map(|(_, j)| j.clone())
+                        .collect();
+                    return store;
                 }
             }
-            let mut store = Self::for_path(primary_json);
-            store.fallback_path = Some(fallback_json);
-            return store;
+        } else {
+            // Keep using the highest-revision writable fallback store (including LocalLow)
+            // if it holds newer state than primary so restarts after Low-IL repair never lose chats.
+            let mut best_rev = read_desktop_revision(&primary_json);
+            let mut chosen_idx: Option<usize> = None;
+            for (idx, (fb_ws_dir, fb_json)) in candidates.iter().enumerate() {
+                if fb_json.is_file()
+                    && cnx_protocol::paths::is_workspace_state_dir_writable(fb_ws_dir)
+                {
+                    let fb_rev = read_desktop_revision(fb_json);
+                    if fb_rev.is_some() && (best_rev.is_none() || fb_rev > best_rev) {
+                        best_rev = fb_rev;
+                        chosen_idx = Some(idx);
+                    }
+                }
+            }
+            if let Some(idx) = chosen_idx {
+                let mut store = Self::for_path(candidates[idx].1.clone());
+                store.fallback_paths = candidates
+                    .iter()
+                    .enumerate()
+                    .filter(|(i, _)| *i != idx)
+                    .map(|(_, (_, j))| j.clone())
+                    .collect();
+                return store;
+            }
         }
-        Self::for_path(primary_json)
+
+        let mut store = Self::for_path(primary_json);
+        store.fallback_paths = candidates.into_iter().map(|(_, j)| j).collect();
+        store
     }
 
-    /// Migrates this store to its configured user-writable fallback directory when a runtime
-    /// save hits `PermissionDenied` (`os error 5` on Windows) due to ACLs or security filters.
+    /// Migrates this store to the next user-writable fallback directory in its chain when a
+    /// runtime save hits `PermissionDenied` (`os error 5` on Windows) due to ACLs or Low-IL MIC.
     pub fn try_migrate_to_fallback_on_permission_error(&mut self, err: &anyhow::Error) -> bool {
         if !is_permission_denied_error(err) {
             return false;
         }
-        let Some(fallback_path) = self.fallback_path.take() else {
-            return false;
-        };
-        if fallback_path == self.path {
-            return false;
+        while !self.fallback_paths.is_empty() {
+            let fallback_path = self.fallback_paths.remove(0);
+            if fallback_path == self.path {
+                continue;
+            }
+            let (Some(src_ws_dir), Some(dst_ws_dir)) = (self.path.parent(), fallback_path.parent())
+            else {
+                continue;
+            };
+            if !cnx_protocol::paths::migrate_workspace_state_dir(src_ws_dir, dst_ws_dir)
+                || !cnx_protocol::paths::is_workspace_state_dir_writable(dst_ws_dir)
+            {
+                continue;
+            }
+            tracing::warn!(
+                "Migrating desktop state store from {} to {} after permission error: {err:#}",
+                self.path.display(),
+                fallback_path.display()
+            );
+            self.path = fallback_path;
+            #[cfg(unix)]
+            {
+                *lock_unpoisoned(&self.observed_file_stamp) = None;
+            }
+            *lock_unpoisoned(&self.last_written_meta_hash) = None;
+            if let Ok(rev) = self.disk_revision() {
+                *lock_unpoisoned(&self.observed_revision) = rev;
+            }
+            return true;
         }
-        let (Some(src_ws_dir), Some(dst_ws_dir)) = (self.path.parent(), fallback_path.parent())
-        else {
-            return false;
-        };
-        if !cnx_protocol::paths::migrate_workspace_state_dir(src_ws_dir, dst_ws_dir) {
-            return false;
-        }
-        tracing::warn!(
-            "Migrating desktop state store from {} to {} after permission error: {err:#}",
-            self.path.display(),
-            fallback_path.display()
-        );
-        self.path = fallback_path;
-        #[cfg(unix)]
-        {
-            *lock_unpoisoned(&self.observed_file_stamp) = None;
-        }
-        *lock_unpoisoned(&self.last_written_meta_hash) = None;
-        if let Ok(rev) = self.disk_revision() {
-            *lock_unpoisoned(&self.observed_revision) = rev;
-        }
-        true
+        false
     }
 
     pub fn for_workspace_in_root(root: &Path, workspace: &Path) -> Self {
@@ -1850,5 +1906,42 @@ mod lock_recovery_tests {
         let loaded = migrated_store.load().unwrap();
         assert_eq!(loaded.active_id, "migrated-session");
         migrated_store.save(&loaded).unwrap();
+    }
+
+    #[test]
+    fn store_for_workspace_with_fallbacks_selects_highest_revision_tier() {
+        let dir = tempdir().unwrap();
+        let primary_root = dir.path().join("primary");
+        let local_fb = dir.path().join("local");
+        let locallow_fb = dir.path().join("locallow");
+        let ws = dir.path().join("repo-lowil-repaired");
+        let hash = Store::workspace_hash_hex(&ws);
+
+        for (root, rev, active) in [
+            (&primary_root, 2u64, "old-primary"),
+            (&local_fb, 5u64, "mid-local"),
+            (&locallow_fb, 9u64, "latest-locallow"),
+        ] {
+            let ws_dir = root.join(&hash);
+            std::fs::create_dir_all(&ws_dir).unwrap();
+            std::fs::write(
+                ws_dir.join("desktop.json"),
+                format!(r#"{{"store_revision":{rev},"active_id":"{active}"}}"#),
+            )
+            .unwrap();
+        }
+
+        let reopened = Store::for_workspace_with_fallbacks(
+            &primary_root,
+            &[local_fb.as_path(), locallow_fb.as_path()],
+            &ws,
+        );
+        assert!(
+            reopened.path().starts_with(&locallow_fb),
+            "must select the LocalLow tier holding revision 9: {}",
+            reopened.path().display()
+        );
+        let loaded = reopened.load().unwrap();
+        assert_eq!(loaded.active_id, "latest-locallow");
     }
 }

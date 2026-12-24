@@ -520,6 +520,16 @@ impl PiDesktopApp {
             bubble_card = bubble_card.child(epilogue_element);
         }
 
+        let undelivered_tail_user = !self.is_executing
+            && !self.run_stopped
+            && self.run_error.is_some()
+            && self
+                .session
+                .messages
+                .iter()
+                .rfind(|m| m.role != cnx_runtime::Role::System)
+                .is_some_and(|last| last.id == message.id);
+
         self.track_message_hover(message_id.clone(), view.items_end(), cx)
             .child(
                 div()
@@ -528,6 +538,22 @@ impl PiDesktopApp {
                     .v_flex()
                     .items_end()
                     .child(bubble_card)
+                    .when(undelivered_tail_user, |column| {
+                        column.child(
+                            div()
+                                .mt(px(4.))
+                                .px(px(8.))
+                                .py(px(2.))
+                                .rounded(px(6.))
+                                .bg(rgba(c.card_user_bg))
+                                .text_size(self.ui_text(11.5))
+                                .text_color(rgb(c.workflow_error))
+                                .child(self.tr(
+                                    "未送达模型 · 点击下方「重试」重新发送",
+                                    "Not delivered · click Retry below",
+                                )),
+                        )
+                    })
                     .when(!copy_text.is_empty(), |column| {
                         column.child(self.message_actions(
                             &message_id,

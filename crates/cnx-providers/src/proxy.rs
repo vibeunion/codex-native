@@ -490,6 +490,49 @@ impl ProxyConfig {
         }
         Ok(client)
     }
+
+    fn build_llm_reqwest_client_inner(&self) -> Result<reqwest::Client> {
+        let builder = apply_system_pem_roots(
+            reqwest::Client::builder()
+                .redirect(reqwest::redirect::Policy::custom(|attempt| {
+                    if attempt.previous().len() >= 5 {
+                        return attempt.error("Too many HTTP redirects");
+                    }
+                    if attempt
+                        .previous()
+                        .last()
+                        .is_some_and(|prev| prev.origin() != attempt.url().origin())
+                    {
+                        return attempt
+                            .error("Refusing cross-origin redirect on authenticated LLM request");
+                    }
+                    attempt.follow()
+                }))
+                .connect_timeout(Duration::from_secs(10))
+                .pool_idle_timeout(Duration::from_secs(90))
+                .tcp_keepalive(Duration::from_secs(30)),
+        );
+        let builder = apply_proxy_settings(
+            builder,
+            self.http_proxy.trim(),
+            self.https_proxy.trim(),
+            self.all_proxy.trim(),
+            self.no_proxy.trim(),
+        )?;
+        builder.build().context("Failed to build LLM HTTP client")
+    }
+
+    /// Builds an LLM streaming HTTP client honoring `http_proxy` / `https_proxy` / `all_proxy` /
+    /// `no_proxy` while enforcing same-origin redirect guards on authenticated requests.
+    pub fn build_llm_reqwest_client(&self) -> Result<reqwest::Client> {
+        self.build_llm_reqwest_client_inner()
+    }
+
+    /// Builds a brand-new unpooled LLM HTTP client so half-open or dead keep-alive sockets are
+    /// discarded before an automatic retry after a transport connection or header timeout failure.
+    pub fn build_fresh_llm_reqwest_client(&self) -> Result<reqwest::Client> {
+        self.build_llm_reqwest_client_inner()
+    }
 }
 
 fn is_forbidden_v4(ip: Ipv4Addr) -> bool {

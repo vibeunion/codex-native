@@ -1640,7 +1640,7 @@ impl PiDesktopApp {
         };
         let title = if is_zh {
             format!(
-                "接口自动重试中 ({}/{} · 退避 {delay_str})",
+                "连接波动，正在自动重连（第 {}/{} 次 · 等待 {delay_str}）",
                 retry.attempt, retry.max_retries
             )
         } else {
@@ -1649,7 +1649,8 @@ impl PiDesktopApp {
                 retry.attempt, retry.max_retries
             )
         };
-        let reason_short: String = retry.reason.chars().take(120).collect();
+        let reason_short =
+            crate::workbench::run_notice::localize_retry_reason(&retry.reason, is_zh);
         Some(
             div()
                 .id("chat-api-retry-status")
