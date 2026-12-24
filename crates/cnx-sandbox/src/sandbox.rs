@@ -1740,25 +1740,51 @@ mod tests {
 
         // 2. Embedded `brush` Bash + bundled Microsoft Coreutils (`cat`, `ls`) + `grep`
         if crate::windows_sandbox::resolve_self_hosted_shell_executable().is_some() {
-            let mut brush_cmd = build_sandboxed_shell_command(
-                root.path(),
-                "set -euo pipefail; printf 'pear\\napple\\npear\\n' > items.txt; cat items.txt | grep -n 'pear' && ls items.txt",
-                SandboxConfig {
-                    mode: SandboxMode::WorkspaceWrite,
-                    allow_network: false,
-                    ..Default::default()
-                },
-            );
-            let brush_out = brush_cmd.output().await.unwrap();
+            let config = || SandboxConfig {
+                mode: SandboxMode::WorkspaceWrite,
+                allow_network: false,
+                ..Default::default()
+            };
+            let cases = [
+                (
+                    "write",
+                    "set -euo pipefail; printf 'pear\\napple\\npear\\n' > items.txt",
+                ),
+                ("cat", "set -euo pipefail; cat items.txt"),
+                ("grep", "set -euo pipefail; grep -n 'pear' items.txt"),
+                ("ls", "set -euo pipefail; ls items.txt"),
+                (
+                    "pipeline",
+                    "set -euo pipefail; cat items.txt | grep -n 'pear' && ls items.txt",
+                ),
+            ];
+            let mut pipeline_stdout = String::new();
+            for (label, script) in cases {
+                let mut brush_cmd = build_sandboxed_shell_command(root.path(), script, config());
+                let brush_out = brush_cmd.output().await.unwrap();
+                let stdout = String::from_utf8_lossy(&brush_out.stdout);
+                let stderr = String::from_utf8_lossy(&brush_out.stderr);
+                assert!(
+                    brush_out.status.success(),
+                    "{label} failed (status={:?}): stdout={stdout} stderr={stderr}",
+                    brush_out.status
+                );
+                if label == "pipeline" {
+                    pipeline_stdout = stdout.into_owned();
+                }
+            }
             assert!(
-                brush_out.status.success(),
-                "stderr: {}",
-                String::from_utf8_lossy(&brush_out.stderr)
+                pipeline_stdout.contains("1:pear"),
+                "stdout: {pipeline_stdout}"
             );
-            let brush_stdout = String::from_utf8_lossy(&brush_out.stdout);
-            assert!(brush_stdout.contains("1:pear"), "stdout: {brush_stdout}");
-            assert!(brush_stdout.contains("3:pear"), "stdout: {brush_stdout}");
-            assert!(brush_stdout.contains("items.txt"), "stdout: {brush_stdout}");
+            assert!(
+                pipeline_stdout.contains("3:pear"),
+                "stdout: {pipeline_stdout}"
+            );
+            assert!(
+                pipeline_stdout.contains("items.txt"),
+                "stdout: {pipeline_stdout}"
+            );
         }
     }
 
