@@ -329,7 +329,7 @@ fn open_file_to_stdio(file: OpenFile) -> std::io::Result<std::process::Stdio> {
 /// without Tokio's Windows `RegisterWaitForSingleObject` waiter (which can fail
 /// with `ERROR_ACCESS_DENIED` inside a restricted-token sandbox process).
 struct StdChildWaitGuard {
-    child: std::process::Child,
+    child: Option<std::process::Child>,
     kill_on_drop: bool,
 }
 
@@ -337,8 +337,10 @@ struct StdChildWaitGuard {
 impl Drop for StdChildWaitGuard {
     fn drop(&mut self) {
         if self.kill_on_drop {
-            let _ = self.child.kill();
-            let _ = self.child.wait();
+            if let Some(child) = self.child.as_mut() {
+                let _ = child.kill();
+                let _ = child.wait();
+            }
         }
     }
 }
@@ -419,14 +421,19 @@ impl ProcessLauncher for CnxProcessLauncher {
             std_cmd.stdin(stdin_io).stdout(stdout_io).stderr(stderr_io);
 
             let mut guard = StdChildWaitGuard {
-                child: std_cmd.spawn()?,
+                child: Some(std_cmd.spawn()?),
                 kill_on_drop: request.kill_on_drop,
             };
             let exited = async move {
                 loop {
-                    match guard.child.try_wait() {
+                    let wait_result = guard
+                        .child
+                        .as_mut()
+                        .expect("child guard present")
+                        .try_wait();
+                    match wait_result {
                         Ok(Some(status)) => {
-                            guard.kill_on_drop = false;
+                            drop(guard.child.take());
                             let output = std::process::Output {
                                 status,
                                 stdout: Vec::new(),

@@ -2507,6 +2507,104 @@ fn render_badge(badge: &BadgeNode, c: &crate::theme::ThemeColors) -> AnyElement 
         .into_any_element()
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MarkdownPart {
+    Prose(String),
+    CodeBlock {
+        lang: String,
+        file_path: Option<String>,
+        code: String,
+    },
+}
+
+fn looks_like_workspace_rel_path(candidate: &str) -> bool {
+    let trimmed = candidate
+        .trim()
+        .trim_matches('`')
+        .trim_matches('"')
+        .trim_matches('\'');
+    !trimmed.is_empty()
+        && !trimmed.contains(' ')
+        && !trimmed.starts_with('/')
+        && !trimmed.contains("..")
+        && !trimmed.contains("://")
+        && (trimmed.contains('/') || trimmed.contains('.'))
+}
+
+/// Splits a Markdown segment into alternating prose sections and closed fenced code blocks
+/// (` ```lang ` or ` ```lang:path/to/file `), leaving unclosed streaming fences inside prose.
+pub fn split_markdown_code_blocks(md: &str) -> Vec<MarkdownPart> {
+    let mut parts = Vec::new();
+    let mut prose = String::new();
+    let mut lines = md.split_inclusive('\n').peekable();
+
+    while let Some(line) = lines.next() {
+        let trimmed = line.trim();
+        if let Some(rest_header) = trimmed.strip_prefix("```") {
+            let header = rest_header.trim();
+            let mut collected = String::new();
+            let mut closed = false;
+            let mut raw_block = String::from(line);
+            for next_line in lines.by_ref() {
+                raw_block.push_str(next_line);
+                if next_line.trim() == "```" {
+                    closed = true;
+                    break;
+                }
+                collected.push_str(next_line);
+            }
+            if !closed {
+                prose.push_str(&raw_block);
+                break;
+            }
+            if !prose.trim().is_empty() {
+                parts.push(MarkdownPart::Prose(std::mem::take(&mut prose)));
+            } else {
+                prose.clear();
+            }
+            let (lang, mut file_path) = match header.split_once(':') {
+                Some((l, p)) if looks_like_workspace_rel_path(p) => {
+                    (l.trim().to_ascii_lowercase(), Some(p.trim().to_string()))
+                }
+                _ => (
+                    header
+                        .split_whitespace()
+                        .next()
+                        .unwrap_or("")
+                        .to_ascii_lowercase(),
+                    None,
+                ),
+            };
+            let code_trimmed = collected.trim_end_matches(['\r', '\n']).to_string();
+            if file_path.is_none() {
+                if let Some(first_line) = code_trimmed.lines().next() {
+                    let candidate = first_line
+                        .trim()
+                        .strip_prefix("//")
+                        .or_else(|| first_line.trim().strip_prefix('#'))
+                        .map(str::trim)
+                        .unwrap_or("");
+                    if looks_like_workspace_rel_path(candidate) {
+                        file_path = Some(candidate.to_string());
+                    }
+                }
+            }
+            parts.push(MarkdownPart::CodeBlock {
+                lang,
+                file_path,
+                code: code_trimmed,
+            });
+        } else {
+            prose.push_str(line);
+        }
+    }
+
+    if (!prose.trim().is_empty() || parts.is_empty()) && !prose.is_empty() {
+        parts.push(MarkdownPart::Prose(prose));
+    }
+    parts
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
@@ -2956,102 +3054,4 @@ mod tests {
         ));
         assert!(matches!(&parts[3], super::MarkdownPart::Prose(p) if p.contains("Trailing")));
     }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum MarkdownPart {
-    Prose(String),
-    CodeBlock {
-        lang: String,
-        file_path: Option<String>,
-        code: String,
-    },
-}
-
-fn looks_like_workspace_rel_path(candidate: &str) -> bool {
-    let trimmed = candidate
-        .trim()
-        .trim_matches('`')
-        .trim_matches('"')
-        .trim_matches('\'');
-    !trimmed.is_empty()
-        && !trimmed.contains(' ')
-        && !trimmed.starts_with('/')
-        && !trimmed.contains("..")
-        && !trimmed.contains("://")
-        && (trimmed.contains('/') || trimmed.contains('.'))
-}
-
-/// Splits a Markdown segment into alternating prose sections and closed fenced code blocks
-/// (` ```lang ` or ` ```lang:path/to/file `), leaving unclosed streaming fences inside prose.
-pub fn split_markdown_code_blocks(md: &str) -> Vec<MarkdownPart> {
-    let mut parts = Vec::new();
-    let mut prose = String::new();
-    let mut lines = md.split_inclusive('\n').peekable();
-
-    while let Some(line) = lines.next() {
-        let trimmed = line.trim();
-        if let Some(rest_header) = trimmed.strip_prefix("```") {
-            let header = rest_header.trim();
-            let mut collected = String::new();
-            let mut closed = false;
-            let mut raw_block = String::from(line);
-            for next_line in lines.by_ref() {
-                raw_block.push_str(next_line);
-                if next_line.trim() == "```" {
-                    closed = true;
-                    break;
-                }
-                collected.push_str(next_line);
-            }
-            if !closed {
-                prose.push_str(&raw_block);
-                break;
-            }
-            if !prose.trim().is_empty() {
-                parts.push(MarkdownPart::Prose(std::mem::take(&mut prose)));
-            } else {
-                prose.clear();
-            }
-            let (lang, mut file_path) = match header.split_once(':') {
-                Some((l, p)) if looks_like_workspace_rel_path(p) => {
-                    (l.trim().to_ascii_lowercase(), Some(p.trim().to_string()))
-                }
-                _ => (
-                    header
-                        .split_whitespace()
-                        .next()
-                        .unwrap_or("")
-                        .to_ascii_lowercase(),
-                    None,
-                ),
-            };
-            let code_trimmed = collected.trim_end_matches(['\r', '\n']).to_string();
-            if file_path.is_none() {
-                if let Some(first_line) = code_trimmed.lines().next() {
-                    let candidate = first_line
-                        .trim()
-                        .strip_prefix("//")
-                        .or_else(|| first_line.trim().strip_prefix('#'))
-                        .map(str::trim)
-                        .unwrap_or("");
-                    if looks_like_workspace_rel_path(candidate) {
-                        file_path = Some(candidate.to_string());
-                    }
-                }
-            }
-            parts.push(MarkdownPart::CodeBlock {
-                lang,
-                file_path,
-                code: code_trimmed,
-            });
-        } else {
-            prose.push_str(line);
-        }
-    }
-
-    if (!prose.trim().is_empty() || parts.is_empty()) && !prose.is_empty() {
-        parts.push(MarkdownPart::Prose(prose));
-    }
-    parts
 }
