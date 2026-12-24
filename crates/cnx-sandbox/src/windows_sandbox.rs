@@ -239,25 +239,35 @@ pub fn resolve_self_hosted_shell_executable() -> Option<PathBuf> {
     let cur = std::env::current_exe().ok()?;
     let parent = cur.parent()?;
     let mut search_dirs = vec![parent.to_path_buf()];
-    // Inside `cargo test`, test binaries live in `target/{debug,release}/deps/`.
-    if parent.file_name().is_some_and(|n| n == "deps") {
-        if let Some(grand) = parent.parent() {
-            search_dirs.push(grand.to_path_buf());
+    // Inside `cargo test`, test binaries live in `target/{debug,release}/deps/` or
+    // `target/{debug,release}/build/<pkg>/<hash>/out/`; walk up to locate sibling CLI binaries.
+    let mut ancestor = parent.parent();
+    for _ in 0..4 {
+        let Some(dir) = ancestor else {
+            break;
+        };
+        if !search_dirs.iter().any(|existing| existing == dir) {
+            search_dirs.push(dir.to_path_buf());
         }
+        if dir
+            .file_name()
+            .is_some_and(|n| n == "debug" || n == "release")
+        {
+            break;
+        }
+        ancestor = dir.parent();
     }
+    // Never include `cur` itself here: when `current_exe()` has the helper hook installed,
+    // `is_self_hosted_windows_sandbox_enabled()` above already returned `Some(cur)`; otherwise
+    // `cur` is a `libtest` harness binary that rejects `--cnx-internal-win-sandbox`.
     let identity = cnx_protocol::AppIdentity::from_environment();
     let oem_exe = if cfg!(windows) {
         format!("{}.exe", identity.slug())
     } else {
         identity.slug().to_string()
     };
-    let mut names: Vec<String> = Vec::with_capacity(5);
-    if let Some(cur_name) = cur.file_name().and_then(|n| n.to_str()) {
-        if !cur_name.contains('-') || !parent.file_name().is_some_and(|n| n == "deps") {
-            names.push(cur_name.to_string());
-        }
-    }
-    if !oem_exe.trim().is_empty() && !names.contains(&oem_exe) {
+    let mut names: Vec<String> = Vec::with_capacity(4);
+    if !oem_exe.trim().is_empty() {
         names.push(oem_exe);
     }
     for builtin in if cfg!(windows) {
@@ -272,7 +282,7 @@ pub fn resolve_self_hosted_shell_executable() -> Option<PathBuf> {
     for dir in search_dirs {
         for name in &names {
             let cand = dir.join(name);
-            if cand.is_file() {
+            if cand != cur && cand.is_file() {
                 return Some(cand);
             }
         }
@@ -1846,5 +1856,18 @@ mod tests {
             .unwrap()
             .permissions()
             .readonly());
+    }
+
+    #[test]
+    fn resolve_self_hosted_shell_never_returns_unhooked_test_harness_binary() {
+        if !is_self_hosted_windows_sandbox_enabled() {
+            let cur = std::env::current_exe().unwrap();
+            if let Some(found) = resolve_self_hosted_shell_executable() {
+                assert_ne!(
+                    found, cur,
+                    "must never select the unhooked libtest binary as a sandbox helper"
+                );
+            }
+        }
     }
 }
