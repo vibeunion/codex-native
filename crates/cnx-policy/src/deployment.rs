@@ -660,338 +660,6 @@ pub fn verify_audit_chain(entries: &[cnx_protocol::AuditEnvelope]) -> bool {
     true
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::dlp::DlpConfig;
-    use cnx_protocol::NetworkMode;
-    use ed25519_dalek::Signer as _;
-
-    fn signed_policy(
-        key_id: &str,
-        signing_key: &ed25519_dalek::SigningKey,
-        policy: DeploymentPolicy,
-    ) -> SignedPolicyEnvelope {
-        let message = policy_signing_bytes(&policy).unwrap();
-        let signature = signing_key.sign(&message);
-        SignedPolicyEnvelope {
-            schema_version: DEPLOYMENT_POLICY_SCHEMA_VERSION,
-            key_id: key_id.into(),
-            issued_at_ms: 1,
-            signature: Some(base64::engine::general_purpose::STANDARD.encode(signature.to_bytes())),
-            policy,
-        }
-    }
-
-    #[test]
-    fn signed_policy_verifies_and_tampering_is_locked() {
-        let signing_key = ed25519_dalek::SigningKey::from_bytes(&[7u8; 32]);
-        let public = hex_encode(signing_key.verifying_key().as_bytes());
-        let trust = PolicyTrustStore::new(vec![TrustedPolicyKey::new("k1", public)]);
-        let policy = DeploymentPolicy::managed_preset(
-            NetworkMode::Intranet,
-            "https://gateway.corp.example.com/v1",
-            "v7",
-        );
-        let envelope = signed_policy("k1", &signing_key, policy.clone());
-        let verified = verify_signed_policy(&envelope, &trust, 100).unwrap();
-        assert_eq!(verified.policy_version, "v7");
-        assert_eq!(
-            evaluate_policy_state(&verified, 100),
-            PolicyEnforcementState::Active
-        );
-
-        let mut tampered = envelope.clone();
-        tampered
-            .policy
-            .network
-            .allow_hosts
-            .push("evil.example.com".into());
-        assert_eq!(
-            verify_signed_policy(&tampered, &trust, 100),
-            Err(PolicyFailureKind::InvalidSignature)
-        );
-
-        let mut unsigned = envelope.clone();
-        unsigned.signature = None;
-        assert_eq!(
-            verify_signed_policy(&unsigned, &trust, 100),
-            Err(PolicyFailureKind::InvalidSignature)
-        );
-
-        let mut expired = verified.clone();
-        expired.expires_at_ms = 1_000;
-        expired.offline_grace_seconds = 60;
-        assert_eq!(
-            evaluate_policy_state(&expired, 999),
-            PolicyEnforcementState::Active
-        );
-        assert_eq!(
-            evaluate_policy_state(&expired, 1_001),
-            PolicyEnforcementState::OfflineGrace
-        );
-        assert_eq!(
-            evaluate_policy_state(&expired, 61_001),
-            PolicyEnforcementState::Locked(PolicyFailureKind::OfflineGraceExceeded)
-        );
-    }
-
-    #[test]
-    fn audit_outbox_hashes_redacts_and_flushes() {
-        let dir = tempfile::tempdir().unwrap();
-        let outbox = AuditOutbox::new(dir.path().join("outbox.jsonl"))
-            .with_max_entries(4)
-            .with_context(AuditOutboxContext {
-                policy_version: "v7".into(),
-                tenant_id: "t1".into(),
-                device_id: "d1".into(),
-            });
-        let signer = AuditSigner::new("k1", [9u8; 32]);
-        let dlp = DlpConfig::default();
-        let e1 = outbox
-            .append(
-                AuditDraft {
-                    event_type: "tool.call".into(),
-                    session_id: "s1".into(),
-                    trace_id: "trace-1".into(),
-                    tool_name: "read_file".into(),
-                    decision: "allowed".into(),
-                    args_summary: "token=ghp_abcdefghijklmnopqrstuvwxyz0123456789".into(),
-                    result_summary: "ok".into(),
-                },
-                &dlp,
-                Some(&signer),
-                100,
-            )
-            .unwrap();
-        assert!(e1.args_summary.contains("<REDACTED:GITHUB_TOKEN>"));
-        assert!(e1.signature.is_some());
-        let e2 = outbox
-            .append(
-                AuditDraft {
-                    event_type: "tool.result".into(),
-                    session_id: "s1".into(),
-                    trace_id: "trace-1".into(),
-                    tool_name: "read_file".into(),
-                    decision: "allowed".into(),
-                    args_summary: "path=/tmp/a".into(),
-                    result_summary: "done".into(),
-                },
-                &dlp,
-                Some(&signer),
-                101,
-            )
-            .unwrap();
-        assert_eq!(e2.prev_hash, e1.entry_hash);
-        let entries = outbox.read_entries();
-        assert_eq!(entries.len(), 2);
-        assert!(verify_audit_chain(&entries));
-        let mut corrupted = entries.clone();
-        corrupted[0].args_summary.push_str("tampered");
-        assert!(!verify_audit_chain(&corrupted));
-
-        let uploaded =
-            futures::executor::block_on(outbox.flush_to(&cnx_providers::StandaloneAdapter))
-                .unwrap();
-        assert_eq!(uploaded, 2);
-        assert_eq!(outbox.pending_count(), 0);
-    }
-
-    #[test]
-    fn policy_cache_blocks_rollback_and_expiry() {
-        let dir = tempfile::tempdir().unwrap();
-        let cache = PolicyCacheStore::new(dir.path().join("policy-cache.json"));
-        let signing_key = ed25519_dalek::SigningKey::from_bytes(&[11u8; 32]);
-        let public = hex_encode(signing_key.verifying_key().as_bytes());
-        let trust = PolicyTrustStore::new(vec![TrustedPolicyKey::new("k1", public)]);
-        let mut newer = DeploymentPolicy::managed_preset(
-            NetworkMode::Intranet,
-            "https://gateway.corp.example.com/v1",
-            "v2",
-        );
-        newer.issued_at_ms = 2_000;
-        newer.expires_at_ms = 20_000;
-        newer.offline_grace_seconds = 10;
-        let newer_env = signed_policy("k1", &signing_key, newer);
-        cache.save(&newer_env, 2_000).unwrap();
-        let loaded = cache.load(&trust, 3_000).unwrap();
-        assert_eq!(loaded.envelope.policy.policy_version, "v2");
-
-        let mut older = DeploymentPolicy::managed_preset(
-            NetworkMode::Intranet,
-            "https://gateway.corp.example.com/v1",
-            "v1",
-        );
-        older.issued_at_ms = 1_000;
-        older.expires_at_ms = 20_000;
-        let older_env = signed_policy("k1", &signing_key, older);
-        assert_eq!(
-            cache.save(&older_env, 3_000),
-            Err(PolicyFailureKind::PolicyRollback)
-        );
-        done_rollback_check(&cache, &trust);
-        assert_eq!(
-            cache
-                .load(&trust, 25_000)
-                .unwrap()
-                .envelope
-                .policy
-                .policy_version,
-            "v2"
-        );
-        assert_eq!(
-            cache.load(&trust, 40_000),
-            Err(PolicyFailureKind::OfflineGraceExceeded)
-        );
-    }
-
-    fn done_rollback_check(cache: &PolicyCacheStore, trust: &PolicyTrustStore) {
-        // After rejected rollback, the newer cached policy stays loadable.
-        assert_eq!(
-            cache
-                .load(trust, 3_000)
-                .unwrap()
-                .envelope
-                .policy
-                .policy_version,
-            "v2"
-        );
-    }
-
-    #[test]
-    fn managed_store_locks_on_tampered_policy_file_and_fails_closed() {
-        let dir = tempfile::tempdir().unwrap();
-        let policy_path = dir.path().join("managed-policy.json");
-        let audit_path = dir.path().join("outbox.jsonl");
-        let signing_key = ed25519_dalek::SigningKey::from_bytes(&[13u8; 32]);
-        let public = hex_encode(signing_key.verifying_key().as_bytes());
-        let trust = PolicyTrustStore::new(vec![TrustedPolicyKey::new("k1", public.clone())]);
-        let mut policy = DeploymentPolicy::managed_preset(
-            NetworkMode::Intranet,
-            "https://gateway.corp.example.com/v1",
-            "v4",
-        );
-        policy.issued_at_ms = 500;
-        policy.expires_at_ms = 50_000;
-        policy.models.allowlist = vec!["qwen3-coder".into()];
-        let envelope = signed_policy("k1", &signing_key, policy);
-        std::fs::write(&policy_path, serde_json::to_vec_pretty(&envelope).unwrap()).unwrap();
-
-        let store = DeploymentPolicyStore::managed_from_file_with_audit(
-            &policy_path,
-            trust.clone(),
-            1_000,
-            &audit_path,
-            64,
-        );
-        assert_eq!(store.effective_state(1_000), PolicyEnforcementState::Active);
-        assert!(store.allow_model("qwen3-coder", 1_000));
-        assert!(!store.allow_model("gpt-5", 1_000));
-        assert_eq!(
-            store.gateway_base_url().as_deref(),
-            Some("https://gateway.corp.example.com/v1")
-        );
-
-        let mut tampered = envelope.clone();
-        tampered
-            .policy
-            .network
-            .allow_hosts
-            .push("evil.example.com".into());
-        std::fs::write(&policy_path, serde_json::to_vec_pretty(&tampered).unwrap()).unwrap();
-        let tampered_store = DeploymentPolicyStore::managed_from_file_with_audit(
-            &policy_path,
-            trust,
-            1_000,
-            &audit_path,
-            64,
-        );
-        assert_eq!(
-            tampered_store.fatal_error(),
-            Some(PolicyFailureKind::InvalidSignature)
-        );
-        assert!(matches!(
-            tampered_store.effective_state(1_000),
-            PolicyEnforcementState::Locked(PolicyFailureKind::InvalidSignature)
-        ));
-        assert!(!tampered_store.allow_model("qwen3-coder", 1_000));
-        assert!(!tampered_store.allow_high_risk_action(1_000));
-        let _ = DeploymentPolicyStore::standalone();
-    }
-
-    struct UnavailablePolicyAdapter;
-
-    impl ControlPlaneAdapter for UnavailablePolicyAdapter {
-        fn kind(&self) -> &'static str {
-            "unavailable-test"
-        }
-
-        fn fetch_policy(
-            &self,
-        ) -> futures::future::BoxFuture<'_, ControlPlaneResult<SignedPolicyEnvelope>> {
-            use futures::FutureExt as _;
-            async {
-                Err(ControlPlaneError::GatewayUnavailable(
-                    "simulated outage".into(),
-                ))
-            }
-            .boxed()
-        }
-    }
-
-    #[test]
-    fn gateway_outage_keeps_valid_cached_policy_instead_of_deadlocking() {
-        let dir = tempfile::tempdir().unwrap();
-        let policy_path = dir.path().join("managed-policy.json");
-        let audit_path = dir.path().join("outbox.jsonl");
-        let signing_key = ed25519_dalek::SigningKey::from_bytes(&[17u8; 32]);
-        let public = hex_encode(signing_key.verifying_key().as_bytes());
-        let trust = PolicyTrustStore::new(vec![TrustedPolicyKey::new("k1", public)]);
-        let mut policy = DeploymentPolicy::managed_preset(
-            NetworkMode::Intranet,
-            "https://gateway.corp.example.com/v1",
-            "v5",
-        );
-        policy.issued_at_ms = 500;
-        policy.expires_at_ms = 500_000;
-        let envelope = signed_policy("k1", &signing_key, policy);
-        std::fs::write(&policy_path, serde_json::to_vec_pretty(&envelope).unwrap()).unwrap();
-        let store = DeploymentPolicyStore::managed_from_file_with_audit(
-            &policy_path,
-            trust,
-            1_000,
-            &audit_path,
-            64,
-        );
-        let result = futures::executor::block_on(
-            store.reload_from_adapter(&UnavailablePolicyAdapter, 2_000),
-        );
-        assert_eq!(result, Err(PolicyFailureKind::GatewayUnavailable));
-        assert!(store.gateway_unreachable());
-        assert_eq!(store.effective_state(2_000), PolicyEnforcementState::Active);
-        let _ = DeploymentPolicyStore::standalone();
-    }
-
-    #[test]
-    fn outbox_fails_closed_when_full() {
-        let dir = tempfile::tempdir().unwrap();
-        let outbox = AuditOutbox::new(dir.path().join("outbox.jsonl")).with_max_entries(1);
-        let draft = AuditDraft {
-            event_type: "tool.call".into(),
-            tool_name: "bash".into(),
-            decision: "allowed".into(),
-            ..AuditDraft::default()
-        };
-        outbox
-            .append(draft.clone(), &DlpConfig::default(), None, 1)
-            .unwrap();
-        assert_eq!(
-            outbox.append(draft, &DlpConfig::default(), None, 2),
-            Err(PolicyFailureKind::AuditOutboxFull)
-        );
-    }
-}
-
 // The runtime policy store lives in the policy crate so every layer (runtime,
 // tools, sandbox, desktop) reads the same fail-closed state without depending
 // on the UI/app layer. `cnx-app` re-exports it as `DeploymentPolicyStore`.
@@ -1560,4 +1228,336 @@ pub fn global_deployment_store() -> Arc<DeploymentPolicyStore> {
     FALLBACK_DEPLOYMENT_STORE
         .get_or_init(DeploymentPolicyStore::standalone)
         .clone()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::dlp::DlpConfig;
+    use cnx_protocol::NetworkMode;
+    use ed25519_dalek::Signer as _;
+
+    fn signed_policy(
+        key_id: &str,
+        signing_key: &ed25519_dalek::SigningKey,
+        policy: DeploymentPolicy,
+    ) -> SignedPolicyEnvelope {
+        let message = policy_signing_bytes(&policy).unwrap();
+        let signature = signing_key.sign(&message);
+        SignedPolicyEnvelope {
+            schema_version: DEPLOYMENT_POLICY_SCHEMA_VERSION,
+            key_id: key_id.into(),
+            issued_at_ms: 1,
+            signature: Some(base64::engine::general_purpose::STANDARD.encode(signature.to_bytes())),
+            policy,
+        }
+    }
+
+    #[test]
+    fn signed_policy_verifies_and_tampering_is_locked() {
+        let signing_key = ed25519_dalek::SigningKey::from_bytes(&[7u8; 32]);
+        let public = hex_encode(signing_key.verifying_key().as_bytes());
+        let trust = PolicyTrustStore::new(vec![TrustedPolicyKey::new("k1", public)]);
+        let policy = DeploymentPolicy::managed_preset(
+            NetworkMode::Intranet,
+            "https://gateway.corp.example.com/v1",
+            "v7",
+        );
+        let envelope = signed_policy("k1", &signing_key, policy.clone());
+        let verified = verify_signed_policy(&envelope, &trust, 100).unwrap();
+        assert_eq!(verified.policy_version, "v7");
+        assert_eq!(
+            evaluate_policy_state(&verified, 100),
+            PolicyEnforcementState::Active
+        );
+
+        let mut tampered = envelope.clone();
+        tampered
+            .policy
+            .network
+            .allow_hosts
+            .push("evil.example.com".into());
+        assert_eq!(
+            verify_signed_policy(&tampered, &trust, 100),
+            Err(PolicyFailureKind::InvalidSignature)
+        );
+
+        let mut unsigned = envelope.clone();
+        unsigned.signature = None;
+        assert_eq!(
+            verify_signed_policy(&unsigned, &trust, 100),
+            Err(PolicyFailureKind::InvalidSignature)
+        );
+
+        let mut expired = verified.clone();
+        expired.expires_at_ms = 1_000;
+        expired.offline_grace_seconds = 60;
+        assert_eq!(
+            evaluate_policy_state(&expired, 999),
+            PolicyEnforcementState::Active
+        );
+        assert_eq!(
+            evaluate_policy_state(&expired, 1_001),
+            PolicyEnforcementState::OfflineGrace
+        );
+        assert_eq!(
+            evaluate_policy_state(&expired, 61_001),
+            PolicyEnforcementState::Locked(PolicyFailureKind::OfflineGraceExceeded)
+        );
+    }
+
+    #[test]
+    fn audit_outbox_hashes_redacts_and_flushes() {
+        let dir = tempfile::tempdir().unwrap();
+        let outbox = AuditOutbox::new(dir.path().join("outbox.jsonl"))
+            .with_max_entries(4)
+            .with_context(AuditOutboxContext {
+                policy_version: "v7".into(),
+                tenant_id: "t1".into(),
+                device_id: "d1".into(),
+            });
+        let signer = AuditSigner::new("k1", [9u8; 32]);
+        let dlp = DlpConfig::default();
+        let e1 = outbox
+            .append(
+                AuditDraft {
+                    event_type: "tool.call".into(),
+                    session_id: "s1".into(),
+                    trace_id: "trace-1".into(),
+                    tool_name: "read_file".into(),
+                    decision: "allowed".into(),
+                    args_summary: "token=ghp_abcdefghijklmnopqrstuvwxyz0123456789".into(),
+                    result_summary: "ok".into(),
+                },
+                &dlp,
+                Some(&signer),
+                100,
+            )
+            .unwrap();
+        assert!(e1.args_summary.contains("<REDACTED:GITHUB_TOKEN>"));
+        assert!(e1.signature.is_some());
+        let e2 = outbox
+            .append(
+                AuditDraft {
+                    event_type: "tool.result".into(),
+                    session_id: "s1".into(),
+                    trace_id: "trace-1".into(),
+                    tool_name: "read_file".into(),
+                    decision: "allowed".into(),
+                    args_summary: "path=/tmp/a".into(),
+                    result_summary: "done".into(),
+                },
+                &dlp,
+                Some(&signer),
+                101,
+            )
+            .unwrap();
+        assert_eq!(e2.prev_hash, e1.entry_hash);
+        let entries = outbox.read_entries();
+        assert_eq!(entries.len(), 2);
+        assert!(verify_audit_chain(&entries));
+        let mut corrupted = entries.clone();
+        corrupted[0].args_summary.push_str("tampered");
+        assert!(!verify_audit_chain(&corrupted));
+
+        let uploaded =
+            futures::executor::block_on(outbox.flush_to(&cnx_providers::StandaloneAdapter))
+                .unwrap();
+        assert_eq!(uploaded, 2);
+        assert_eq!(outbox.pending_count(), 0);
+    }
+
+    #[test]
+    fn policy_cache_blocks_rollback_and_expiry() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = PolicyCacheStore::new(dir.path().join("policy-cache.json"));
+        let signing_key = ed25519_dalek::SigningKey::from_bytes(&[11u8; 32]);
+        let public = hex_encode(signing_key.verifying_key().as_bytes());
+        let trust = PolicyTrustStore::new(vec![TrustedPolicyKey::new("k1", public)]);
+        let mut newer = DeploymentPolicy::managed_preset(
+            NetworkMode::Intranet,
+            "https://gateway.corp.example.com/v1",
+            "v2",
+        );
+        newer.issued_at_ms = 2_000;
+        newer.expires_at_ms = 20_000;
+        newer.offline_grace_seconds = 10;
+        let newer_env = signed_policy("k1", &signing_key, newer);
+        cache.save(&newer_env, 2_000).unwrap();
+        let loaded = cache.load(&trust, 3_000).unwrap();
+        assert_eq!(loaded.envelope.policy.policy_version, "v2");
+
+        let mut older = DeploymentPolicy::managed_preset(
+            NetworkMode::Intranet,
+            "https://gateway.corp.example.com/v1",
+            "v1",
+        );
+        older.issued_at_ms = 1_000;
+        older.expires_at_ms = 20_000;
+        let older_env = signed_policy("k1", &signing_key, older);
+        assert_eq!(
+            cache.save(&older_env, 3_000),
+            Err(PolicyFailureKind::PolicyRollback)
+        );
+        done_rollback_check(&cache, &trust);
+        assert_eq!(
+            cache
+                .load(&trust, 25_000)
+                .unwrap()
+                .envelope
+                .policy
+                .policy_version,
+            "v2"
+        );
+        assert_eq!(
+            cache.load(&trust, 40_000),
+            Err(PolicyFailureKind::OfflineGraceExceeded)
+        );
+    }
+
+    fn done_rollback_check(cache: &PolicyCacheStore, trust: &PolicyTrustStore) {
+        // After rejected rollback, the newer cached policy stays loadable.
+        assert_eq!(
+            cache
+                .load(trust, 3_000)
+                .unwrap()
+                .envelope
+                .policy
+                .policy_version,
+            "v2"
+        );
+    }
+
+    #[test]
+    fn managed_store_locks_on_tampered_policy_file_and_fails_closed() {
+        let dir = tempfile::tempdir().unwrap();
+        let policy_path = dir.path().join("managed-policy.json");
+        let audit_path = dir.path().join("outbox.jsonl");
+        let signing_key = ed25519_dalek::SigningKey::from_bytes(&[13u8; 32]);
+        let public = hex_encode(signing_key.verifying_key().as_bytes());
+        let trust = PolicyTrustStore::new(vec![TrustedPolicyKey::new("k1", public.clone())]);
+        let mut policy = DeploymentPolicy::managed_preset(
+            NetworkMode::Intranet,
+            "https://gateway.corp.example.com/v1",
+            "v4",
+        );
+        policy.issued_at_ms = 500;
+        policy.expires_at_ms = 50_000;
+        policy.models.allowlist = vec!["qwen3-coder".into()];
+        let envelope = signed_policy("k1", &signing_key, policy);
+        std::fs::write(&policy_path, serde_json::to_vec_pretty(&envelope).unwrap()).unwrap();
+
+        let store = DeploymentPolicyStore::managed_from_file_with_audit(
+            &policy_path,
+            trust.clone(),
+            1_000,
+            &audit_path,
+            64,
+        );
+        assert_eq!(store.effective_state(1_000), PolicyEnforcementState::Active);
+        assert!(store.allow_model("qwen3-coder", 1_000));
+        assert!(!store.allow_model("gpt-5", 1_000));
+        assert_eq!(
+            store.gateway_base_url().as_deref(),
+            Some("https://gateway.corp.example.com/v1")
+        );
+
+        let mut tampered = envelope.clone();
+        tampered
+            .policy
+            .network
+            .allow_hosts
+            .push("evil.example.com".into());
+        std::fs::write(&policy_path, serde_json::to_vec_pretty(&tampered).unwrap()).unwrap();
+        let tampered_store = DeploymentPolicyStore::managed_from_file_with_audit(
+            &policy_path,
+            trust,
+            1_000,
+            &audit_path,
+            64,
+        );
+        assert_eq!(
+            tampered_store.fatal_error(),
+            Some(PolicyFailureKind::InvalidSignature)
+        );
+        assert!(matches!(
+            tampered_store.effective_state(1_000),
+            PolicyEnforcementState::Locked(PolicyFailureKind::InvalidSignature)
+        ));
+        assert!(!tampered_store.allow_model("qwen3-coder", 1_000));
+        assert!(!tampered_store.allow_high_risk_action(1_000));
+        let _ = DeploymentPolicyStore::standalone();
+    }
+
+    struct UnavailablePolicyAdapter;
+
+    impl ControlPlaneAdapter for UnavailablePolicyAdapter {
+        fn kind(&self) -> &'static str {
+            "unavailable-test"
+        }
+
+        fn fetch_policy(
+            &self,
+        ) -> futures::future::BoxFuture<'_, ControlPlaneResult<SignedPolicyEnvelope>> {
+            use futures::FutureExt as _;
+            async {
+                Err(ControlPlaneError::GatewayUnavailable(
+                    "simulated outage".into(),
+                ))
+            }
+            .boxed()
+        }
+    }
+
+    #[test]
+    fn gateway_outage_keeps_valid_cached_policy_instead_of_deadlocking() {
+        let dir = tempfile::tempdir().unwrap();
+        let policy_path = dir.path().join("managed-policy.json");
+        let audit_path = dir.path().join("outbox.jsonl");
+        let signing_key = ed25519_dalek::SigningKey::from_bytes(&[17u8; 32]);
+        let public = hex_encode(signing_key.verifying_key().as_bytes());
+        let trust = PolicyTrustStore::new(vec![TrustedPolicyKey::new("k1", public)]);
+        let mut policy = DeploymentPolicy::managed_preset(
+            NetworkMode::Intranet,
+            "https://gateway.corp.example.com/v1",
+            "v5",
+        );
+        policy.issued_at_ms = 500;
+        policy.expires_at_ms = 500_000;
+        let envelope = signed_policy("k1", &signing_key, policy);
+        std::fs::write(&policy_path, serde_json::to_vec_pretty(&envelope).unwrap()).unwrap();
+        let store = DeploymentPolicyStore::managed_from_file_with_audit(
+            &policy_path,
+            trust,
+            1_000,
+            &audit_path,
+            64,
+        );
+        let result = futures::executor::block_on(
+            store.reload_from_adapter(&UnavailablePolicyAdapter, 2_000),
+        );
+        assert_eq!(result, Err(PolicyFailureKind::GatewayUnavailable));
+        assert!(store.gateway_unreachable());
+        assert_eq!(store.effective_state(2_000), PolicyEnforcementState::Active);
+        let _ = DeploymentPolicyStore::standalone();
+    }
+
+    #[test]
+    fn outbox_fails_closed_when_full() {
+        let dir = tempfile::tempdir().unwrap();
+        let outbox = AuditOutbox::new(dir.path().join("outbox.jsonl")).with_max_entries(1);
+        let draft = AuditDraft {
+            event_type: "tool.call".into(),
+            tool_name: "bash".into(),
+            decision: "allowed".into(),
+            ..AuditDraft::default()
+        };
+        outbox
+            .append(draft.clone(), &DlpConfig::default(), None, 1)
+            .unwrap();
+        assert_eq!(
+            outbox.append(draft, &DlpConfig::default(), None, 2),
+            Err(PolicyFailureKind::AuditOutboxFull)
+        );
+    }
 }

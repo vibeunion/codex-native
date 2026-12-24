@@ -324,6 +324,25 @@ fn open_file_to_stdio(file: OpenFile) -> std::io::Result<std::process::Stdio> {
     }
 }
 
+#[cfg(not(unix))]
+/// Guards a synchronously-spawned child process so `kill_on_drop` also works
+/// without Tokio's Windows `RegisterWaitForSingleObject` waiter (which can fail
+/// with `ERROR_ACCESS_DENIED` inside a restricted-token sandbox process).
+struct StdChildWaitGuard {
+    child: std::process::Child,
+    kill_on_drop: bool,
+}
+
+#[cfg(not(unix))]
+impl Drop for StdChildWaitGuard {
+    fn drop(&mut self) {
+        if self.kill_on_drop {
+            let _ = self.child.kill();
+            let _ = self.child.wait();
+        }
+    }
+}
+
 impl ProcessLauncher for CnxProcessLauncher {
     fn spawn(&self, request: LaunchRequest) -> Result<ChildProcess, std::io::Error> {
         #[cfg(unix)]
@@ -399,10 +418,29 @@ impl ProcessLauncher for CnxProcessLauncher {
             }
             std_cmd.stdin(stdin_io).stdout(stdout_io).stderr(stderr_io);
 
-            let mut cmd = tokio::process::Command::from(std_cmd);
-            cmd.kill_on_drop(request.kill_on_drop);
-            let child = cmd.spawn()?;
-            let exited = async move { child.wait_with_output().await.map(ExecutionResult::from) };
+            let mut guard = StdChildWaitGuard {
+                child: std_cmd.spawn()?,
+                kill_on_drop: request.kill_on_drop,
+            };
+            let exited = async move {
+                loop {
+                    match guard.child.try_wait() {
+                        Ok(Some(status)) => {
+                            guard.kill_on_drop = false;
+                            let output = std::process::Output {
+                                status,
+                                stdout: Vec::new(),
+                                stderr: Vec::new(),
+                            };
+                            return Ok(ExecutionResult::from(output));
+                        }
+                        Ok(None) => {
+                            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                        }
+                        Err(err) => return Err(err),
+                    }
+                }
+            };
             Ok(ChildProcess::from_future(exited))
         }
     }
