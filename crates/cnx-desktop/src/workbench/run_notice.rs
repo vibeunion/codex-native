@@ -153,6 +153,79 @@ fn error_copy_text(error: &str, language: Language) -> String {
     format!("{heading}\n\n{summary}\n{error}\n")
 }
 
+pub(crate) fn localize_retry_reason(reason: &str, is_zh: bool) -> String {
+    let trimmed = reason.trim();
+    if !is_zh || trimmed.is_empty() {
+        return trimmed.chars().take(120).collect();
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.contains("response headers timed out") || lower.contains("headers timed out") {
+        return "等待模型服务响应超时，正在切换新连接重试".into();
+    }
+    if lower.starts_with("transient connection error")
+        || lower.contains("error sending request")
+        || lower.contains("connection closed")
+        || lower.contains("connection reset")
+        || lower.contains("broken pipe")
+    {
+        return "网络连接中断或波动，正在重建连接重试".into();
+    }
+    if lower.starts_with("http 429") {
+        return "模型接口限流 (HTTP 429)，正在退避重试".into();
+    }
+    if lower.starts_with("http 5") {
+        return format!("模型服务暂时繁忙 ({trimmed})，正在重试");
+    }
+    if let Some(rest) = trimmed.strip_prefix("Account failover -> ") {
+        return format!("正在自动切换备用账号：{rest}");
+    }
+    if let Some(rest) = trimmed.strip_prefix("Failover -> ") {
+        return format!("正在自动切换备用模型：{rest}");
+    }
+    trimmed.chars().take(120).collect()
+}
+
+pub(crate) fn format_localized_run_error(raw: &str, language: Language) -> String {
+    let trimmed = raw.trim();
+    if language != Language::Chinese || trimmed.is_empty() {
+        return trimmed.to_string();
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.contains("dns error")
+        || lower.contains("failed to lookup address")
+        || lower.contains("nodename nor servname")
+        || lower.contains("no such host")
+    {
+        return "无法解析模型服务器域名（DNS 异常），请检查网络连接、代理设置或网关地址后点击「重试」。".into();
+    }
+    if lower.contains("certificate")
+        || lower.contains("tls")
+        || lower.contains("ssl")
+        || lower.contains("handshake")
+    {
+        return "与模型服务器建立安全连接（TLS/证书）失败，请检查系统代理或企业证书配置后点击「重试」。".into();
+    }
+    if lower.contains("response headers timed out")
+        || lower.contains("exceeded its deadline")
+        || lower.contains("timed out")
+    {
+        return "模型服务响应超时（已自动重试仍未恢复），请检查网络或代理状态后点击「重试」。"
+            .into();
+    }
+    if lower.contains("connection refused") {
+        return "模型服务端点拒绝连接，请确认本地网关 / 代理服务已启动或检查 Base URL 配置后点击「重试」。".into();
+    }
+    if lower.contains("failed to receive llm response")
+        || lower.contains("error sending request")
+        || lower.contains("connection closed before message completed")
+        || lower.contains("connection reset")
+        || lower.contains("broken pipe")
+    {
+        return "模型服务连接中断（已自动重连 3 次仍未成功），请检查网络连接或代理设置后点击「重试」。".into();
+    }
+    trimmed.to_string()
+}
+
 fn dismiss_button(
     id: &'static str,
     label: &'static str,
@@ -748,15 +821,22 @@ impl PiDesktopApp {
     ) -> Option<AnyElement> {
         let raw_text = self.run_error.clone()?;
         let iter_limit = parse_iteration_limit_error(&raw_text);
-        let (text, tone, retry_label) = if let Some(limit) = iter_limit {
+        let (text, tooltip_text, tone, retry_label) = if let Some(limit) = iter_limit {
             let msg = if self.language == Language::Chinese {
                 format!("已达到单轮工具步数上限（{limit} 步），点击“继续”可接着当前进度执行")
             } else {
                 format!("Reached tool iteration limit ({limit} steps). Click Continue to resume.")
             };
-            (msg, error_banner_tone(true), self.tr("继续", "Continue"))
-        } else {
             (
+                msg.clone(),
+                msg,
+                error_banner_tone(true),
+                self.tr("继续", "Continue"),
+            )
+        } else {
+            let display = format_localized_run_error(&raw_text, self.language);
+            (
+                display,
                 raw_text,
                 error_banner_tone(self.run_stopped),
                 self.tr("重试", "Retry"),
@@ -768,7 +848,7 @@ impl PiDesktopApp {
                 .role(notice_role(tone))
                 .child(
                     surface(self.ui_text(14.), colors)
-                        .child(message(tone, text, colors))
+                        .child(message_with_tooltip(tone, text, tooltip_text, colors))
                         .child(NoticeAction {
                             id: "copy-run-error",
                             button: copy_button(self.tr("复制", "Copy"), self.ui_text(14.), colors)
@@ -1328,5 +1408,27 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn localizes_raw_transport_errors_and_retry_reasons_for_chinese_ui() {
+        let raw = "Failed to receive LLM response: error sending request: connection closed before message completed";
+        let zh = super::format_localized_run_error(raw, Language::Chinese);
+        assert!(zh.contains("模型服务连接中断"), "got: {zh}");
+        assert!(zh.contains("重试"), "got: {zh}");
+        assert_eq!(
+            super::format_localized_run_error(raw, Language::English),
+            raw
+        );
+
+        let retry_zh =
+            super::localize_retry_reason("Transient connection error: error sending request", true);
+        assert!(retry_zh.contains("重建连接"), "got: {retry_zh}");
+
+        let copied = super::error_copy_text(raw, Language::Chinese);
+        assert!(
+            copied.contains(raw),
+            "copy payload must keep raw error: {copied}"
+        );
     }
 }

@@ -37,7 +37,7 @@ impl Default for RetryPolicy {
     fn default() -> Self {
         Self {
             max_retries: 3,
-            initial_backoff: Duration::from_millis(500),
+            initial_backoff: Duration::from_secs(1),
             max_backoff: Duration::from_secs(16),
         }
     }
@@ -73,6 +73,7 @@ impl Default for RequestTimeouts {
 #[derive(Clone)]
 pub struct LlmClient {
     client: reqwest::Client,
+    proxy_config: Option<crate::proxy::ProxyConfig>,
     timeouts: RequestTimeouts,
     retry_policy: RetryPolicy,
     extra_headers: Vec<(String, String)>,
@@ -429,6 +430,7 @@ impl LlmClient {
     fn with_timeouts(timeouts: RequestTimeouts) -> Self {
         Self {
             client: shared_llm_http_client(),
+            proxy_config: None,
             timeouts,
             retry_policy: RetryPolicy::disabled(),
             extra_headers: Vec::new(),
@@ -441,6 +443,28 @@ impl LlmClient {
             output_schema: None,
             wire_provider_override: None,
         }
+    }
+
+    pub fn with_proxy_config(mut self, proxy: Option<crate::proxy::ProxyConfig>) -> Self {
+        let clean = proxy.filter(|cfg| !cfg.is_empty());
+        self.client = match clean.as_ref() {
+            Some(cfg) => cfg
+                .build_llm_reqwest_client()
+                .unwrap_or_else(|_| shared_llm_http_client()),
+            None => shared_llm_http_client(),
+        };
+        self.proxy_config = clean;
+        self
+    }
+
+    pub fn proxy_config(&self) -> Option<&crate::proxy::ProxyConfig> {
+        self.proxy_config.as_ref()
+    }
+
+    fn fresh_transport_client(&self) -> reqwest::Client {
+        let cfg = self.proxy_config.clone().unwrap_or_default();
+        cfg.build_fresh_llm_reqwest_client()
+            .unwrap_or_else(|_| self.client.clone())
     }
 
     pub fn with_wire_provider(mut self, provider: Arc<dyn WireProvider>) -> Self {
@@ -943,13 +967,13 @@ impl LlmClient {
 
         let max_attempts = self.retry_policy.max_retries.saturating_add(1);
         let mut attempt = 0usize;
+        let mut active_client = self.client.clone();
         let response = loop {
             let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
             if remaining.is_zero() {
                 bail!("LLM request exceeded its deadline before completing retries");
             }
-            let request = self
-                .client
+            let request = active_client
                 .post(url.clone())
                 .headers(headers.clone())
                 .json(&body);
@@ -987,6 +1011,7 @@ impl LlmClient {
                     if attempt + 1 < max_attempts {
                         let delay = compute_retry_delay(self.retry_policy, attempt, None);
                         attempt += 1;
+                        active_client = self.fresh_transport_client();
                         let err_text = redact_credential(
                             &format!("{err_no_url:#}"),
                             config.api_key.as_deref(),
@@ -1006,6 +1031,7 @@ impl LlmClient {
                     if attempt + 1 < max_attempts {
                         let delay = compute_retry_delay(self.retry_policy, attempt, None);
                         attempt += 1;
+                        active_client = self.fresh_transport_client();
                         let _ = tx.try_send(AgentEvent::provider_retry(
                             attempt,
                             self.retry_policy.max_retries,

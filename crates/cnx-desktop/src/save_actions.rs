@@ -115,19 +115,104 @@ impl PiDesktopApp {
             Err(error) => {
                 self.persistence.storage_error = format!("保存失败 / Save failed: {error}");
                 self.persistence.pending_failed_save = Some(snapshot);
-                self.push_toast(
-                    crate::toast_stack::ToastKind::Error,
+                let low_il = cnx_protocol::paths::is_current_process_low_integrity();
+                let durable = self.persistence.save_worker.is_last_session_durable();
+                let toast_title = if low_il {
+                    self.tr(
+                        "保存仍失败：当前应用处于 Windows 低完整性受限模式，请提权修复目录权限并重启",
+                        "Retry save still failed: app is running at Windows Low Integrity; repair permissions and restart",
+                    )
+                } else if !durable {
+                    self.tr(
+                        "保存重试仍失败：会话未能写入磁盘，退出后当前对话可能丢失",
+                        "Retry save still failed: session could not be persisted and may be lost on exit",
+                    )
+                } else {
                     self.tr(
                         "保存重试仍失败：设置未保存，不影响当前对话",
                         "Retry save still failed: settings were not saved; your chat is unaffected",
                     )
-                    .to_string(),
+                };
+                self.push_toast(
+                    crate::toast_stack::ToastKind::Error,
+                    toast_title.to_string(),
                     Some(error),
                     cx,
                 );
             }
         }
         cx.notify();
+    }
+
+    pub fn repair_windows_app_integrity_action(&mut self, cx: &mut Context<Self>) {
+        #[cfg(windows)]
+        {
+            use core::ffi::c_void;
+            #[link(name = "shell32")]
+            extern "system" {
+                fn ShellExecuteW(
+                    hwnd: *mut c_void,
+                    lp_operation: *const u16,
+                    lp_file: *const u16,
+                    lp_parameters: *const u16,
+                    lp_directory: *const u16,
+                    n_show_cmd: i32,
+                ) -> isize;
+            }
+            let target_dir = std::env::current_exe()
+                .ok()
+                .and_then(|exe| exe.parent().map(std::path::Path::to_path_buf));
+            let Some(dir) = target_dir else {
+                return;
+            };
+            let to_wide =
+                |s: &str| -> Vec<u16> { s.encode_utf16().chain(std::iter::once(0)).collect() };
+            let verb = to_wide("runas");
+            let file = to_wide("icacls.exe");
+            let params = to_wide(&format!(
+                "\"{}\" /setintegritylevel (OI)(CI)M /T /C",
+                dir.display()
+            ));
+            // SAFETY: Valid NUL-terminated UTF-16 buffers passed to Win32 `ShellExecuteW`.
+            let rc = unsafe {
+                ShellExecuteW(
+                    std::ptr::null_mut(),
+                    verb.as_ptr(),
+                    file.as_ptr(),
+                    params.as_ptr(),
+                    std::ptr::null(),
+                    0,
+                )
+            };
+            if rc > 32 {
+                self.push_toast(
+                    crate::toast_stack::ToastKind::Success,
+                    self.tr(
+                        "已发起目录权限修复，请完全退出并重新启动应用以恢复正常权限",
+                        "Permission repair launched; quit and restart the app to restore Medium Integrity",
+                    )
+                    .to_string(),
+                    Some(dir.display().to_string()),
+                    cx,
+                );
+            } else {
+                self.push_toast(
+                    crate::toast_stack::ToastKind::Error,
+                    self.tr(
+                        "未能获取管理员授权，目录完整性未修改",
+                        "Administrator elevation was cancelled or failed",
+                    )
+                    .to_string(),
+                    None,
+                    cx,
+                );
+            }
+            cx.notify();
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = cx;
+        }
     }
 
     pub fn dismiss_storage_warning_action(&mut self, cx: &mut Context<Self>) {

@@ -1335,6 +1335,12 @@ impl PiDesktopApp {
                 .images
                 .clone()
                 .unwrap_or_default();
+            let has_reply_after_user = self.session.messages[last + 1..]
+                .iter()
+                .any(|m| m.role != cnx_runtime::Role::System);
+            if !has_reply_after_user {
+                self.session.messages.remove(last);
+            }
             self.submit_prompt_with_attachments(prompt, skills, files, images, cx);
         }
     }
@@ -1344,6 +1350,27 @@ impl PiDesktopApp {
         cx: &mut Context<Self>,
     ) {
         self.preferences.policy_profile = profile;
+        if self.session.policy_profile_override.is_some() {
+            self.session.policy_profile_override = None;
+        }
+        if self.project_overrides.policy_profile.is_some() {
+            self.project_overrides.policy_profile = None;
+        }
+        if profile == cnx_runtime::PolicyProfile::PiUnrestricted {
+            self.plan_mode_sessions.remove(&self.session.id);
+            if crate::execution::parse_session_sandbox_mode_override(
+                self.session.sandbox_mode_override.as_deref(),
+            ) == Some(cnx_runtime::SandboxMode::ReadOnly)
+            {
+                self.session.sandbox_mode_override = None;
+            }
+            if self.project_overrides.sandbox_mode == Some(cnx_runtime::SandboxMode::ReadOnly) {
+                self.project_overrides.sandbox_mode = None;
+            }
+            if self.preferences.sandbox_mode == cnx_runtime::SandboxMode::ReadOnly {
+                self.preferences.sandbox_mode = cnx_runtime::SandboxMode::FullAccess;
+            }
+        }
         self.persist_active_session();
         let label =
             crate::workbench::policy_mode_label(profile, self.language == Language::Chinese);

@@ -1726,8 +1726,8 @@ impl PiDesktopApp {
                     } else {
                         this.review_ui.review_action_notice = this
                             .tr(
-                                "图片读取失败或超过 4MB 限制",
-                                "Failed to load image (or > 4MB limit)",
+                                "图片读取失败或超过 20MB 限制",
+                                "Failed to load image (or > 20MB limit)",
                             )
                             .into();
                     }
@@ -1958,15 +1958,19 @@ impl PiDesktopApp {
     pub fn export_active_session_markdown(&mut self, cx: &mut Context<Self>) {
         let session = self.session.clone();
         let export_dir = desktop_state::state_root().join("exports");
-        let dest = export_dir.join(github::build_session_export_filename(&session, "md"));
         cx.spawn(async move |this, cx| {
             let res = cx
                 .background_executor()
                 .spawn(async move {
-                    std::fs::create_dir_all(&export_dir)?;
-                    let (md, redacted_count) = github::export_session_markdown_with_count(&session);
-                    std::fs::write(&dest, md)?;
-                    Ok::<_, anyhow::Error>((dest, redacted_count))
+                    github::guard_export_panic("export markdown", move || {
+                        let dest =
+                            export_dir.join(github::build_session_export_filename(&session, "md"));
+                        std::fs::create_dir_all(&export_dir).map_err(|err| err.to_string())?;
+                        let (md, redacted_count) =
+                            github::export_session_markdown_with_count(&session);
+                        std::fs::write(&dest, md).map_err(|err| err.to_string())?;
+                        Ok((dest, redacted_count))
+                    })
                 })
                 .await;
             let _ = this.update(cx, |this, cx| {
@@ -1985,7 +1989,17 @@ impl PiDesktopApp {
                             format!("Exported Markdown: {}{suffix}", dest.display());
                         this.status_message = this.aux_ui.export_notice.clone();
                     }
-                    Err(err) => this.aux_ui.export_notice = err.to_string(),
+                    Err(err) => {
+                        this.aux_ui.export_notice = err.clone();
+                        this.status_message = err.clone();
+                        this.push_toast(
+                            crate::toast_stack::ToastKind::Error,
+                            this.tr("导出 Markdown 失败", "Markdown export failed")
+                                .to_string(),
+                            Some(err),
+                            cx,
+                        );
+                    }
                 }
                 cx.notify();
             });
@@ -1996,18 +2010,21 @@ impl PiDesktopApp {
     pub fn export_active_session_json(&mut self, cx: &mut Context<Self>) {
         let session = self.session.clone();
         let export_dir = desktop_state::state_root().join("exports");
-        let dest = export_dir.join(github::build_session_export_filename(
-            &session,
-            "session.json",
-        ));
         cx.spawn(async move |this, cx| {
             let res = cx
                 .background_executor()
                 .spawn(async move {
-                    std::fs::create_dir_all(&export_dir)?;
-                    let json = github::export_session_json(&session)?;
-                    std::fs::write(&dest, json)?;
-                    Ok::<_, anyhow::Error>(dest)
+                    github::guard_export_panic("export json", move || {
+                        let dest = export_dir.join(github::build_session_export_filename(
+                            &session,
+                            "session.json",
+                        ));
+                        std::fs::create_dir_all(&export_dir).map_err(|err| err.to_string())?;
+                        let json = github::export_session_json(&session)
+                            .map_err(|err| format!("{err:#}"))?;
+                        std::fs::write(&dest, json).map_err(|err| err.to_string())?;
+                        Ok(dest)
+                    })
                 })
                 .await;
             let _ = this.update(cx, |this, cx| {
@@ -2016,7 +2033,16 @@ impl PiDesktopApp {
                         this.aux_ui.export_notice = format!("Exported JSON: {}", dest.display());
                         this.status_message = this.aux_ui.export_notice.clone();
                     }
-                    Err(err) => this.aux_ui.export_notice = err.to_string(),
+                    Err(err) => {
+                        this.aux_ui.export_notice = err.clone();
+                        this.status_message = err.clone();
+                        this.push_toast(
+                            crate::toast_stack::ToastKind::Error,
+                            this.tr("导出 JSON 失败", "JSON export failed").to_string(),
+                            Some(err),
+                            cx,
+                        );
+                    }
                 }
                 cx.notify();
             });
@@ -2027,15 +2053,19 @@ impl PiDesktopApp {
     pub fn export_active_session_html(&mut self, cx: &mut Context<Self>) {
         let session = self.session.clone();
         let export_dir = desktop_state::state_root().join("exports");
-        let dest = export_dir.join(github::build_session_export_filename(&session, "html"));
         cx.spawn(async move |this, cx| {
             let res = cx
                 .background_executor()
                 .spawn(async move {
-                    std::fs::create_dir_all(&export_dir)?;
-                    let (html, redacted_count) = github::export_session_html_with_count(&session);
-                    std::fs::write(&dest, html)?;
-                    Ok::<_, anyhow::Error>((dest, redacted_count))
+                    github::guard_export_panic("export html", move || {
+                        let dest = export_dir
+                            .join(github::build_session_export_filename(&session, "html"));
+                        std::fs::create_dir_all(&export_dir).map_err(|err| err.to_string())?;
+                        let (html, redacted_count) =
+                            github::export_session_html_with_count(&session);
+                        std::fs::write(&dest, html).map_err(|err| err.to_string())?;
+                        Ok((dest, redacted_count))
+                    })
                 })
                 .await;
             let _ = this.update(cx, |this, cx| {
@@ -2055,7 +2085,17 @@ impl PiDesktopApp {
                             format!("Exported HTML: {}{suffix}", dest.display());
                         this.status_message = this.aux_ui.export_notice.clone();
                     }
-                    Err(err) => this.aux_ui.export_notice = err.to_string(),
+                    Err(err) => {
+                        this.aux_ui.export_notice = err.clone();
+                        this.status_message = err.clone();
+                        this.push_toast(
+                            crate::toast_stack::ToastKind::Error,
+                            this.tr("导出独立 HTML 失败", "HTML export failed")
+                                .to_string(),
+                            Some(err),
+                            cx,
+                        );
+                    }
                 }
                 cx.notify();
             });
@@ -2064,9 +2104,7 @@ impl PiDesktopApp {
     }
 
     pub fn share_active_session_gist(&mut self, cx: &mut Context<Self>) {
-        let (md, redacted_count) = github::export_session_markdown_with_count(&self.session);
-        let filename = format!("codex-session-{}.md", self.session.id);
-        let desc = format!("Codex Native session: {}", self.session.title);
+        let session = self.session.clone();
         let ws = self.active_workspace_dir();
         let proxy = self.preferences.proxy.clone();
         self.aux_ui.export_notice = self
@@ -2076,13 +2114,20 @@ impl PiDesktopApp {
             )
             .into();
         let worker = self.runtime.spawn_blocking(move || {
-            github::create_github_gist(&ws, &filename, &md, false, &desc, &proxy)
+            github::guard_export_panic("gist share", move || {
+                let (md, redacted_count) = github::export_session_markdown_with_count(&session);
+                let filename = format!("codex-session-{}.md", session.id);
+                let desc = format!("Codex Native session: {}", session.title);
+                let url = github::create_github_gist(&ws, &filename, &md, false, &desc, &proxy)
+                    .map_err(|err| format!("{err:#}"))?;
+                Ok((url, redacted_count))
+            })
         });
         cx.spawn(async move |this, cx| {
             let res = worker.await;
             let _ = this.update(cx, |this, cx| {
                 match res {
-                    Ok(Ok(url)) => {
+                    Ok(Ok((url, redacted_count))) => {
                         let suffix = if redacted_count > 0 {
                             if this.language == Language::Chinese {
                                 format!("（已自动脱敏 {redacted_count} 处敏感密钥）")
@@ -2095,8 +2140,27 @@ impl PiDesktopApp {
                         this.aux_ui.export_notice = format!("Gist created: {url}{suffix}");
                         this.status_message = this.aux_ui.export_notice.clone();
                     }
-                    Ok(Err(err)) => this.aux_ui.export_notice = format!("Gist error: {err}"),
-                    Err(err) => this.aux_ui.export_notice = format!("Gist error: {err}"),
+                    Ok(Err(err)) => {
+                        this.aux_ui.export_notice = format!("Gist error: {err}");
+                        this.status_message = this.aux_ui.export_notice.clone();
+                        this.push_toast(
+                            crate::toast_stack::ToastKind::Error,
+                            this.tr("分享 Gist 失败", "Gist share failed").to_string(),
+                            Some(err),
+                            cx,
+                        );
+                    }
+                    Err(err) => {
+                        let msg = format!("Gist error: {err}");
+                        this.aux_ui.export_notice = msg.clone();
+                        this.status_message = msg.clone();
+                        this.push_toast(
+                            crate::toast_stack::ToastKind::Error,
+                            this.tr("分享 Gist 失败", "Gist share failed").to_string(),
+                            Some(msg),
+                            cx,
+                        );
+                    }
                 }
                 cx.notify();
             });

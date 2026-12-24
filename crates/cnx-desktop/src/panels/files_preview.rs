@@ -202,7 +202,7 @@ impl PiDesktopApp {
                                 .h_flex()
                                 .items_center()
                                 .gap(px(6.))
-                                .min_w_0()
+                                .min_w(px(160.))
                                 .flex_1()
                                 .child(
                                     div()

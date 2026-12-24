@@ -1,5 +1,10 @@
 use super::*;
 
+pub async fn init_repository(workspace: &Path) -> Result<String> {
+    let bytes = git(workspace, &["init"]).await?;
+    Ok(String::from_utf8_lossy(&bytes).trim().to_string())
+}
+
 pub async fn list_stashes(workspace: &Path) -> Vec<GitStashEntry> {
     let Ok(bytes) = git(workspace, &["stash", "list", "--format=%gd\t%gs"]).await else {
         return Vec::new();

@@ -119,6 +119,7 @@ Root: HKCU; Subkey: "Software\Classes\{#AppUrlScheme}"; ValueType: string; Value
 Root: HKCU; Subkey: "Software\Classes\{#AppUrlScheme}\shell\open\command"; ValueType: string; ValueName: ""; ValueData: """{app}\{#AppExeName}"" ""%1"""; Tasks: registeragentconfig
 
 [Run]
+Filename: "{sys}\icacls.exe"; Parameters: """{app}"" /setintegritylevel (OI)(CI)M /T /C /Q"; Flags: runhidden waituntilterminated skipifdoesntexist
 Filename: "{app}\coreutils\coreutils.exe"; Parameters: "coreutils-manager refresh"; WorkingDir: "{app}\coreutils"; StatusMsg: "{cm:CoreutilsInitStatus}"; Flags: runhidden waituntilterminated skipifdoesntexist
 Filename: "{app}\{#AppExeName}"; Description: "{cm:LaunchProgram,{#AppName}}"; Flags: nowait postinstall skipifsilent runasoriginaluser
 

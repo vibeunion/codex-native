@@ -20,6 +20,7 @@ pub struct TurnClientSettings {
     pub prompt_cache_retention: Option<String>,
     pub prompt_cache_key: Option<String>,
     pub service_tier: Option<String>,
+    pub proxy_config: Option<cnx_providers::proxy::ProxyConfig>,
 }
 
 impl Default for TurnClientSettings {
@@ -31,6 +32,7 @@ impl Default for TurnClientSettings {
             prompt_cache_retention: None,
             prompt_cache_key: None,
             service_tier: None,
+            proxy_config: None,
         }
     }
 }
@@ -44,6 +46,7 @@ impl TurnClientSettings {
             prompt_cache_retention: client.prompt_cache_retention().map(str::to_string),
             prompt_cache_key: client.prompt_cache_key().map(str::to_string),
             service_tier: client.service_tier().map(str::to_string),
+            proxy_config: client.proxy_config().cloned(),
         }
     }
 
@@ -59,6 +62,7 @@ impl TurnClientSettings {
         extra_headers: Vec<(String, String)>,
     ) -> LlmClient {
         base_client
+            .with_proxy_config(self.proxy_config.clone())
             .with_extra_headers(extra_headers)
             .with_reasoning_effort(self.reasoning_effort)
             .with_reasoning_summary(self.reasoning_summary)
@@ -484,6 +488,7 @@ mod tests {
             prompt_cache_retention: Some("24h".into()),
             prompt_cache_key: Some("sess-1".into()),
             service_tier: Some("flex".into()),
+            proxy_config: None,
         };
         let client = settings.build_client(vec![("x-test".into(), "1".into())]);
         assert_eq!(client.reasoning_effort(), ReasoningEffort::High);

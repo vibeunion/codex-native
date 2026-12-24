@@ -13,10 +13,22 @@ impl PiDesktopApp {
         }
         let read_failed = self.persistence.storage_read_failed;
         let details_open = self.persistence.storage_error_details_open;
+        let low_il = cnx_protocol::paths::is_current_process_low_integrity();
+        let session_durable = self.persistence.save_worker.is_last_session_durable();
         let summary = if read_failed {
             self.tr(
                 "历史记录读取失败，已暂停写入以保护现有数据",
                 "History could not be read; writes are paused to protect existing data",
+            )
+        } else if low_il {
+            self.tr(
+                "检测到应用正以 Windows 低完整性受限模式运行，写入受阻（请提权修复目录权限后重启）",
+                "App is running at Windows Low Integrity; disk writes are restricted (repair permissions & restart)",
+            )
+        } else if !session_durable {
+            self.tr(
+                "会话与设置写入磁盘失败，关闭窗口后当前对话可能丢失（请先导出对话或重试）",
+                "Session and settings could not be written to disk; current chat may be lost on close",
             )
         } else {
             self.tr(
@@ -64,6 +76,20 @@ impl PiDesktopApp {
                                             cx.notify();
                                         })),
                                 )
+                                .when(low_il, |row| {
+                                    row.child(
+                                        Button::new("repair-win-integrity-btn")
+                                            .primary()
+                                            .xsmall()
+                                            .accessibility_label(
+                                                self.tr("提权修复权限", "Repair Permissions"),
+                                            )
+                                            .child(self.tr("提权修复权限", "Repair Permissions"))
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.repair_windows_app_integrity_action(cx);
+                                            })),
+                                    )
+                                })
                                 .when(!read_failed, |row| {
                                     row.child(
                                         Button::new("retry-storage-save-btn")

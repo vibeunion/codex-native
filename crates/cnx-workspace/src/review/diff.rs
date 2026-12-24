@@ -167,6 +167,7 @@ pub async fn snapshot_with_options_and_context(
     ignore_whitespace: bool,
     context_lines: usize,
 ) -> Result<ReviewSnapshot> {
+    super::ensure_git_worktree(workspace).await?;
     let branch_base = if mode == ReviewMode::Branch {
         if let Some(custom) = custom_base_ref.map(str::trim).filter(|s| !s.is_empty()) {
             Some(custom.to_string())
@@ -870,7 +871,7 @@ pub fn is_previewable_image_path(path: &str) -> bool {
 
 pub async fn load_git_head_image_bytes(workspace: &Path, rel_path: &str) -> Option<Vec<u8>> {
     use tokio::io::AsyncReadExt;
-    const MAX_IMAGE_BYTES: usize = 4 * 1024 * 1024;
+    const MAX_IMAGE_BYTES: usize = 20 * 1024 * 1024;
     let spec = format!("HEAD:{rel_path}");
     let mut git_cmd = tokio::process::Command::new("git");
     cnx_protocol::process::hide_std_console_window(git_cmd.as_std_mut());
@@ -909,7 +910,7 @@ pub async fn load_git_head_image_bytes(workspace: &Path, rel_path: &str) -> Opti
         .flatten()
 }
 
-pub const PREVIEW_IMAGE_MAX_BYTES: u64 = 4 * 1024 * 1024;
+pub const PREVIEW_IMAGE_MAX_BYTES: u64 = 20 * 1024 * 1024;
 
 async fn read_bounded_preview_image(target: &Path) -> Option<Vec<u8>> {
     let meta = tokio::fs::metadata(target).await.ok()?;
@@ -1111,6 +1112,14 @@ mod preview_image_tests {
             .await
             .expect("temp attachment preview should load");
         assert_eq!(loaded, b"png-bytes");
+
+        // High-DPI screenshots above 4 MiB (up to 20 MiB attachment budget) also load.
+        let large_payload = vec![0x89u8; 5 * 1024 * 1024];
+        tokio::fs::write(&temp_file, &large_payload).await.unwrap();
+        let loaded_large = load_preview_image_bytes(workspace.path(), &temp_file.to_string_lossy())
+            .await
+            .expect("5 MiB temp attachment preview should load");
+        assert_eq!(loaded_large.len(), large_payload.len());
 
         // Unrelated files directly inside system temp dir are rejected.
         let loose_temp = std::env::temp_dir().join(format!("cnx-loose-{}.png", std::process::id()));

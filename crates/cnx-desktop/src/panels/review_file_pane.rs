@@ -105,6 +105,17 @@ impl PiDesktopApp {
                             .to_string()
                     });
                     let git_missing = review::is_git_unavailable_message(&error_text);
+                    let not_git_repo =
+                        !git_missing && review::is_not_git_repository_message(&error_text);
+                    let display_text = if not_git_repo {
+                        self.tr(
+                            "当前工作区尚未初始化 Git 仓库，无法对比未暂存 / 已暂存变更。你可以直接初始化 Git 仓库，或切换到已有 Git 项目目录。",
+                            "This workspace is not a Git repository yet, so unstaged and staged diffs are unavailable. Initialize a Git repository below or open an existing Git project.",
+                        )
+                        .to_string()
+                    } else {
+                        error_text
+                    };
                     content =
                         content.child(
                             div()
@@ -114,7 +125,57 @@ impl PiDesktopApp {
                                 .overflow_y_scroll()
                                 .v_flex()
                                 .gap_2()
-                                .child(self.review_status_surface(colors, error_text, true))
+                                .child(self.review_status_surface(
+                                    colors,
+                                    display_text,
+                                    !not_git_repo,
+                                ))
+                                .when(not_git_repo, |col| {
+                                    col.child(
+                                        div().px_3().child(
+                                            Button::new("init-git-repository-btn")
+                                                .outline()
+                                                .small()
+                                                .child(self.tr(
+                                                    "初始化 Git 仓库",
+                                                    "Initialize Git Repository",
+                                                ))
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    let ws = this.active_workspace_dir();
+                                                    let task = this.runtime.spawn(async move {
+                                                        review::init_repository(&ws).await
+                                                    });
+                                                    cx.spawn(async move |this, cx| {
+                                                        let res = task.await;
+                                                        let _ = this.update(cx, |this, cx| {
+                                                            match res {
+                                                                Ok(Ok(_)) => {
+                                                                    this.status_message = this
+                                                                        .tr(
+                                                                            "已初始化 Git 仓库",
+                                                                            "Initialized Git repository",
+                                                                        )
+                                                                        .into();
+                                                                    this.refresh_review(cx);
+                                                                }
+                                                                Ok(Err(err)) => {
+                                                                    this.status_message =
+                                                                        format!("{err:#}");
+                                                                }
+                                                                Err(err) => {
+                                                                    this.status_message =
+                                                                        format!("{err}");
+                                                                }
+                                                            }
+                                                            this.notify_review(cx);
+                                                            cx.notify();
+                                                        });
+                                                    })
+                                                    .detach();
+                                                })),
+                                        ),
+                                    )
+                                })
                                 .when(git_missing, |col| {
                                     col.child(
                                         div().px_3().child(

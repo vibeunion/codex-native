@@ -789,6 +789,9 @@ impl PiDesktopApp {
         spec.question_handler = Some(question_tx);
 
         let mut agent = cnx_runtime::AgentAssembler::assemble(spec);
+        let turn_proxy =
+            (!self.preferences.proxy.is_empty()).then(|| self.preferences.proxy.clone());
+        agent.client = agent.client.with_proxy_config(turn_proxy.clone());
 
         let mut used_daemon_remote = false;
         if self.remote_sandbox_plugin_enabled() {
@@ -973,6 +976,7 @@ impl PiDesktopApp {
                     prompt_cache_retention: cache_retention,
                     prompt_cache_key: Some(cache_session_id),
                     service_tier,
+                    proxy_config: turn_proxy,
                 },
             };
             #[cfg(feature = "codex-harness")]

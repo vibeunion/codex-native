@@ -237,24 +237,31 @@ impl BashTool {
             Ok::<_, std::io::Error>((status?, stdout_bytes, stderr_bytes))
         };
 
-        let (status, stdout_bytes, stderr_bytes) =
-            match timeout(Duration::from_secs(timeout_secs), run_future).await {
-                Ok(res) => {
-                    #[cfg(any(unix, windows))]
-                    {
-                        group.armed = false;
-                    }
-                    res?
+        let (status, stdout_bytes, stderr_bytes) = match timeout(
+            Duration::from_secs(timeout_secs),
+            run_future,
+        )
+        .await
+        {
+            Ok(res) => {
+                #[cfg(any(unix, windows))]
+                {
+                    group.armed = false;
                 }
-                Err(_) => {
-                    #[cfg(windows)]
-                    if group.armed && group.id > 0 {
-                        group.armed = false;
-                        cnx_protocol::process::kill_windows_process_tree(group.id);
-                    }
-                    bail!("Command timed out after {} seconds", timeout_secs)
+                res?
+            }
+            Err(_) => {
+                #[cfg(windows)]
+                if group.armed && group.id > 0 {
+                    group.armed = false;
+                    cnx_protocol::process::kill_windows_process_tree(group.id);
                 }
-            };
+                bail!(
+                        "Command timed out after {} seconds (do not retry the identical broad scan or monolithic script; narrow the target path/filter or split into smaller steps)",
+                        timeout_secs
+                    )
+            }
+        };
 
         let stdout = cnx_sandbox::encoding::decode_process_output(&stdout_bytes);
         let stderr = cnx_sandbox::encoding::decode_process_output(&stderr_bytes);
@@ -273,6 +280,18 @@ impl BashTool {
 
         if !status.success() {
             let code = status.code().unwrap_or(-1);
+            let lower = res.to_ascii_lowercase();
+            let perm_denied = lower.contains("access is denied")
+                || lower.contains("permission denied")
+                || lower.contains("os error 5")
+                || res.contains("拒绝访问");
+            if perm_denied {
+                if self.sandbox.mode == cnx_sandbox::sandbox::SandboxMode::ReadOnly {
+                    res.push_str("\n[hint: command ran under SandboxMode::ReadOnly; filesystem writes are blocked by the active read-only sandbox policy]");
+                } else if cnx_protocol::paths::is_current_process_low_integrity() {
+                    res.push_str("\n[hint: host process token is running at Windows Low Integrity (S-1-16-4096 MIC No-Write-Up); fixing the application install directory integrity label `(OI)(CI)M` from an elevated Administrator prompt is required]");
+                }
+            }
             bail!("{}\n[process exited with code {}]", res, code);
         }
 

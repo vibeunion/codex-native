@@ -504,6 +504,11 @@ impl PiDesktopApp {
                     delay_ms,
                     reason,
                 } = *ev;
+                let localized_status = if self.language == Language::Chinese {
+                    format!("连接波动，正在自动重连（第 {attempt}/{max_retries} 次）…")
+                } else {
+                    format!("Connection unstable, auto-retrying ({attempt}/{max_retries})…")
+                };
                 if let Some(run) = self.active_runs.get_mut(session_id) {
                     run.active_retry = Some(super::ActiveRetryStatus {
                         attempt,
@@ -511,13 +516,11 @@ impl PiDesktopApp {
                         delay_ms,
                         reason: reason.clone(),
                     });
+                    run.status_message = localized_status.clone();
                 }
                 if self.session.id == session_id {
-                    self.status_message = if self.language == Language::Chinese {
-                        format!("连接重试 ({attempt}/{max_retries}, {delay_ms}ms): {reason}")
-                    } else {
-                        format!("Retrying LLM ({attempt}/{max_retries}, {delay_ms}ms): {reason}")
-                    };
+                    self.status_message = localized_status;
+                    self.sync_active_run_view();
                 }
             }
             AgentEvent::DlpRedacted(ev) => {

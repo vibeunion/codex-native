@@ -245,13 +245,32 @@ pub fn resolve_self_hosted_shell_executable() -> Option<PathBuf> {
             search_dirs.push(grand.to_path_buf());
         }
     }
-    let names: &[&str] = if cfg!(windows) {
-        &["codex-native.exe", "cnx-cli.exe", "cnx-exec.exe"]
+    let identity = cnx_protocol::AppIdentity::from_environment();
+    let oem_exe = if cfg!(windows) {
+        format!("{}.exe", identity.slug())
     } else {
-        &["codex-native", "cnx-cli", "cnx-exec"]
+        identity.slug().to_string()
     };
+    let mut names: Vec<String> = Vec::with_capacity(5);
+    if let Some(cur_name) = cur.file_name().and_then(|n| n.to_str()) {
+        if !cur_name.contains('-') || !parent.file_name().is_some_and(|n| n == "deps") {
+            names.push(cur_name.to_string());
+        }
+    }
+    if !oem_exe.trim().is_empty() && !names.contains(&oem_exe) {
+        names.push(oem_exe);
+    }
+    for builtin in if cfg!(windows) {
+        ["codex-native.exe", "cnx-cli.exe", "cnx-exec.exe"]
+    } else {
+        ["codex-native", "cnx-cli", "cnx-exec"]
+    } {
+        if !names.iter().any(|existing| existing == builtin) {
+            names.push(builtin.to_string());
+        }
+    }
     for dir in search_dirs {
-        for name in names {
+        for name in &names {
             let cand = dir.join(name);
             if cand.is_file() {
                 return Some(cand);
@@ -1192,9 +1211,22 @@ mod imp {
         } else {
             0
         };
-        let dir = resolve_base_temp_dir().join(sandbox_scratch_dir_name(level, pid, nonce));
+        let scratch_name = sandbox_scratch_dir_name(level, pid, nonce);
+        let mut dir = resolve_base_temp_dir().join(&scratch_name);
         if std::fs::create_dir_all(&dir).is_err() {
-            return None;
+            let fallback_ok = cnx_protocol::paths::windows_locallow_parent_dir()
+                .map(|ll| ll.join("Temp").join(&scratch_name))
+                .is_some_and(|alt| {
+                    if std::fs::create_dir_all(&alt).is_ok() {
+                        dir = alt;
+                        true
+                    } else {
+                        false
+                    }
+                });
+            if !fallback_ok {
+                return None;
+            }
         }
         if level == WindowsRestrictionLevel::ReadOnly {
             let _ = mark_directory_low_integrity(&dir);

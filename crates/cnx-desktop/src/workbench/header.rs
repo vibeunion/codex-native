@@ -2298,41 +2298,73 @@ impl PiDesktopApp {
             .copied()
             .collect();
         selected.sort_unstable();
-        let Ok(report) = cnx_app::github::build_turn_selective_share_bundle(
-            &self.session,
-            &selected,
-            access_mode,
-            ttl_hours,
-            &self.preferences.dlp_custom_patterns,
-        ) else {
-            return;
-        };
-        let out_dir = cnx_app::desktop_state::state_root().join("shares");
-        let _ = std::fs::create_dir_all(&out_dir);
-        let out_path = out_dir.join(format!("share-{}.json", report.share_id));
-        let html_path = out_dir.join(format!("share-{}.html", report.share_id));
-        let _ = std::fs::write(&out_path, &report.bundle_json);
-        let _ = std::fs::write(&html_path, &report.standalone_html);
-        cx.write_to_clipboard(gpui::ClipboardItem::new_string(report.bundle_json));
-        let notice = if self.language == Language::Chinese {
-            format!(
-                "已导出并复制脱敏分享包（{} 轮对话，自动脱敏 {} 处敏感凭证）：{}",
-                report.turns_included,
-                report.dlp_redactions_applied,
-                out_path.display()
-            )
-        } else {
-            format!(
-                "Exported & copied DLP share bundle ({} turns, {} secrets redacted): {}",
-                report.turns_included,
-                report.dlp_redactions_applied,
-                out_path.display()
-            )
-        };
-        self.overlay_ui.share_last_notice = notice.clone();
-        self.aux_ui.export_notice = notice.clone();
-        self.status_message = notice;
-        cx.notify();
+        let session = self.session.clone();
+        let custom_patterns = self.preferences.dlp_custom_patterns.clone();
+        cx.spawn(async move |this, cx| {
+            let res = cx
+                .background_executor()
+                .spawn(async move {
+                    cnx_app::github::guard_export_panic("share bundle", move || {
+                        let report = cnx_app::github::build_turn_selective_share_bundle(
+                            &session,
+                            &selected,
+                            access_mode,
+                            ttl_hours,
+                            &custom_patterns,
+                        )
+                        .map_err(|err| format!("{err:#}"))?;
+                        let out_dir = cnx_app::desktop_state::state_root().join("shares");
+                        std::fs::create_dir_all(&out_dir).map_err(|err| err.to_string())?;
+                        let out_path = out_dir.join(format!("share-{}.json", report.share_id));
+                        let html_path = out_dir.join(format!("share-{}.html", report.share_id));
+                        std::fs::write(&out_path, &report.bundle_json)
+                            .map_err(|err| err.to_string())?;
+                        std::fs::write(&html_path, &report.standalone_html)
+                            .map_err(|err| err.to_string())?;
+                        Ok((report, out_path))
+                    })
+                })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                match res {
+                    Ok((report, out_path)) => {
+                        cx.write_to_clipboard(gpui::ClipboardItem::new_string(report.bundle_json));
+                        let notice = if this.language == Language::Chinese {
+                            format!(
+                                "已导出并复制脱敏分享包（{} 轮对话，自动脱敏 {} 处敏感凭证）：{}",
+                                report.turns_included,
+                                report.dlp_redactions_applied,
+                                out_path.display()
+                            )
+                        } else {
+                            format!(
+                                "Exported & copied DLP share bundle ({} turns, {} secrets redacted): {}",
+                                report.turns_included,
+                                report.dlp_redactions_applied,
+                                out_path.display()
+                            )
+                        };
+                        this.overlay_ui.share_last_notice = notice.clone();
+                        this.aux_ui.export_notice = notice.clone();
+                        this.status_message = notice;
+                    }
+                    Err(err) => {
+                        this.overlay_ui.share_last_notice = err.clone();
+                        this.aux_ui.export_notice = err.clone();
+                        this.status_message = err.clone();
+                        this.push_toast(
+                            crate::toast_stack::ToastKind::Error,
+                            this.tr("导出分享包失败", "Share bundle export failed")
+                                .to_string(),
+                            Some(err),
+                            cx,
+                        );
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     pub(crate) fn import_shared_bundle_from_clipboard_action(&mut self, cx: &mut Context<Self>) {
@@ -2346,7 +2378,11 @@ impl PiDesktopApp {
             cx.notify();
             return;
         };
-        match cnx_app::github::import_shared_session_bundle(&raw, None) {
+        let res = cnx_app::github::guard_export_panic("import share bundle", || {
+            cnx_app::github::import_shared_session_bundle(&raw, None)
+                .map_err(|err| format!("{err:#}"))
+        });
+        match res {
             Ok(mut imported) => {
                 imported.set_engine(self.preferences.engine);
                 let sid = imported.id.clone();
@@ -2381,47 +2417,75 @@ impl PiDesktopApp {
                 } else {
                     format!("Share import failed: {err}")
                 };
+                self.push_toast(
+                    crate::toast_stack::ToastKind::Error,
+                    self.tr("导入分享包失败", "Share import failed").to_string(),
+                    Some(err),
+                    cx,
+                );
             }
         }
         cx.notify();
     }
 
     pub(crate) fn stage_sanitized_static_preview_site_action(&mut self, cx: &mut Context<Self>) {
+        let ws = self.workspace_dir.clone();
         let stage_root = cnx_app::desktop_state::state_root()
             .join("staged-sites")
             .join(cnx_app::desktop_state::new_id());
-        match cnx_app::github::stage_static_preview_site(&self.workspace_dir, &stage_root) {
-            Ok(report) => {
-                let index_candidate = report.staging_dir.join(&report.entry_html_rel);
-                if index_candidate.is_file() {
-                    let _ = crate::open_external::launch_in_default_browser(
-                        index_candidate.as_os_str(),
-                    );
+        cx.spawn(async move |this, cx| {
+            let res = cx
+                .background_executor()
+                .spawn(async move {
+                    cnx_app::github::guard_export_panic("stage preview site", move || {
+                        cnx_app::github::stage_static_preview_site(&ws, &stage_root)
+                            .map_err(|err| format!("{err:#}"))
+                    })
+                })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                match res {
+                    Ok(report) => {
+                        let index_candidate = report.staging_dir.join(&report.entry_html_rel);
+                        if index_candidate.is_file() {
+                            let _ = crate::open_external::launch_in_default_browser(
+                                index_candidate.as_os_str(),
+                            );
+                        }
+                        this.status_message = if this.language == Language::Chinese {
+                            format!(
+                                "已生成零密钥静态预览包（{} 个文件，拦截 {} 个敏感文件）：{}",
+                                report.files_copied,
+                                report.skipped_sensitive_files.len(),
+                                report.staging_dir.display()
+                            )
+                        } else {
+                            format!(
+                                "Staged sanitized preview site ({} files, {} sensitive skipped): {}",
+                                report.files_copied,
+                                report.skipped_sensitive_files.len(),
+                                report.staging_dir.display()
+                            )
+                        };
+                    }
+                    Err(err) => {
+                        this.status_message = if this.language == Language::Chinese {
+                            format!("生成静态预览站点失败：{err}")
+                        } else {
+                            format!("Failed staging preview site: {err}")
+                        };
+                        this.push_toast(
+                            crate::toast_stack::ToastKind::Error,
+                            this.tr("生成静态预览失败", "Static preview staging failed")
+                                .to_string(),
+                            Some(err),
+                            cx,
+                        );
+                    }
                 }
-                self.status_message = if self.language == Language::Chinese {
-                    format!(
-                        "已生成零密钥静态预览包（{} 个文件，拦截 {} 个敏感文件）：{}",
-                        report.files_copied,
-                        report.skipped_sensitive_files.len(),
-                        report.staging_dir.display()
-                    )
-                } else {
-                    format!(
-                        "Staged sanitized preview site ({} files, {} sensitive skipped): {}",
-                        report.files_copied,
-                        report.skipped_sensitive_files.len(),
-                        report.staging_dir.display()
-                    )
-                };
-            }
-            Err(err) => {
-                self.status_message = if self.language == Language::Chinese {
-                    format!("生成静态预览站点失败：{err}")
-                } else {
-                    format!("Failed staging preview site: {err}")
-                };
-            }
-        }
-        cx.notify();
+                cx.notify();
+            });
+        })
+        .detach();
     }
 }
