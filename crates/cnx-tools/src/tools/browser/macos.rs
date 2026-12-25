@@ -67,9 +67,18 @@ impl BrowserPlatform for MacOsBrowserPlatform {
     }
 
     fn default_profile_dir(&self) -> PathBuf {
+        let identity = cnx_protocol::AppIdentity::from_environment();
+        let app_folder = if identity.brand_name.is_ascii() && !identity.brand_name.trim().is_empty()
+        {
+            identity.brand_name
+        } else {
+            identity.slug()
+        };
         std::env::var_os("HOME")
             .map(PathBuf::from)
             .unwrap_or_else(std::env::temp_dir)
-            .join("Library/Application Support/Codex Native/browser-profile")
+            .join("Library/Application Support")
+            .join(app_folder)
+            .join("browser-profile")
     }
 }

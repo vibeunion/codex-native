@@ -24,6 +24,7 @@ use tokio::time::{sleep, timeout, Instant};
 pub const BRIDGE_ENDPOINT: &str = "bridge://local";
 pub const BRIDGE_WS_PATH: &str = "/bridge";
 const BRIDGE_CONFIG_FILE: &str = ".codex-native-bridge-config.json";
+const BRIDGE_RUNTIME_JSON_FILE: &str = "bridge-config.json";
 const BRIDGE_COMMAND_TIMEOUT: Duration = Duration::from_secs(20);
 
 #[cfg(unix)]
@@ -258,6 +259,11 @@ fn write_bridge_config_js(dir: &Path, cfg: &BridgeConfig) -> Result<()> {
     std::fs::write(&path, content)
         .with_context(|| format!("Failed to write bridge-config.js in {}", dir.display()))?;
     let _ = restrict_path_permissions(&path, 0o600);
+    let json_raw = serde_json::to_string_pretty(cfg)?;
+    let json_path = dir.join(BRIDGE_RUNTIME_JSON_FILE);
+    std::fs::write(&json_path, json_raw)
+        .with_context(|| format!("Failed to write bridge-config.json in {}", dir.display()))?;
+    let _ = restrict_path_permissions(&json_path, 0o600);
     Ok(())
 }
 
@@ -274,17 +280,6 @@ fn current_config() -> Option<BridgeConfig> {
     let cfg = read_config_from_disk(&dir)?;
     *hub().config.lock().unwrap_or_else(|e| e.into_inner()) = Some(cfg.clone());
     Some(cfg)
-}
-
-fn rotate_bridge_token_in_dir(dir: &Path) -> Result<()> {
-    let Some(mut cfg) = current_config() else {
-        return Ok(());
-    };
-    cfg.token = generate_token();
-    *hub().config.lock().unwrap_or_else(|e| e.into_inner()) = Some(cfg.clone());
-    write_config_to_disk(dir, &cfg)?;
-    write_bridge_config_js(dir, &cfg)?;
-    Ok(())
 }
 
 pub fn browser_bridge_status() -> BrowserBridgeStatus {
@@ -431,6 +426,12 @@ async fn handle_incoming_connection(stream: tokio::net::TcpStream) -> Result<()>
     let hello_type = first_msg.get("type").and_then(Value::as_str).unwrap_or("");
     let token = first_msg.get("token").and_then(Value::as_str).unwrap_or("");
     if hello_type != "hello" || !constant_time_eq(token.as_bytes(), cfg.token.as_bytes()) {
+        {
+            let mut st = hub().state.lock().unwrap_or_else(|e| e.into_inner());
+            if !st.extension_connected {
+                st.last_error = "Browser bridge extension auth token mismatch — reload the unpacked extension in chrome://extensions/ or wait for auto-refresh.".to_string();
+            }
+        }
         let _ = writer.close().await;
         bail!("rejected bridge socket: missing/invalid auth frame");
     }
@@ -619,9 +620,12 @@ pub fn ensure_bridge_runtime_sync() -> Result<BridgeInstallInfo> {
     std::fs::write(dir.join("service_worker.js"), BRIDGE_SERVICE_WORKER_JS)?;
     std::fs::write(dir.join("README.md"), BRIDGE_README_MD)?;
     if !dir.join("bridge-config.js").exists() {
-        std::fs::write(
-            dir.join("bridge-config.js"),
-            "// Placeholder until Codex Native starts its localhost bridge server.\nself.CODEX_BRIDGE_CONFIG = { port: 0, token: \"\" };\n",
+        write_bridge_config_js(
+            &dir,
+            &BridgeConfig {
+                port: 0,
+                token: String::new(),
+            },
         )?;
     }
     Ok(BridgeInstallInfo {
@@ -812,7 +816,6 @@ pub async fn run_bridge_install_wizard() -> Result<BridgeInstallInfo> {
     let mut info = ensure_bridge_runtime().await?;
     let dir = bridge_dir();
     let brand = cnx_protocol::AppIdentity::from_environment().brand_name;
-    rotate_bridge_token_in_dir(&dir)?;
     info.copied_to_clipboard = copy_to_clipboard(&info.extension_dir);
     info.folder_revealed = reveal_folder_in_file_manager(&dir);
     match open_browser_url("chrome://extensions/") {
@@ -1010,7 +1013,6 @@ async fn click_ui_node(
 pub async fn auto_guide_bridge_extension_install() -> Result<String> {
     let info = ensure_bridge_runtime().await?;
     let dir = bridge_dir();
-    rotate_bridge_token_in_dir(&dir)?;
     let copied = copy_to_clipboard(&info.extension_dir);
     let _ = open_browser_url("chrome://extensions/");
     sleep(Duration::from_millis(700)).await;
@@ -1140,6 +1142,12 @@ mod tests {
         let config_js = std::fs::read_to_string(dir.path().join("bridge-config.js")).unwrap();
         assert!(config_js.contains("port: 9456"));
         assert!(config_js.contains("random-token-value"));
+        let runtime_json: BridgeConfig = serde_json::from_str(
+            &std::fs::read_to_string(dir.path().join("bridge-config.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(runtime_json.port, 9456);
+        assert_eq!(runtime_json.token, "random-token-value");
         let loaded = read_config_from_disk(dir.path()).unwrap();
         assert_eq!(loaded.port, 9456);
         assert_eq!(loaded.token, "random-token-value");

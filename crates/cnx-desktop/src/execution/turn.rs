@@ -915,6 +915,10 @@ impl PiDesktopApp {
         #[cfg(feature = "codex-harness")]
         let requires_pi_exclusive = has_computer_mention
             || crate::workbench::mentions::prompt_requests_browser_focus(&last_user_prompt)
+            || crate::workbench::mentions::prompt_requests_native_gui_automation(&last_user_prompt)
+            || crate::workbench::mentions::session_uses_native_gui_tools(&messages)
+            || self.native_ui.browser_canvas.is_open()
+            || cnx_runtime::tools::browser::has_active_live_cdp_session()
             || used_daemon_remote
             || used_direct_remote
             || is_dry_run_session;

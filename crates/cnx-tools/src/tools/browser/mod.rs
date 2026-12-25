@@ -30,8 +30,9 @@ pub use bridge::{
 pub use cdp::{
     activate_live_cdp_tab, apply_live_cdp_style_adjust, audit_live_cdp_dom_health,
     audit_live_cdp_network_and_perf, capture_cdp_preview, check_live_cdp_preview_unsaved_changes,
-    close_live_cdp_preview, close_live_cdp_tab, inspect_cdp_element_at, interact_cdp_preview,
-    list_live_cdp_tabs, new_live_cdp_tab, shared_cdp_backend,
+    close_live_cdp_preview, close_live_cdp_tab, has_active_live_cdp_session,
+    inspect_cdp_element_at, interact_cdp_preview, list_live_cdp_tabs, new_live_cdp_tab,
+    shared_cdp_backend,
 };
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -938,6 +939,16 @@ pub async fn probe_chrome_cdp(cdp_endpoint: &str) -> Result<ChromeCdpProbe> {
     })
 }
 
+pub fn chrome_bridge_profile_dir() -> PathBuf {
+    let dot_dir = format!(".{}", cnx_protocol::AppIdentity::compiled_slug());
+    std::env::var_os("HOME")
+        .or_else(|| std::env::var_os("USERPROFILE"))
+        .map(PathBuf::from)
+        .unwrap_or_else(std::env::temp_dir)
+        .join(dot_dir)
+        .join("chrome-bridge-profile")
+}
+
 pub fn chrome_debug_launch_command(port: u16) -> String {
     let bin = discover_browser_binaries()
         .into_iter()
@@ -952,17 +963,11 @@ pub fn chrome_debug_launch_command(port: u16) -> String {
                 "google-chrome".into()
             }
         });
-    let profile = std::env::var_os("HOME")
-        .or_else(|| std::env::var_os("USERPROFILE"))
-        .map(PathBuf::from)
-        .unwrap_or_else(std::env::temp_dir)
-        .join(".codex-native")
-        .join("chrome-bridge-profile");
+    let profile = chrome_bridge_profile_dir();
     let ext_dir = bridge::bridge_dir();
     format!(
-        "\"{bin}\" --remote-debugging-port={port} --user-data-dir=\"{}\" --load-extension=\"{}\" --disable-extensions-except=\"{}\"",
+        "\"{bin}\" --remote-debugging-port={port} --user-data-dir=\"{}\" --load-extension=\"{}\"",
         profile.display(),
-        ext_dir.display(),
         ext_dir.display()
     )
 }
@@ -972,12 +977,7 @@ pub fn launch_chrome_with_debugging(port: u16) -> Result<String> {
         .into_iter()
         .next()
         .ok_or_else(|| anyhow::anyhow!("No Chrome/Chromium/Edge binary found on this machine"))?;
-    let profile_dir = std::env::var_os("HOME")
-        .or_else(|| std::env::var_os("USERPROFILE"))
-        .map(PathBuf::from)
-        .unwrap_or_else(std::env::temp_dir)
-        .join(".codex-native")
-        .join("chrome-bridge-profile");
+    let profile_dir = chrome_bridge_profile_dir();
     std::fs::create_dir_all(&profile_dir).with_context(|| {
         format!(
             "Failed to create Chrome bridge profile dir {}",
@@ -994,7 +994,6 @@ pub fn launch_chrome_with_debugging(port: u16) -> Result<String> {
         .arg(format!("--remote-debugging-port={port}"))
         .arg(format!("--user-data-dir={}", profile_dir.display()))
         .arg(format!("--load-extension={ext_dir}"))
-        .arg(format!("--disable-extensions-except={ext_dir}"))
         .arg("--no-first-run")
         .arg("--no-default-browser-check")
         .stdin(std::process::Stdio::null())
@@ -1987,6 +1986,10 @@ mod tests {
         );
         let cmd = chrome_debug_launch_command(9222);
         assert!(cmd.contains("--remote-debugging-port=9222"));
+        assert!(!cmd.contains("--disable-extensions-except"));
+        assert!(chrome_bridge_profile_dir()
+            .to_string_lossy()
+            .contains(&format!(".{}", cnx_protocol::AppIdentity::compiled_slug())));
         assert_eq!(PreviewViewport::Desktop.dimensions(), (1280, 800));
         assert_eq!(PreviewViewport::Mobile.dimensions(), (390, 844));
     }

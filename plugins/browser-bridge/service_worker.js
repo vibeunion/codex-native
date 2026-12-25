@@ -4,9 +4,22 @@
 // The local bearer token is sent only in the first WebSocket auth frame (never in the URL).
 importScripts("bridge-config.js");
 
-const CFG = self.CODEX_BRIDGE_CONFIG || { port: 9223, token: "" };
+let cfg = Object.assign({ port: 9223, token: "" }, self.CODEX_BRIDGE_CONFIG || {});
 const ALARM = "codex-bridge-reconnect";
 let ws = null;
+let connecting = false;
+
+async function refreshConfig() {
+  try {
+    const resp = await fetch(chrome.runtime.getURL("bridge-config.json"), { cache: "no-store" });
+    if (resp.ok) {
+      const next = await resp.json();
+      if (next && Number(next.port) > 0 && typeof next.token === "string" && next.token) {
+        cfg = { port: Number(next.port), token: next.token };
+      }
+    }
+  } catch (_) {}
+}
 let reconnectTimer = null;
 let authTimer = null;
 let authed = false;
@@ -227,10 +240,21 @@ async function handleCommand(msg) {
   }
 }
 
-function connect() {
+async function connect() {
+  if (connecting || (ws && (ws.readyState === WebSocket.OPEN || ws.readyState === WebSocket.CONNECTING))) return;
+  connecting = true;
+  try {
+    await refreshConfig();
+  } finally {
+    connecting = false;
+  }
   if (ws && (ws.readyState === WebSocket.OPEN || ws.readyState === WebSocket.CONNECTING)) return;
-  if (!CFG.token) return;
-  const url = "ws://127.0.0.1:" + encodeURIComponent(CFG.port) + "/bridge";
+  if (!cfg.token || !cfg.port) {
+    scheduleReconnect();
+    return;
+  }
+  const activeToken = cfg.token;
+  const url = "ws://127.0.0.1:" + encodeURIComponent(cfg.port) + "/bridge";
   authed = false;
   try {
     ws = new WebSocket(url);
@@ -253,7 +277,7 @@ function connect() {
     attachedTabId = attachedNow ? authorizedTabId : null;
     send({
       type: "hello",
-      token: CFG.token,
+      token: activeToken,
       version: chrome.runtime.getManifest().version,
       authorizedTabId: authorizedTabId != null ? String(authorizedTabId) : null,
       tab,

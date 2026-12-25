@@ -399,16 +399,55 @@ pub(crate) fn filter_virtual_mentions(query: &str) -> Vec<&'static VirtualMentio
         .collect()
 }
 
+fn is_mention_prev_boundary_ok(prompt: &str, at_idx: usize) -> bool {
+    if at_idx == 0 {
+        return true;
+    }
+    prompt[..at_idx]
+        .chars()
+        .next_back()
+        .is_none_or(|prev| !prev.is_ascii_alphanumeric() && !matches!(prev, '_' | '-' | '.'))
+}
+
+fn is_mention_next_boundary_ok(after: &str) -> bool {
+    after
+        .chars()
+        .next()
+        .is_none_or(|next| !next.is_ascii_alphanumeric() && !matches!(next, '_' | '-' | '/' | ':'))
+}
+
+/// Matches an `@token` virtual mention even when adjacent to CJK characters or Unicode punctuation
+/// (e.g. `"@Browser打开百度"`, `"用@Computer截屏"`, `"@Chrome，查看控制台"`), while rejecting emails
+/// (`"dev@browser.com"`) and longer ASCII identifiers (`"@browser_ext"`).
+pub(crate) fn contains_virtual_mention_token(prompt: &str, token: &str) -> bool {
+    let bare = token.trim().trim_start_matches('@');
+    if bare.is_empty() {
+        return false;
+    }
+    for (at_idx, _) in prompt.match_indices('@') {
+        if !is_mention_prev_boundary_ok(prompt, at_idx) {
+            continue;
+        }
+        let rest = &prompt[at_idx + 1..];
+        if rest.len() < bare.len() || !rest.is_char_boundary(bare.len()) {
+            continue;
+        }
+        if rest[..bare.len()].eq_ignore_ascii_case(bare)
+            && is_mention_next_boundary_ok(&rest[bare.len()..])
+        {
+            return true;
+        }
+    }
+    false
+}
+
 pub(crate) fn extract_virtual_mentions_from_prompt(prompt: &str) -> Vec<&'static str> {
     let mut found = Vec::new();
     for spec in VIRTUAL_MENTIONS {
         if spec.token.ends_with(':') {
             continue;
         }
-        if prompt.split_whitespace().any(|tok| {
-            let clean = tok.trim_end_matches([',', '.', ':', ';']);
-            clean.eq_ignore_ascii_case(spec.token)
-        }) {
+        if contains_virtual_mention_token(prompt, spec.token) {
             found.push(spec.token);
         }
     }
@@ -417,20 +456,36 @@ pub(crate) fn extract_virtual_mentions_from_prompt(prompt: &str) -> Vec<&'static
 
 pub(crate) fn extract_targeted_desktop_apps(prompt: &str) -> Vec<String> {
     let mut out = Vec::new();
-    for raw_tok in prompt.split_whitespace() {
-        let clean_tok = raw_tok
-            .trim_matches(['"', '\''])
-            .trim_end_matches([',', '.', ';', ':', ')', ']'])
-            .trim();
-        let lower = clean_tok.to_ascii_lowercase();
-        let resolved = if lower.starts_with("@app:") {
-            let rest = clean_tok[5..].trim();
-            (!rest.is_empty() && !rest.starts_with('-')).then(|| rest.replace('_', " "))
+    for (at_idx, _) in prompt.match_indices('@') {
+        if !is_mention_prev_boundary_ok(prompt, at_idx) {
+            continue;
+        }
+        let rest = &prompt[at_idx + 1..];
+        let resolved = if rest.len() >= 4
+            && rest.is_char_boundary(4)
+            && rest[..4].eq_ignore_ascii_case("app:")
+        {
+            let raw_name: String = rest[4..]
+                .chars()
+                .take_while(|c| c.is_ascii_alphanumeric() || matches!(*c, '_' | '-' | '.'))
+                .collect();
+            let trimmed = raw_name.trim_end_matches('.');
+            (!trimmed.is_empty() && !trimmed.starts_with('-')).then(|| trimmed.replace('_', " "))
         } else {
             POPULAR_APP_SHORTHANDS
                 .iter()
-                .find(|(tok, _, _, _)| clean_tok.eq_ignore_ascii_case(tok))
-                .map(|(_, app_name, _, _)| (*app_name).to_string())
+                .find_map(|(tok, app_name, _, _)| {
+                    let bare = tok.trim_start_matches('@');
+                    if rest.len() >= bare.len()
+                        && rest.is_char_boundary(bare.len())
+                        && rest[..bare.len()].eq_ignore_ascii_case(bare)
+                        && is_mention_next_boundary_ok(&rest[bare.len()..])
+                    {
+                        Some((*app_name).to_string())
+                    } else {
+                        None
+                    }
+                })
         };
         if let Some(app) = resolved {
             if !out.iter().any(|e: &String| e.eq_ignore_ascii_case(&app)) {
@@ -445,26 +500,92 @@ pub(crate) fn extract_targeted_desktop_apps(prompt: &str) -> Vec<String> {
 }
 
 pub(crate) fn prompt_requests_chrome_bridge(prompt: &str) -> bool {
-    prompt.split_whitespace().any(|tok| {
-        let clean = tok.trim_end_matches([',', '.', ':', ';']);
-        clean.eq_ignore_ascii_case("@chrome")
-    })
+    contains_virtual_mention_token(prompt, "@chrome")
 }
 
 pub(crate) fn prompt_requests_browser_focus(prompt: &str) -> bool {
-    prompt_requests_chrome_bridge(prompt)
-        || prompt.split_whitespace().any(|tok| {
-            let clean = tok.trim_end_matches([',', '.', ':', ';']);
-            clean.eq_ignore_ascii_case("@browser")
-        })
+    prompt_requests_chrome_bridge(prompt) || contains_virtual_mention_token(prompt, "@browser")
 }
 
 pub(crate) fn prompt_requests_computer_use(prompt: &str) -> bool {
     !extract_targeted_desktop_apps(prompt).is_empty()
-        || prompt.split_whitespace().any(|tok| {
-            let clean = tok.trim_end_matches([',', '.', ':', ';']);
-            clean.eq_ignore_ascii_case("@computer") || clean.eq_ignore_ascii_case("@desktop")
-        })
+        || contains_virtual_mention_token(prompt, "@computer")
+        || contains_virtual_mention_token(prompt, "@desktop")
+}
+
+/// Detects natural-language requests for native CDP browser automation or OS desktop automation
+/// so `CodexCompatible` turns route to built-in `PiAgent` (`BrowserTool` / `DesktopTool`) rather
+/// than an external `codex app-server` subprocess that lacks native GUI tools.
+#[cfg_attr(not(feature = "codex-harness"), allow(dead_code))]
+pub(crate) fn prompt_requests_native_gui_automation(prompt: &str) -> bool {
+    if prompt_requests_browser_focus(prompt) || prompt_requests_computer_use(prompt) {
+        return true;
+    }
+    const ZH_PATTERNS: &[&str] = &[
+        "控制浏览器",
+        "操控浏览器",
+        "操作浏览器",
+        "浏览器控制",
+        "浏览器自动化",
+        "打开浏览器",
+        "启动浏览器",
+        "浏览器截图",
+        "网页截图",
+        "浏览器快照",
+        "控制桌面",
+        "操控桌面",
+        "操作桌面",
+        "桌面控制",
+        "桌面自动化",
+        "截取屏幕",
+        "截个屏",
+        "桌面截屏",
+        "桌面截图",
+        "屏幕截图",
+        "当前桌面窗口",
+        "列出桌面窗口",
+        "控件树",
+    ];
+    if ZH_PATTERNS.iter().any(|pat| prompt.contains(pat)) {
+        return true;
+    }
+    let lower = prompt.to_ascii_lowercase();
+    const EN_PATTERNS: &[&str] = &[
+        "control browser",
+        "browser control",
+        "browser automation",
+        "automate browser",
+        "open browser",
+        "launch browser",
+        "browser screenshot",
+        "control desktop",
+        "desktop control",
+        "desktop automation",
+        "automate desktop",
+        "computer use",
+        "take a screenshot",
+        "desktop screenshot",
+        "screen capture",
+        "ui_tree",
+        "list_windows",
+    ];
+    EN_PATTERNS.iter().any(|pat| lower.contains(pat))
+}
+
+/// Returns `true` if any earlier turn in the session already invoked `browser` or `desktop`,
+/// keeping follow-up instructions (e.g. "点击登录按钮") on the built-in `PiAgent` runtime.
+#[cfg_attr(not(feature = "codex-harness"), allow(dead_code))]
+pub(crate) fn session_uses_native_gui_tools(messages: &[cnx_runtime::Message]) -> bool {
+    messages.iter().any(|m| {
+        m.tool_calls.as_ref().is_some_and(|calls| {
+            calls
+                .iter()
+                .any(|tc| matches!(tc.name.as_str(), "browser" | "desktop"))
+        }) || m
+            .tool_result
+            .as_ref()
+            .is_some_and(|tr| matches!(tr.name.as_str(), "browser" | "desktop"))
+    })
 }
 
 fn cached_open_desktop_window_apps() -> Vec<String> {
@@ -1117,17 +1238,36 @@ mod tests {
             "Attach @Chrome to inspect dashboard"
         ));
         assert!(prompt_requests_chrome_bridge("Check @Chrome tab"));
+        assert!(prompt_requests_browser_focus("@Browser打开百度并截图"));
+        assert!(prompt_requests_chrome_bridge("请用@Chrome，查看当前标签页"));
+        assert!(!prompt_requests_browser_focus(
+            "Email dev@browser.com for access"
+        ));
         assert!(prompt_requests_computer_use("Check @Computer layout"));
+        assert!(prompt_requests_computer_use("用@Computer截屏看看当前窗口"));
+        assert!(prompt_requests_computer_use("@Desktop，列出所有窗口"));
         assert!(prompt_requests_computer_use("Inspect @app:Simulator state"));
         assert!(prompt_requests_computer_use("Sync @Figma design tokens"));
         assert_eq!(
-            extract_targeted_desktop_apps("Drive @Notes, @Figma and @app:Google_Chrome"),
+            extract_targeted_desktop_apps(
+                "Drive @Notes，@Figma打开设计稿 and @app:Google_Chrome查看页面"
+            ),
             vec![
                 "Notes".to_string(),
                 "Figma".to_string(),
                 "Google Chrome".to_string()
             ]
         );
+        assert!(prompt_requests_native_gui_automation(
+            "帮我控制浏览器打开 https://example.com"
+        ));
+        assert!(prompt_requests_native_gui_automation("请控制桌面截个屏"));
+        assert!(prompt_requests_native_gui_automation(
+            "Use computer use to inspect window"
+        ));
+        assert!(!prompt_requests_native_gui_automation(
+            "Refactor cargo workspace dependencies"
+        ));
     }
 
     #[test]

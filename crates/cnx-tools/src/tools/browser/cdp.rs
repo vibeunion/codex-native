@@ -1821,6 +1821,14 @@ pub fn shared_cdp_backend() -> Arc<CdpBrowserBackend> {
     Arc::clone(&shared_live_preview_backend().0)
 }
 
+/// Non-blocking check returning `true` when the shared CDP browser session currently holds an open tab/transport.
+pub fn has_active_live_cdp_session() -> bool {
+    LIVE_PREVIEW_BACKEND
+        .get()
+        .and_then(|(backend, _)| backend.session.try_lock().ok())
+        .is_some_and(|guard| guard.is_some())
+}
+
 /// Closes any persistent live CDP preview session cleanly.
 pub async fn close_live_cdp_preview() {
     if let Some((backend, ep_slot)) = LIVE_PREVIEW_BACKEND.get() {
