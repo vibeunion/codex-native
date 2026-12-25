@@ -1570,16 +1570,48 @@ impl PiDesktopApp {
         if self.native_ui.voice_input.is_active() {
             return;
         }
+        let chinese = self.language == Language::Chinese;
+        let config = self.effective_voice_config();
+        self.native_ui.voice_input.update_config(config.clone());
+        if let Some(issue) = voice_input::voice_readiness_issue(&config) {
+            let message = voice_input::voice_readiness_message(&issue, chinese);
+            self.native_ui.voice_status = voice_input::VoiceStatus::Error(message.clone());
+            self.status_message = message.clone();
+            self.push_toast(
+                crate::toast_stack::ToastKind::Error,
+                self.tr("语音输入不可用", "Voice input unavailable")
+                    .to_string(),
+                Some(message),
+                cx,
+            );
+            cx.notify();
+            return;
+        }
         self.aux_ui.voice_prefix = Some(self.input_state.read(cx).value().to_string());
-        if self.native_ui.voice_input.start().is_ok() {
-            self.native_ui.voice_status = voice_input::VoiceStatus::Recording;
-            self.status_message = self
-                .tr(
-                    "按住说话中 (Push-to-Talk)...",
-                    "Recording (Push-to-Talk)...",
-                )
-                .into();
-            self.poll_voice_events(window, cx);
+        match self.native_ui.voice_input.start() {
+            Ok(()) => {
+                self.native_ui.voice_status = voice_input::VoiceStatus::Recording;
+                self.status_message = self
+                    .tr(
+                        "按住说话中 (Push-to-Talk)...",
+                        "Recording (Push-to-Talk)...",
+                    )
+                    .into();
+                self.poll_voice_events(window, cx);
+            }
+            Err(error) => {
+                let message = voice_input::localize_voice_error(&error.to_string(), chinese);
+                self.aux_ui.voice_prefix = None;
+                self.native_ui.voice_status = voice_input::VoiceStatus::Error(message.clone());
+                self.status_message = message.clone();
+                self.push_toast(
+                    crate::toast_stack::ToastKind::Error,
+                    self.tr("语音输入不可用", "Voice input unavailable")
+                        .to_string(),
+                    Some(message),
+                    cx,
+                );
+            }
         }
         cx.notify();
     }
