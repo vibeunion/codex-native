@@ -20,8 +20,9 @@ pub use command_motion::{
     interface_font_unit, labeled_input, provider_field, provider_field_label,
     setting_control_frame, setting_row, setting_row_frame, settings_caption, settings_frame,
     settings_group_label, settings_input, settings_save_feedback, settings_save_row,
-    settings_select, settings_title, shortcut_key_group, shortcut_keycap, shortcut_row_frame,
-    usage_strip, CommandKind, SettingsCommand, SettingsSwitch, INTERFACE_FONT_FIELD_HEIGHT,
+    settings_section_header, settings_segmented_tabs, settings_select, settings_text_field,
+    settings_title, shortcut_key_group, shortcut_keycap, shortcut_row_frame, usage_strip,
+    CommandKind, SettingsCommand, SettingsSwitch, INTERFACE_FONT_FIELD_HEIGHT,
     INTERFACE_FONT_FIELD_WIDTH,
 };
 pub use field_motion::SettingsField;

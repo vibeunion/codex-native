@@ -88,7 +88,7 @@ impl PiDesktopApp {
             self.ui_text(14.),
             SettingsField::new(
                 input,
-                settings_input(Input::new(input), px(36.), self.ui_text(14.), c)
+                settings_input(Input::new(input), px(32.), self.ui_text(14.), c)
                     .w_full()
                     .aria_label(label),
                 c,

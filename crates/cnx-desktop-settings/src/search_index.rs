@@ -25,13 +25,13 @@ pub struct SettingsSearchEntry {
 pub const SETTINGS_SEARCH_CATALOG: &[SettingsSearchEntry] = &[
     SettingsSearchEntry {
         id: "theme-mode",
-        nav_section: SettingsSection::General,
-        target_section: SettingsSection::General,
+        nav_section: SettingsSection::Appearance,
+        target_section: SettingsSection::Appearance,
         extensions_tab: None,
         usage_tab: None,
         expand_card_id: None,
-        breadcrumb_zh: "常规与外观 · 外观主题",
-        breadcrumb_en: "General · Appearance",
+        breadcrumb_zh: "外观 · 外观主题",
+        breadcrumb_en: "Appearance · Theme",
         title_zh: "主题外观（浅色 / 深色 / 跟随系统）",
         title_en: "Theme (Light / Dark / System)",
         desc_zh: "切换浅色、深色或系统自适应配色。",
@@ -45,7 +45,7 @@ pub const SETTINGS_SEARCH_CATALOG: &[SettingsSearchEntry] = &[
         extensions_tab: None,
         usage_tab: None,
         expand_card_id: None,
-        breadcrumb_zh: "常规与外观 · 语言与区域",
+        breadcrumb_zh: "常规 · 语言与区域",
         breadcrumb_en: "General · Language",
         title_zh: "界面显示语言（中文 / English）",
         title_en: "Interface Language (Chinese / English)",
@@ -55,13 +55,13 @@ pub const SETTINGS_SEARCH_CATALOG: &[SettingsSearchEntry] = &[
     },
     SettingsSearchEntry {
         id: "ui-font-size",
-        nav_section: SettingsSection::General,
-        target_section: SettingsSection::General,
+        nav_section: SettingsSection::Appearance,
+        target_section: SettingsSection::Appearance,
         extensions_tab: None,
         usage_tab: None,
         expand_card_id: None,
-        breadcrumb_zh: "常规与外观 · 三轨排版字号",
-        breadcrumb_en: "General · Typography",
+        breadcrumb_zh: "外观 · 三轨排版字号",
+        breadcrumb_en: "Appearance · Typography",
         title_zh: "界面字号 (UI Font Size 12–20px)",
         title_en: "UI Font Size (12–20 px)",
         desc_zh: "控制导航、对话正文与控件文案的基础字号（默认 14px）。",
@@ -70,13 +70,13 @@ pub const SETTINGS_SEARCH_CATALOG: &[SettingsSearchEntry] = &[
     },
     SettingsSearchEntry {
         id: "code-diff-font-size",
-        nav_section: SettingsSection::General,
-        target_section: SettingsSection::General,
+        nav_section: SettingsSection::Appearance,
+        target_section: SettingsSection::Appearance,
         extensions_tab: None,
         usage_tab: None,
         expand_card_id: None,
-        breadcrumb_zh: "常规与外观 · 三轨排版字号",
-        breadcrumb_en: "General · Typography",
+        breadcrumb_zh: "外观 · 三轨排版字号",
+        breadcrumb_en: "Appearance · Typography",
         title_zh: "代码与 Diff 字号 (Code & Diff Font Size 11–20px)",
         title_en: "Code & Diff Font Size (11–20 px)",
         desc_zh: "独立控制代码块、文件预览与 Git Diff 视图的等宽字号（默认 13px）。",
@@ -85,13 +85,13 @@ pub const SETTINGS_SEARCH_CATALOG: &[SettingsSearchEntry] = &[
     },
     SettingsSearchEntry {
         id: "terminal-font-size",
-        nav_section: SettingsSection::General,
-        target_section: SettingsSection::General,
+        nav_section: SettingsSection::Appearance,
+        target_section: SettingsSection::Appearance,
         extensions_tab: None,
         usage_tab: None,
         expand_card_id: None,
-        breadcrumb_zh: "常规与外观 · 三轨排版字号",
-        breadcrumb_en: "General · Typography",
+        breadcrumb_zh: "外观 · 三轨排版字号",
+        breadcrumb_en: "Appearance · Typography",
         title_zh: "终端字号 (Terminal Font Size 11–20px)",
         title_en: "Terminal Font Size (11–20 px)",
         desc_zh: "独立控制嵌入式二叉分屏 PTY 终端与命令输出日志的等宽字号（默认 13px）。",
@@ -100,13 +100,13 @@ pub const SETTINGS_SEARCH_CATALOG: &[SettingsSearchEntry] = &[
     },
     SettingsSearchEntry {
         id: "max-conversation-width",
-        nav_section: SettingsSection::General,
-        target_section: SettingsSection::General,
+        nav_section: SettingsSection::Appearance,
+        target_section: SettingsSection::Appearance,
         extensions_tab: None,
         usage_tab: None,
         expand_card_id: None,
-        breadcrumb_zh: "常规与外观 · 舞台版式",
-        breadcrumb_en: "General · Layout",
+        breadcrumb_zh: "外观 · 舞台版式",
+        breadcrumb_en: "Appearance · Layout",
         title_zh: "最大对话列宽 (Max Conversation Width)",
         title_en: "Max Conversation Column Width",
         desc_zh: "设置超宽屏下的对话与输入框最大阅读列宽（自适应 / 896px / 1152px / 全宽）。",
@@ -115,13 +115,13 @@ pub const SETTINGS_SEARCH_CATALOG: &[SettingsSearchEntry] = &[
     },
     SettingsSearchEntry {
         id: "reduced-motion",
-        nav_section: SettingsSection::General,
-        target_section: SettingsSection::General,
+        nav_section: SettingsSection::Appearance,
+        target_section: SettingsSection::Appearance,
         extensions_tab: None,
         usage_tab: None,
         expand_card_id: None,
-        breadcrumb_zh: "常规与外观 · 动效与交互",
-        breadcrumb_en: "General · Motion",
+        breadcrumb_zh: "外观 · 动效与交互",
+        breadcrumb_en: "Appearance · Motion",
         title_zh: "减弱界面动画 (Reduced Motion)",
         title_en: "Reduced Motion",
         desc_zh: "关闭平滑过渡与流式微动效以降低视觉干扰。",
@@ -135,7 +135,7 @@ pub const SETTINGS_SEARCH_CATALOG: &[SettingsSearchEntry] = &[
         extensions_tab: None,
         usage_tab: None,
         expand_card_id: None,
-        breadcrumb_zh: "常规与外观 · 性能调试",
+        breadcrumb_zh: "常规 · 性能调试",
         breadcrumb_en: "General · Performance",
         title_zh: "性能调试浮层与调试信息复制 (Performance HUD & Debug Info)",
         title_en: "Performance HUD & Copy Debug Info",
@@ -150,7 +150,7 @@ pub const SETTINGS_SEARCH_CATALOG: &[SettingsSearchEntry] = &[
         extensions_tab: None,
         usage_tab: None,
         expand_card_id: None,
-        breadcrumb_zh: "常规与外观 · 崩溃与异常退出诊断",
+        breadcrumb_zh: "常规 · 崩溃与异常退出诊断",
         breadcrumb_en: "General · Crash Diagnostics",
         title_zh: "崩溃与异常退出诊断报告（CrashDump / Panic 日志）",
         title_en: "Crash & Abnormal Exit Diagnostics (CrashDump / Panic Log)",
@@ -165,7 +165,7 @@ pub const SETTINGS_SEARCH_CATALOG: &[SettingsSearchEntry] = &[
         extensions_tab: None,
         usage_tab: None,
         expand_card_id: None,
-        breadcrumb_zh: "常规与外观 · 编辑器与通知",
+        breadcrumb_zh: "常规 · 编辑器与通知",
         breadcrumb_en: "General · Composer & Notifications",
         title_zh: "输入框 Vim 键位模式与智能预测",
         title_en: "Vim Composer Mode & Draft Predictions",
@@ -180,7 +180,7 @@ pub const SETTINGS_SEARCH_CATALOG: &[SettingsSearchEntry] = &[
         extensions_tab: None,
         usage_tab: None,
         expand_card_id: Some("voice-settings-card"),
-        breadcrumb_zh: "常规与外观 · 本地语音输入",
+        breadcrumb_zh: "常规 · 本地语音输入",
         breadcrumb_en: "General · Local Voice Input",
         title_zh: "离线 Whisper 语音转写与完成播报 (TTS)",
         title_en: "Offline Whisper Voice Input & Completion TTS",
@@ -250,7 +250,7 @@ pub const SETTINGS_SEARCH_CATALOG: &[SettingsSearchEntry] = &[
     },
     SettingsSearchEntry {
         id: "skills-library",
-        nav_section: SettingsSection::AgentCapabilities,
+        nav_section: SettingsSection::Skills,
         target_section: SettingsSection::Skills,
         extensions_tab: None,
         usage_tab: None,
@@ -370,10 +370,10 @@ pub const SETTINGS_SEARCH_CATALOG: &[SettingsSearchEntry] = &[
     },
     SettingsSearchEntry {
         id: "gist-sync-backup-bundle",
-        nav_section: SettingsSection::Activity,
-        target_section: SettingsSection::Activity,
+        nav_section: SettingsSection::AgentConfig,
+        target_section: SettingsSection::AgentConfig,
         extensions_tab: None,
-        usage_tab: Some(1),
+        usage_tab: None,
         expand_card_id: None,
         breadcrumb_zh: "用量与同步 · 同步与备份",
         breadcrumb_en: "Usage & Sync · Sync & Backup",
@@ -426,19 +426,13 @@ pub fn section_search_match_counts(
 }
 
 pub fn visible_settings_nav_sections(
-    active_section: SettingsSection,
-    expert_mode: bool,
-    search_active: bool,
+    _active_section: SettingsSection,
+    _expert_mode: bool,
+    _search_active: bool,
 ) -> Vec<SettingsSection> {
-    let mut visible = Vec::new();
+    let mut visible = Vec::with_capacity(9);
     for (_, sections) in settings_nav_groups() {
-        for &section in sections {
-            let currently_active = active_section == section;
-            if !expert_mode && !search_active && !section.is_essential() && !currently_active {
-                continue;
-            }
-            visible.push(section);
-        }
+        visible.extend_from_slice(sections);
     }
     visible
 }
@@ -483,28 +477,35 @@ mod tests {
     }
 
     #[test]
-    fn essential_and_expert_nav_visibility_filters_cleanly() {
-        let essential = visible_settings_nav_section_keys(SettingsSection::General, false, false);
-        assert_eq!(essential, vec!["general", "providers", "shortcuts"]);
-
-        let active_expert =
-            visible_settings_nav_section_keys(SettingsSection::Activity, false, false);
+    fn unified_zcode_nav_exposes_all_nine_sections_directly() {
+        let expected = vec![
+            "general",
+            "appearance",
+            "providers",
+            "shortcuts",
+            "agent-capabilities",
+            "skills",
+            "subagents",
+            "activity",
+            "agentconfig",
+        ];
         assert_eq!(
-            active_expert,
-            vec!["general", "providers", "shortcuts", "activity"]
+            visible_settings_nav_section_keys(SettingsSection::General, false, false),
+            expected
+        );
+        assert_eq!(
+            visible_settings_nav_section_keys(SettingsSection::General, true, false),
+            expected
         );
 
-        let all_expert = visible_settings_nav_section_keys(SettingsSection::General, true, false);
-        assert_eq!(
-            all_expert,
-            vec![
-                "general",
-                "providers",
-                "shortcuts",
-                "agent-capabilities",
-                "subagents",
-                "activity"
-            ]
-        );
+        let font_hits = filter_settings_search("ui font size");
+        assert!(font_hits
+            .iter()
+            .any(|e| e.target_section == SettingsSection::Appearance));
+
+        let proxy_hits = filter_settings_search("proxy");
+        assert!(proxy_hits
+            .iter()
+            .any(|e| e.target_section == SettingsSection::AgentConfig));
     }
 }

@@ -305,7 +305,7 @@ impl PiDesktopApp {
                                     .h_flex()
                                     .items_center()
                                     .gap(px(6.))
-                                    .child(div().flex_1().child(Input::new(&ph_inputs.rule_sim_input).h(px(28.))))
+                                    .child(div().flex_1().child(self.settings_field(&ph_inputs.rule_sim_input, c)))
                                     .child(
                                         Button::new("rule-sim-run-btn")
                                             .secondary()
@@ -321,7 +321,7 @@ impl PiDesktopApp {
                                     .h_flex()
                                     .items_center()
                                     .gap(px(6.))
-                                    .child(div().flex_1().child(Input::new(&ph_inputs.rule_add_pattern_input).h(px(28.))))
+                                    .child(div().flex_1().child(self.settings_field(&ph_inputs.rule_add_pattern_input, c)))
                                     .child(
                                         Button::new("rule-add-decision-btn")
                                             .ghost()
@@ -879,9 +879,9 @@ impl PiDesktopApp {
                     .items_center()
                     .gap(px(8.))
                     .child(
-                        div()
-                            .flex_1()
-                            .child(Input::new(&self.codex_eco.codex_marketplace_url_input)),
+                        div().flex_1().child(
+                            self.settings_field(&self.codex_eco.codex_marketplace_url_input, c),
+                        ),
                     )
                     .child(
                         Button::new("codex-mp-install-url")
@@ -1014,8 +1014,8 @@ impl PiDesktopApp {
                                 .h_flex()
                                 .gap(px(8.))
                                 .items_center()
-                                .child(div().flex_1().child(Input::new(&sr_inputs.doc_url_input)))
-                                .child(div().w(px(140.)).child(Input::new(&sr_inputs.doc_slug_input)))
+                                .child(div().flex_1().child(self.settings_field(&sr_inputs.doc_url_input, c)))
+                                .child(div().w(px(140.)).child(self.settings_field(&sr_inputs.doc_slug_input, c)))
                                 .child(
                                     Button::new("fetch-doc-cache-btn")
                                         .primary()
@@ -1484,7 +1484,7 @@ impl PiDesktopApp {
                                 .h_flex()
                                 .gap(px(6.))
                                 .items_center()
-                                .child(div().flex_1().child(Input::new(&sr_inputs.browser_cdp_url_input)))
+                                .child(div().flex_1().child(self.settings_field(&sr_inputs.browser_cdp_url_input, c)))
                                 .child(
                                     Button::new("chrome-cdp-save-btn")
                                         .secondary()

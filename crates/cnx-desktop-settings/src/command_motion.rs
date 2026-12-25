@@ -13,7 +13,7 @@ use gpui_kit::component::{
 use gpui_kit::gpui::{self, AnyElement, Entity, Hsla, TextAlign};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::{
-    div, px, relative, rgb, rgba, App, Div, ElementId, HoverListenerMode, InteractiveElement,
+    div, px, relative, rems, rgb, rgba, App, Div, ElementId, HoverListenerMode, InteractiveElement,
     IntoElement, ParentElement, Pixels, RenderOnce, SharedString, StatefulInteractiveElement,
     StyleRefinement, Styled, Window,
 };
@@ -640,10 +640,11 @@ pub fn setting_control_frame(stacked: bool) -> Div {
         .min_w_0()
         .flex_shrink_0()
         .h_flex()
+        .flex_wrap()
         .items_center()
-        .justify_end()
-        .when(stacked, |control| control.w_full())
-        .when(!stacked, |control| control.w(px(192.)))
+        .gap(px(6.))
+        .when(stacked, |control| control.w_full().justify_start())
+        .when(!stacked, |control| control.max_w_full().justify_end())
 }
 
 pub fn setting_row(
@@ -657,19 +658,86 @@ pub fn setting_row(
         .child(
             div()
                 .v_flex()
-                .gap(px(4.))
+                .gap(px(3.))
                 .min_w_0()
                 .when(stacked, |text| text.w_full())
-                .when(!stacked, |text| text.flex_1().min_w(px(160.)))
-                .child(div().font_medium().child(label.into()))
+                .when(!stacked, |text| text.flex_1().min_w(px(200.)))
                 .child(
                     div()
-                        .line_height(px(24.))
+                        .text_size(rems(1.))
+                        .line_height(relative(1.4))
+                        .font_medium()
+                        .text_color(rgb(c.text_primary))
+                        .child(label.into()),
+                )
+                .child(
+                    div()
+                        .text_size(rems(0.875))
+                        .line_height(relative(1.45))
                         .text_color(rgba(c.muted_foreground))
                         .child(description.into()),
                 ),
         )
         .child(setting_control_frame(stacked).child(control))
+}
+
+pub fn settings_text_field(
+    input: &Entity<InputState>,
+    font_size: Pixels,
+    c: &ThemeColors,
+    reduced_motion: bool,
+) -> SettingsField {
+    SettingsField::new(
+        input,
+        settings_input(Input::new(input), px(32.), font_size, c).w_full(),
+        c,
+        reduced_motion,
+    )
+}
+
+pub fn settings_section_header(
+    title: impl Into<SharedString>,
+    subtitle: Option<SharedString>,
+    font_size: Pixels,
+    small_size: Pixels,
+    c: &ThemeColors,
+) -> Div {
+    div()
+        .v_flex()
+        .w_full()
+        .min_w_0()
+        .px(px(2.))
+        .gap(px(2.))
+        .child(
+            div()
+                .text_size(font_size)
+                .line_height(relative(1.4))
+                .font_semibold()
+                .text_color(rgb(c.text_primary))
+                .child(title.into()),
+        )
+        .when_some(subtitle, |col, sub| {
+            col.child(
+                div()
+                    .text_size(small_size)
+                    .line_height(relative(1.45))
+                    .text_color(rgba(c.muted_foreground))
+                    .child(sub),
+            )
+        })
+}
+
+pub fn settings_segmented_tabs(c: &ThemeColors) -> Div {
+    div()
+        .h_flex()
+        .flex_wrap()
+        .items_center()
+        .p(px(3.))
+        .gap(px(3.))
+        .rounded(px(9.))
+        .border_1()
+        .border_color(rgba(c.settings_border))
+        .bg(rgba(c.card_user_bg))
 }
 
 pub fn settings_input<T: Styled>(
@@ -778,6 +846,8 @@ pub fn chip_button(
         .child(
             div()
                 .text_size(font_size)
+                .line_height(relative(1.3))
+                .whitespace_nowrap()
                 .when(active, |d| d.font_semibold())
                 .when(!active, |d| d.font_medium())
                 .text_color(text_col)

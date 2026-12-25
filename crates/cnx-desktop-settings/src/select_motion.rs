@@ -19,6 +19,7 @@ const REFERENCE_MENU_PADDING: Pixels = px(4.);
 const REFERENCE_MENU_ROW_GAP: Pixels = px(2.);
 const REFERENCE_MENU_CHECK_SIZE: Pixels = px(16.);
 const REFERENCE_MENU_CHECK_RIGHT: Pixels = px(0.);
+const REFERENCE_MENU_CHECK_GUTTER: Pixels = px(22.);
 
 #[derive(Clone)]
 pub struct SettingsChoice {
@@ -62,7 +63,14 @@ fn menu_item(label: SharedString, checked: bool, rem_size: Pixels, check_color: 
         .items_center()
         // native desktop keeps a fixed 2px separation between menu rows.
         .mb(REFERENCE_MENU_ROW_GAP)
-        .child(menu_label(label, rem_size))
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .pr(REFERENCE_MENU_CHECK_GUTTER)
+                .overflow_hidden()
+                .child(menu_label(label, rem_size)),
+        )
         .child(
             Icon::new(Glyph::Check)
                 .size(REFERENCE_MENU_CHECK_SIZE)
