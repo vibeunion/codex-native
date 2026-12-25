@@ -16,12 +16,14 @@ pub(crate) fn build_thread_outline_items(
     let mut out = Vec::new();
     let mut turn_number = 0usize;
     for msg in &session.messages {
-        if msg.role != cnx_runtime::Role::User {
+        if msg.role != cnx_runtime::Role::User
+            || transcript_ux::is_system_guard_message(&msg.content)
+        {
             continue;
         }
         turn_number += 1;
-        let raw_line = msg
-            .content
+        let (_, clean_content) = transcript_ux::split_steer_user_prefix(&msg.content);
+        let raw_line = clean_content
             .lines()
             .find(|l| !l.trim().is_empty())
             .unwrap_or("")
@@ -63,10 +65,12 @@ pub(crate) fn message_matches_thread_filter(
 }
 
 pub(crate) fn generate_local_session_title(session: &Session) -> Option<String> {
-    let first_user = session
-        .messages
-        .iter()
-        .find(|m| m.role == cnx_runtime::Role::User && !m.content.trim().is_empty())?;
-    let cleaned = cnx_protocol::clean_session_title_text(&first_user.content, 48);
+    let first_user = session.messages.iter().find(|m| {
+        m.role == cnx_runtime::Role::User
+            && !m.content.trim().is_empty()
+            && !transcript_ux::is_system_guard_message(&m.content)
+    })?;
+    let (_, clean_content) = transcript_ux::split_steer_user_prefix(&first_user.content);
+    let cleaned = cnx_protocol::clean_session_title_text(clean_content, 48);
     (!cleaned.is_empty()).then_some(cleaned)
 }

@@ -8,6 +8,7 @@ pub mod deployment;
 pub mod dlp;
 pub mod hook_trust;
 pub mod hooks;
+pub mod outbound;
 pub mod output_spool;
 pub mod receipts;
 pub mod runtime;
@@ -41,6 +42,10 @@ pub use hooks::{
     compute_hook_trust_sha256, drain_completed_async_hook_outcomes, evaluate_hook_trust,
     hook_trust_key, load_system_managed_hooks, run_hooks_with_mcp, run_hooks_with_policy,
     HookConfig, HookEvent, HookKind, HookRunOutcome,
+};
+pub use outbound::{
+    detect_outbound_submission_command, extract_outbound_submission_preview,
+    OutboundSubmissionKind, OutboundSubmissionPreview,
 };
 pub use output_spool::{
     spool_large_tool_output, spool_large_tool_output_in, SpooledOutput,

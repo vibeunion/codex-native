@@ -25,8 +25,19 @@ impl PiDesktopApp {
                 return div().into_any_element();
             }
         }
+        if let Some(guard) = transcript_ux::parse_system_guard_message(
+            &message.content,
+            self.language == Language::Chinese,
+        ) {
+            return self.render_system_guard_card(&message.id, &guard, c, cx);
+        }
         let user = message.role == cnx_runtime::Role::User;
-        let mut view = div().w_full().min_w_0().v_flex().gap(px(16.));
+        let inner_gap = if message.content.trim().is_empty() {
+            px(8.)
+        } else {
+            px(16.)
+        };
+        let mut view = div().w_full().min_w_0().v_flex().gap(inner_gap);
         if user {
             return self.render_user_message(message, view, content_width, c, window, cx);
         }
@@ -56,6 +67,7 @@ impl PiDesktopApp {
             );
         }
         if let Some(calls) = &message.tool_calls {
+            let ws_dir = self.active_workspace_dir();
             for call in calls {
                 let finished = render_index.completed_tool_ids.contains(call.id.as_str());
                 if !finished {
@@ -81,7 +93,10 @@ impl PiDesktopApp {
                     summary.id_key = call.id.clone().into();
                     summary.is_dark = Theme::global(cx).is_dark();
                     summary.file_path =
-                        tool_file_path_for_display(&call.name, Some(&call.arguments));
+                        tool_file_path_for_display(&call.name, Some(&call.arguments)).map(|raw| {
+                            transcript_ux::format_tool_path_for_display(&raw, &ws_dir)
+                                .inline_display
+                        });
                     summary.diff_counts = inline_diff_cards::extract_tool_edit_diff_stats(
                         &call.name,
                         Some(&call.arguments),

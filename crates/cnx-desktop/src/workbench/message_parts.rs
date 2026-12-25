@@ -102,11 +102,13 @@ impl PiDesktopApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let (body, epilogue) = split_user_input_epilogue(&message.content, None);
+        let (raw_body, epilogue) = split_user_input_epilogue(&message.content, None);
+        let (is_steer, body) = transcript_ux::split_steer_user_prefix(raw_body);
         let attached_skills = message.skills.as_deref().unwrap_or(&[]);
         let attached_files = message.files.as_deref().unwrap_or(&[]);
         let attached_images = message.images.as_deref().unwrap_or(&[]);
         if body.trim().is_empty()
+            && !is_steer
             && epilogue.is_none()
             && attached_skills.is_empty()
             && attached_files.is_empty()
@@ -117,9 +119,41 @@ impl PiDesktopApp {
         let bubble_width = user_message_bubble_width(content_width);
         let bubble_surface = rgb(c.root_bg).blend(rgba(c.card_user_bg));
         let message_id = message.id.clone();
-        let copy_text = message.content.clone();
+        let copy_text = if is_steer && epilogue.is_none() {
+            body.to_string()
+        } else {
+            message.content.clone()
+        };
 
         let mut bubble_card = user_message_bubble_frame(bubble_width, c);
+        if is_steer {
+            bubble_card = bubble_card.child(
+                div()
+                    .self_start()
+                    .h_flex()
+                    .items_center()
+                    .gap(px(4.))
+                    .px(px(7.))
+                    .py(px(1.5))
+                    .rounded(px(6.))
+                    .bg(rgba(c.interaction_confirmation_surface))
+                    .border_1()
+                    .border_color(rgba(c.interaction_ask_fill))
+                    .child(
+                        Icon::new(Glyph::ArrowUp)
+                            .size(px(11.))
+                            .flex_shrink_0()
+                            .text_color(rgb(c.interaction_confirmation_fg)),
+                    )
+                    .child(
+                        div()
+                            .text_size(self.ui_text(11.))
+                            .font_semibold()
+                            .text_color(rgb(c.interaction_confirmation_fg))
+                            .child(self.tr("调整指令", "Steer")),
+                    ),
+            );
+        }
 
         let inline_mentions = extract_inline_prompt_mentions(body);
         if !attached_skills.is_empty() || !attached_files.is_empty() || !inline_mentions.is_empty()
@@ -610,7 +644,12 @@ impl PiDesktopApp {
         let (mut summary, label) = self.present_summary(copy, Some(expanded), KindEmphasis::Quiet);
         summary.id_key = id.clone().into();
         summary.is_dark = Theme::global(cx).is_dark();
-        summary.file_path = tool_file_path_for_display(&tool.name, arguments);
+        let ws_dir = self.active_workspace_dir();
+        let formatted_file_path = tool_file_path_for_display(&tool.name, arguments)
+            .map(|raw| transcript_ux::format_tool_path_for_display(&raw, &ws_dir));
+        summary.file_path = formatted_file_path
+            .as_ref()
+            .map(|fp| fp.inline_display.clone());
         let inline_diff_preview = (!tool.is_error)
             .then(|| {
                 inline_diff_cards::extract_inline_edit_diff_preview(
@@ -645,6 +684,7 @@ impl PiDesktopApp {
                 &tool.output,
                 tool.is_error,
                 false,
+                self.language == Language::Chinese,
             )
         } else {
             None
@@ -669,7 +709,9 @@ impl PiDesktopApp {
         summary.chevron_opacity = if expanded { 1. } else { 0. };
         summary.chevron_radians = radians;
         summary.chevron_group = Some(group_name.clone());
-        let tooltip = if tool.is_error && !tool.output.trim().is_empty() {
+        let tooltip = if let Some(ref fp) = formatted_file_path {
+            fp.copy_path.clone()
+        } else if tool.is_error && !tool.output.trim().is_empty() {
             clip_tooltip(tool.output.trim())
         } else {
             label.clone()
@@ -779,6 +821,25 @@ impl PiDesktopApp {
                                         ins_content.clone(),
                                         cx,
                                     );
+                                })),
+                        )
+                    })
+                    .when_some(formatted_file_path, |row, fp| {
+                        let copy_path_val = fp.copy_path;
+                        row.child(
+                            Button::new(format!("tool-copy-path-{id}"))
+                                .ghost()
+                                .xsmall()
+                                .flex_shrink_0()
+                                .tooltip(copy_path_val.clone())
+                                .child(self.tr("复制路径", "Copy path"))
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    cx.write_to_clipboard(gpui::ClipboardItem::new_string(
+                                        copy_path_val.clone(),
+                                    ));
+                                    this.status_message =
+                                        this.tr("已复制文件路径", "Copied file path").into();
+                                    cx.notify();
                                 })),
                         )
                     }),
@@ -894,6 +955,19 @@ impl PiDesktopApp {
                         d_agents,
                         &tool.output,
                         c,
+                        cx,
+                    ));
+                }
+                if tool.is_error {
+                    return view.child(self.render_structured_tool_error_card(
+                        &message.id,
+                        &id,
+                        &tool.name,
+                        command_text.as_deref(),
+                        &tool.output,
+                        content_width,
+                        c,
+                        window,
                         cx,
                     ));
                 }
@@ -1027,10 +1101,18 @@ impl PiDesktopApp {
         } else {
             message.reasoning_duration_ms
         };
-        let duration =
-            format_reasoning_duration(live_elapsed_ms, self.language == Language::Chinese);
+        let is_zh = self.language == Language::Chinese;
+        let duration_opt =
+            transcript_ux::format_optional_reasoning_duration(live_elapsed_ms, is_zh);
         let collapsed_digest = if !streaming_reasoning && !expanded {
-            extract_reasoning_digest(reasoning, 48)
+            let ws_dir = self.active_workspace_dir();
+            transcript_ux::present_collapsed_reasoning_digest(
+                reasoning,
+                message.tool_calls.as_deref(),
+                &ws_dir,
+                is_zh,
+                48,
+            )
         } else {
             None
         };
@@ -1065,11 +1147,11 @@ impl PiDesktopApp {
                         shaped_text_width(window, thought, text_size, gpui::FontWeight::MEDIUM);
                     let dot_width =
                         shaped_text_width(window, "·", text_size, gpui::FontWeight::NORMAL);
-                    let elapsed_width = if live_elapsed_ms.is_some() {
+                    let elapsed_width = if let Some(ref dur_txt) = duration_opt {
                         dot_width
                             + shaped_text_width(
                                 window,
-                                &duration,
+                                dur_txt,
                                 text_size,
                                 gpui::FontWeight::NORMAL,
                             )
@@ -1094,19 +1176,21 @@ impl PiDesktopApp {
                     .remove(&message.id);
                 None
             };
-        let reasoning_label = if let Some((summary, _)) = streaming_summary.as_ref() {
-            if summary.text.is_empty() {
-                format!("{thought} · {duration}")
-            } else {
-                format!("{thought} · {duration} · {}", summary.text)
+        let mut label_parts: Vec<String> = vec![thought.to_string()];
+        if let Some(ref dur_txt) = duration_opt {
+            label_parts.push(dur_txt.clone());
+        }
+        if let Some((summary, _)) = streaming_summary.as_ref() {
+            if !summary.text.is_empty() {
+                label_parts.push(summary.text.clone());
             }
-        } else if streaming_reasoning {
-            format!("{thought} · {duration}")
         } else if let Some(ref digest) = collapsed_digest {
-            format!("{thought} · {duration} · {digest}")
-        } else {
-            format!("{thought} · {duration}")
-        };
+            label_parts.push(digest.summary.clone());
+            if digest.is_english_source && !digest.raw_excerpt.is_empty() {
+                label_parts.push(format!("({})", digest.raw_excerpt));
+            }
+        }
+        let reasoning_label = label_parts.join(" · ");
         let reasoning_group: SharedString = format!("reasoning-hover-{id}").into();
         let (_reasoning_opacity, reasoning_radians) = disclosure_motion(
             DisclosureMotionOptions {
@@ -1124,13 +1208,21 @@ impl PiDesktopApp {
         let preview_toggle_id = id.clone();
         let copy_reasoning_text = reasoning.to_owned();
         let copy_reasoning_label = self.tr("复制", "Copy");
-        let meta_label = format!(
-            "{} · {} · {} {}",
-            self.tr("思考过程", "Reasoning"),
-            duration,
-            reasoning.chars().count(),
-            self.tr("字", "chars")
-        );
+        let meta_label = match duration_opt.as_deref() {
+            Some(dur_txt) => format!(
+                "{} · {} · {} {}",
+                self.tr("思考过程", "Reasoning"),
+                dur_txt,
+                reasoning.chars().count(),
+                self.tr("字", "chars")
+            ),
+            None => format!(
+                "{} · {} {}",
+                self.tr("思考过程", "Reasoning"),
+                reasoning.chars().count(),
+                self.tr("字", "chars")
+            ),
+        };
         let r_ann_key = format!("{}:reasoning", message.id);
         let r_ann_num = self
             .draft_state
@@ -1201,21 +1293,18 @@ impl PiDesktopApp {
                                     } else {
                                         medium_label(thought.into(), muted)
                                     })
-                                    .when(
-                                        !streaming_reasoning || live_elapsed_ms.is_some(),
-                                        |row| {
-                                            row.child(
-                                                div().flex_shrink_0().text_color(muted).child("·"),
-                                            )
-                                            .child(
-                                                div()
-                                                    .flex_shrink_0()
-                                                    .whitespace_nowrap()
-                                                    .text_color(muted)
-                                                    .child(duration.clone()),
-                                            )
-                                        },
-                                    )
+                                    .when_some(duration_opt.clone(), |row, dur_txt| {
+                                        row.child(
+                                            div().flex_shrink_0().text_color(muted).child("·"),
+                                        )
+                                        .child(
+                                            div()
+                                                .flex_shrink_0()
+                                                .whitespace_nowrap()
+                                                .text_color(muted)
+                                                .child(dur_txt),
+                                        )
+                                    })
                                     .when_some(collapsed_digest, |row, digest| {
                                         row.child(
                                             div().flex_shrink_0().text_color(muted).child("·"),
@@ -1226,7 +1315,25 @@ impl PiDesktopApp {
                                                 .min_w_0()
                                                 .truncate()
                                                 .text_color(rgba(c.foreground_subtle))
-                                                .child(digest),
+                                                .child(digest.summary),
+                                        )
+                                        .when(
+                                            digest.is_english_source,
+                                            |r| {
+                                                r.child(
+                                                    div()
+                                                        .flex_shrink_0()
+                                                        .px(px(5.))
+                                                        .py(px(0.5))
+                                                        .rounded(px(4.))
+                                                        .border_1()
+                                                        .border_color(rgba(c.card_border))
+                                                        .bg(rgba(c.card_user_bg))
+                                                        .text_size(px(10.))
+                                                        .text_color(muted)
+                                                        .child("英文原文"),
+                                                )
+                                            },
                                         )
                                     })
                                     .when_some(streaming_summary, |row, (summary, generation)| {

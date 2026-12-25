@@ -257,9 +257,9 @@ impl BashTool {
                     cnx_protocol::process::kill_windows_process_tree(group.id);
                 }
                 bail!(
-                        "Command timed out after {} seconds (do not retry the identical broad scan or monolithic script; narrow the target path/filter or split into smaller steps)",
-                        timeout_secs
-                    )
+                    "Command timed out after {} seconds\n[hint: do not retry the identical broad scan or monolithic script; narrow the target path/filter or split into smaller steps]",
+                    timeout_secs
+                )
             }
         };
 
@@ -478,5 +478,20 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(out, "quote ' && ; $(uname)|中文参数");
+    }
+
+    #[tokio::test]
+    async fn timeout_separates_retry_advice_into_structured_hint_line() {
+        let directory = tempfile::tempdir().unwrap();
+        let tool = BashTool::new(directory.path().into());
+        let err = tool
+            .execute(serde_json::json!({
+                "command": "sleep 3",
+                "timeout_secs": 1
+            }))
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(err.starts_with("Command timed out after 1 seconds\n[hint:"));
     }
 }

@@ -546,11 +546,11 @@ impl PiDesktopApp {
                                         .text_size(px(11.))
                                         .font_semibold()
                                         .text_color(rgba(c.foreground_subtle))
-                                        .child(format!(
-                                            "{} ({} chars)",
-                                            self.tr("线程便签 Scratchpad", "Thread Scratchpad"),
-                                            note_chars
-                                        )),
+                                        .child(if self.language == Language::Chinese {
+                                            format!("线程便签（{note_chars} 字）")
+                                        } else {
+                                            format!("Thread Scratchpad ({note_chars} chars)")
+                                        }),
                                 )
                                 .child(
                                     div()
@@ -651,7 +651,7 @@ impl PiDesktopApp {
                                             div()
                                                 .text_size(px(11.))
                                                 .font_semibold()
-                                                .child(self.tr("动态中心 Activity", "Activity Center")),
+                                                .child(self.tr("动态中心", "Activity Center")),
                                         )
                                         .children(
                                             [
@@ -864,7 +864,8 @@ impl PiDesktopApp {
                             |set| set.contains(msg.id.as_str()),
                         );
                     if is_pinned {
-                        let snippet = collapse_whitespace_prefix(&msg.content, 36);
+                        let (_, clean_pin) = transcript_ux::split_steer_user_prefix(&msg.content);
+                        let snippet = collapse_whitespace_prefix(clean_pin, 36);
                         let label = if snippet.is_empty() {
                             format!("#{}", msg.id.chars().take(6).collect::<String>())
                         } else {
@@ -1148,6 +1149,7 @@ impl PiDesktopApp {
                             Some(work_group::WorkGroupMembership::Head {
                                 cluster,
                                 bucket_mask,
+                                is_error_row,
                             }) => {
                                 let full = this
                                     .transcript_ui
@@ -1156,18 +1158,22 @@ impl PiDesktopApp {
                                     || this.aux_ui.tool_errors_only_filter
                                     || is_find_hit;
                                 let item = full
+                                    || *is_error_row
                                     || bucket_matches_expanded(&cluster.group_key, *bucket_mask);
                                 (full, item)
                             }
                             Some(work_group::WorkGroupMembership::Member {
                                 group_key,
                                 bucket_mask,
+                                is_error_row,
                                 ..
                             }) => {
                                 let full = this.transcript_ui.expanded_tools.contains(group_key)
                                     || this.aux_ui.tool_errors_only_filter
                                     || is_find_hit;
-                                let item = full || bucket_matches_expanded(group_key, *bucket_mask);
+                                let item = full
+                                    || *is_error_row
+                                    || bucket_matches_expanded(group_key, *bucket_mask);
                                 (full, item)
                             }
                             None => (true, true),
@@ -1180,6 +1186,8 @@ impl PiDesktopApp {
                             return div().into_any_element();
                         }
                         let show_msg_body = wg_item_expanded;
+                        let is_user_turn_starter = message.role == cnx_runtime::Role::User
+                            && !transcript_ux::is_system_guard_message(&message.content);
                         let mut row = div()
                             .w_full()
                             .max_w(conv_max_w)
@@ -1187,10 +1195,10 @@ impl PiDesktopApp {
                             .px(transcript_turn_padding(content_width))
                             .v_flex()
                             .items_stretch()
-                            .gap(px(12.))
+                            .gap(px(8.))
                             .pt(transcript_row_top(
                                 global_index,
-                                message.role == cnx_runtime::Role::User,
+                                is_user_turn_starter,
                                 continues_work,
                             ))
                             .when(is_find_hit && !is_find_active, |el| {
@@ -1397,6 +1405,9 @@ impl PiDesktopApp {
         chevron_open: Option<bool>,
         emphasis: KindEmphasis,
     ) -> (ToolSummary, String) {
+        let is_zh = self.language == Language::Chinese;
+        let localized_detail =
+            transcript_ux::localize_tool_summary_detail(&copy.kind, &copy.detail, is_zh);
         let kind = match copy.kind {
             ToolKindLabel::Localized(zh, en) => self.tr(zh, en).to_string(),
             ToolKindLabel::Raw(name) => name,
@@ -1405,12 +1416,12 @@ impl PiDesktopApp {
             .status
             .map(|(zh, en)| self.tr(zh, en).to_string())
             .unwrap_or_default();
-        let label = summary_label(&kind, &copy.detail, &status);
+        let label = summary_label(&kind, &localized_detail, &status);
         let summary = ToolSummary {
             id_key: SharedString::default(),
             icon: copy.icon,
             kind: kind.into(),
-            detail: copy.detail.into(),
+            detail: localized_detail.into(),
             status: status.into(),
             file_path: None,
             diff_counts: None,

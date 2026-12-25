@@ -466,18 +466,24 @@ pub(crate) fn extract_delegate_agents_preview(
     output: &str,
     is_error: bool,
     is_running: bool,
+    is_zh: bool,
 ) -> Option<(String, String, Vec<DelegatedAgentPreviewRow>)> {
     let args = arguments?;
     let tasks = args.get("tasks").and_then(|v| v.as_array())?;
     if tasks.is_empty() {
         return None;
     }
+    let default_title = if is_zh {
+        "并行子代理任务"
+    } else {
+        "Parallel Subagents"
+    };
     let title = args
         .get("title")
         .and_then(|v| v.as_str())
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .unwrap_or("Parallel Subagents")
+        .unwrap_or(default_title)
         .to_string();
     let mode = args
         .get("mode")
@@ -520,7 +526,13 @@ pub(crate) fn extract_delegate_agents_preview(
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(str::to_string)
-            .unwrap_or_else(|| format!("Agent {}", idx + 1));
+            .unwrap_or_else(|| {
+                if is_zh {
+                    format!("子代理 {}", idx + 1)
+                } else {
+                    format!("Agent {}", idx + 1)
+                }
+            });
         let profile = t
             .get("profile")
             .and_then(|v| v.as_str())
