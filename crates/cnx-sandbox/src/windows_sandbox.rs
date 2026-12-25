@@ -781,9 +781,13 @@ mod imp {
     const WIN_BUILTIN_ADMINISTRATORS_SID: u32 = 26;
     const WIN_ACCOUNT_ADMINISTRATOR_SID: u32 = 38;
     const WIN_LOW_LABEL_SID: u32 = 66;
+    const WIN_LOCAL_SYSTEM_SID: u32 = 22;
 
+    const TOKEN_USER_CLASS: u32 = 1;
+    const TOKEN_DEFAULT_DACL_CLASS: u32 = 6;
     const TOKEN_INTEGRITY_LEVEL_CLASS: u32 = 25;
     const SE_GROUP_INTEGRITY: Dword = 0x0000_0020;
+    const ACL_REVISION: Dword = 2;
 
     const SDDL_REVISION_1: Dword = 1;
     const LABEL_SECURITY_INFORMATION: Dword = 0x0000_0010;
@@ -809,6 +813,7 @@ mod imp {
 
     const GENERIC_READ: Dword = 0x8000_0000;
     const GENERIC_WRITE: Dword = 0x4000_0000;
+    const GENERIC_ALL: Dword = 0x1000_0000;
     const FILE_SHARE_READ: Dword = 0x0000_0001;
     const FILE_SHARE_WRITE: Dword = 0x0000_0002;
     const OPEN_EXISTING: Dword = 3;
@@ -832,6 +837,11 @@ mod imp {
     #[repr(C)]
     struct TokenMandatoryLabel {
         label: SidAndAttributes,
+    }
+
+    #[repr(C)]
+    struct TokenDefaultDacl {
+        default_dacl: *mut c_void,
     }
 
     #[repr(C)]
@@ -981,6 +991,20 @@ mod imp {
             token_information: *const c_void,
             token_information_length: Dword,
         ) -> Bool;
+        fn GetTokenInformation(
+            token_handle: Handle,
+            token_information_class: u32,
+            token_information: *mut c_void,
+            token_information_length: Dword,
+            return_length: *mut Dword,
+        ) -> Bool;
+        fn InitializeAcl(acl: *mut c_void, acl_length: Dword, acl_revision: Dword) -> Bool;
+        fn AddAccessAllowedAce(
+            acl: *mut c_void,
+            ace_revision: Dword,
+            access_mask: Dword,
+            sid: *mut c_void,
+        ) -> Bool;
         fn ConvertStringSecurityDescriptorToSecurityDescriptorW(
             string_security_descriptor: *const u16,
             string_sd_revision: Dword,
@@ -1093,6 +1117,72 @@ mod imp {
         }
     }
 
+    fn ensure_restricted_token_default_dacl(token: Handle, base_token: Handle) -> bool {
+        unsafe {
+            let mut user_buf = [0u64; 64];
+            let mut user_len = (user_buf.len() * 8) as Dword;
+            if GetTokenInformation(
+                base_token,
+                TOKEN_USER_CLASS,
+                user_buf.as_mut_ptr().cast(),
+                user_len,
+                &mut user_len,
+            ) == 0
+            {
+                return false;
+            }
+            let user_sid = *(user_buf.as_ptr() as *const *mut c_void);
+            if user_sid.is_null() {
+                return false;
+            }
+            let user_sid_len = GetLengthSid(user_sid) as usize;
+
+            let mut system_sid_buf = [0u8; 68];
+            let mut system_sid_len = system_sid_buf.len() as Dword;
+            let system_sid = if CreateWellKnownSid(
+                WIN_LOCAL_SYSTEM_SID,
+                null_mut(),
+                system_sid_buf.as_mut_ptr().cast(),
+                &mut system_sid_len,
+            ) != 0
+            {
+                system_sid_buf.as_mut_ptr().cast::<c_void>()
+            } else {
+                null_mut()
+            };
+            let system_ace = if system_sid.is_null() {
+                0
+            } else {
+                8 + GetLengthSid(system_sid) as usize
+            };
+
+            // ACL header (8) + ACCESS_ALLOWED_ACE header (8) + SID bytes for each entry.
+            let acl_size = (8 + 8 + user_sid_len + system_ace + 7) & !7;
+            let mut acl_buf = vec![0u64; acl_size / 8];
+            let acl_ptr = acl_buf.as_mut_ptr().cast::<c_void>();
+            if InitializeAcl(acl_ptr, acl_size as Dword, ACL_REVISION) == 0 {
+                return false;
+            }
+            if AddAccessAllowedAce(acl_ptr, ACL_REVISION, GENERIC_ALL, user_sid) == 0 {
+                return false;
+            }
+            if !system_sid.is_null()
+                && AddAccessAllowedAce(acl_ptr, ACL_REVISION, GENERIC_ALL, system_sid) == 0
+            {
+                return false;
+            }
+            let default_dacl = TokenDefaultDacl {
+                default_dacl: acl_ptr,
+            };
+            SetTokenInformation(
+                token,
+                TOKEN_DEFAULT_DACL_CLASS,
+                (&default_dacl as *const TokenDefaultDacl).cast(),
+                std::mem::size_of::<TokenDefaultDacl>() as Dword,
+            ) != 0
+        }
+    }
+
     fn build_restricted_token(low_integrity: bool) -> Option<OwnedHandle> {
         unsafe {
             let mut base_token: Handle = null_mut();
@@ -1162,6 +1252,9 @@ mod imp {
                 return None;
             }
             let restricted = OwnedHandle(restricted);
+            if !ensure_restricted_token_default_dacl(restricted.0, base_token.0) {
+                return None;
+            }
 
             if low_integrity {
                 #[repr(C)]
