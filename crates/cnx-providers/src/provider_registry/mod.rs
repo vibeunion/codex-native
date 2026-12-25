@@ -1085,26 +1085,26 @@ mod tests {
         let creds = CredentialStore::new(temp.path().join("credentials.json"));
         creds
             .save_api_key(StoredApiKey {
-                api_key: "sk-legacy-sn".into(),
-                api_base: Some("https://token.sensenova.cn/v1".into()),
+                api_key: "sk-legacy-gw".into(),
+                api_base: Some("https://gateway.example.com/v1".into()),
             })
             .unwrap();
 
         let mut reg = ProviderRegistry::default();
         reg.migrate_from_legacy(
             None,
-            "sensenova-6.8-flash-lite",
+            "gateway-chat",
             None,
             false,
             &creds,
-            &[("SenseNova 6.8 Flash Lite", "sensenova-6.8-flash-lite")],
+            &[("Default Channel", "gateway-chat")],
         );
 
         assert_eq!(reg.channels.len(), 1);
-        assert_eq!(reg.channels[0].name, "SenseNova");
+        assert_eq!(reg.channels[0].name, "Default Channel");
         assert_eq!(reg.models.len(), 1);
         let resolved = reg.resolve_active_target(&creds, None).unwrap();
-        assert_eq!(resolved.bearer_token.as_deref(), Some("sk-legacy-sn"));
+        assert_eq!(resolved.bearer_token.as_deref(), Some("sk-legacy-gw"));
 
         let temp2 = tempfile::tempdir().unwrap();
         let creds2 = CredentialStore::new(temp2.path().join("credentials.json"));
@@ -1181,6 +1181,35 @@ mod tests {
             },
             &[("SenseNova 6.8 Flash Lite", "sensenova-6.8-flash-lite")],
         );
+        assert!(!CHANNEL_PRESETS
+            .iter()
+            .any(|p| p.id.contains("sensenova") || p.base_url.contains("sensenova")));
+        reg.add_custom_model(
+            ModelSource::Channel {
+                channel_id: oem_id.clone(),
+            },
+            "sensenova-6.8-flash",
+            None,
+        );
+        let oem_flash = reg
+            .models
+            .iter()
+            .find(|m| {
+                m.source
+                    == ModelSource::Channel {
+                        channel_id: oem_id.clone(),
+                    }
+                    && m.model_id == "sensenova-6.8-flash"
+            })
+            .unwrap();
+        assert_eq!(oem_flash.origin, ModelOrigin::Manual);
+        reg.add_custom_model(
+            ModelSource::ProviderPool {
+                provider: AuthProvider::ChatGpt,
+            },
+            "sensenova-6.8-flash-lite",
+            None,
+        );
         let polluted_key = model_key_for(
             &ModelSource::Channel {
                 channel_id: oem_id.clone(),
@@ -1190,11 +1219,18 @@ mod tests {
         reg.active_model_key = Some(polluted_key);
 
         let removed = reg.prune_foreign_sensenova_models();
-        assert_eq!(removed, 1);
+        assert_eq!(removed, 3);
         assert!(!reg.models.iter().any(|m| {
             m.source
                 == ModelSource::Channel {
                     channel_id: oem_id.clone(),
+                }
+                && m.model_id.starts_with("sensenova")
+        }));
+        assert!(!reg.models.iter().any(|m| {
+            m.source
+                == ModelSource::ProviderPool {
+                    provider: AuthProvider::ChatGpt,
                 }
                 && m.model_id.starts_with("sensenova")
         }));
@@ -1371,20 +1407,20 @@ mod tests {
     fn normalize_base_url_strips_endpoint_suffixes_and_deduplicates_channels() {
         for (raw, expected) in [
             (
-                "https://token.sensenova.cn/v1",
-                "https://token.sensenova.cn/v1",
+                "https://gateway.example.com/v1",
+                "https://gateway.example.com/v1",
             ),
             (
-                "https://token.sensenova.cn/v1/",
-                "https://token.sensenova.cn/v1",
+                "https://gateway.example.com/v1/",
+                "https://gateway.example.com/v1",
             ),
             (
-                "https://token.sensenova.cn/v1/chat/completions",
-                "https://token.sensenova.cn/v1",
+                "https://gateway.example.com/v1/chat/completions",
+                "https://gateway.example.com/v1",
             ),
             (
-                "https://token.sensenova.cn/v1/chat/completions/",
-                "https://token.sensenova.cn/v1",
+                "https://gateway.example.com/v1/chat/completions/",
+                "https://gateway.example.com/v1",
             ),
             (
                 "https://api.openai.com/v1/responses",
@@ -1395,8 +1431,8 @@ mod tests {
                 "https://api.anthropic.com/v1",
             ),
             (
-                "https://token.sensenova.cn/v1/models",
-                "https://token.sensenova.cn/v1",
+                "https://gateway.example.com/v1/models",
+                "https://gateway.example.com/v1",
             ),
         ] {
             assert_eq!(normalize_base_url(raw), expected);
@@ -1404,38 +1440,38 @@ mod tests {
 
         let stored = StoredApiKey {
             api_key: "sk-test".into(),
-            api_base: Some("https://token.sensenova.cn/v1/chat/completions".into()),
+            api_base: Some("https://gateway.example.com/v1/chat/completions".into()),
         };
-        assert!(stored.matches_api_base("https://token.sensenova.cn/v1"));
-        assert!(stored.matches_api_base("https://token.sensenova.cn/v1/chat/completions/"));
+        assert!(stored.matches_api_base("https://gateway.example.com/v1"));
+        assert!(stored.matches_api_base("https://gateway.example.com/v1/chat/completions/"));
 
         let mut reg = ProviderRegistry::default();
         let (id1, c1) = reg.upsert_channel(
             ChannelProfile {
                 id: String::new(),
-                name: "SenseNova".into(),
-                base_url: "https://token.sensenova.cn/v1/chat/completions".into(),
+                name: "CustomGateway".into(),
+                base_url: "https://gateway.example.com/v1/chat/completions".into(),
                 wire_api: WireApi::ChatCompletions,
                 enabled: true,
                 source: ChannelSource::Manual,
                 created_at: 1,
             },
-            &[("SenseNova 6.8 Flash Lite", "sensenova-6.8-flash-lite")],
+            &[("Gateway Chat", "gateway-chat")],
         );
         assert!(c1);
-        assert_eq!(reg.channels[0].base_url, "https://token.sensenova.cn/v1");
+        assert_eq!(reg.channels[0].base_url, "https://gateway.example.com/v1");
 
         let (id2, c2) = reg.upsert_channel(
             ChannelProfile {
                 id: String::new(),
-                name: "SenseNova".into(),
-                base_url: "https://token.sensenova.cn/v1".into(),
+                name: "CustomGateway".into(),
+                base_url: "https://gateway.example.com/v1".into(),
                 wire_api: WireApi::ChatCompletions,
                 enabled: true,
                 source: ChannelSource::Manual,
                 created_at: 2,
             },
-            &[("SenseNova 6.8 Flash", "sensenova-6.8-flash")],
+            &[("Gateway Fast", "gateway-fast")],
         );
         assert!(!c2);
         assert_eq!(id1, id2);

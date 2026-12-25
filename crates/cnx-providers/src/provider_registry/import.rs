@@ -241,11 +241,19 @@ impl ProviderRegistry {
             .filter(|k| !k.api_key.trim().is_empty());
         let explicit_base = legacy_api_base
             .map(normalize_base_url)
-            .filter(|s| !s.is_empty());
+            .filter(|s| !s.is_empty())
+            .filter(|b| {
+                !b.to_ascii_lowercase().contains("sensenova")
+                    || stored_api_key
+                        .as_ref()
+                        .is_some_and(|k| k.matches_api_base(b))
+            });
         let trimmed_model = legacy_model.trim();
 
         if stored_api_key.is_none() && explicit_base.is_none() && !has_env_api_key {
-            if !trimmed_model.is_empty() {
+            if !trimmed_model.is_empty()
+                && !trimmed_model.to_ascii_lowercase().starts_with("sensenova")
+            {
                 if let Some(provider) =
                     legacy_auth_provider.filter(|p| p.supplies_model_credential())
                 {
@@ -275,17 +283,9 @@ impl ProviderRegistry {
                     .map(normalize_base_url)
                     .filter(|s| !s.is_empty())
             })
-            .unwrap_or_else(|| {
-                if trimmed_model.to_ascii_lowercase().starts_with("sensenova") {
-                    "https://token.sensenova.cn/v1".into()
-                } else {
-                    "https://api.openai.com/v1".into()
-                }
-            });
+            .unwrap_or_else(|| "https://api.openai.com/v1".into());
         let is_sensenova_base = norm_base.to_ascii_lowercase().contains("sensenova");
-        let channel_name = if is_sensenova_base {
-            "SenseNova"
-        } else if norm_base.contains("deepseek") {
+        let channel_name = if norm_base.contains("deepseek") {
             "DeepSeek"
         } else if norm_base.contains("openai") {
             "OpenAI"

@@ -1,7 +1,7 @@
 use super::*;
 
 mod caches;
-mod provider_init;
+pub(crate) mod provider_init;
 mod startup_tasks;
 mod state_init;
 mod subscriptions;
@@ -105,6 +105,11 @@ impl PiDesktopApp {
             .as_deref()
             .map(str::trim)
             .filter(|m| !m.is_empty())
+            .filter(|m| {
+                provider_init::registry_has_configured_sensenova_channel(
+                    &self.provider_ui.provider_registry,
+                ) || !provider_init::is_sensenova_model_ref(m)
+            })
         {
             let base = self
                 .provider_ui

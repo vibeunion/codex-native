@@ -118,15 +118,32 @@ impl PiDesktopApp {
         if !session.engine.is_compiled() {
             session.set_engine(cnx_runtime::EngineKind::default());
         }
+        let has_sensenova_channel =
+            crate::bootstrap::provider_init::registry_has_configured_sensenova_channel(
+                &self.provider_ui.provider_registry,
+            );
+        let active_key_for_heal = self
+            .provider_ui
+            .provider_registry
+            .active_model()
+            .map(|m| m.key.clone());
+        let healed_foreign_sensenova =
+            crate::bootstrap::provider_init::sanitize_foreign_sensenova_session_fields(
+                &mut session,
+                has_sensenova_channel,
+                active_key_for_heal.as_deref(),
+            );
         cnx_app::task_state::reconcile_interrupted_tools(&mut session.messages);
         if !session.widget_states.is_empty() {
             self.aux_ui
                 .widget_states
                 .import_session_json(id, &session.widget_states);
         }
-        self.persistence
-            .last_saved_session_sigs
-            .insert(id.to_string(), session_change_sig(&session));
+        if !healed_foreign_sensenova {
+            self.persistence
+                .last_saved_session_sigs
+                .insert(id.to_string(), session_change_sig(&session));
+        }
         self.persistence
             .last_saved_watermarks
             .insert(id.to_string(), SavedSessionWatermark::for_session(&session));

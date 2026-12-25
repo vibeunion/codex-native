@@ -88,10 +88,10 @@ function buildLiveProviderConfig() {
   return {
     enabled: true,
     secret,
-    channelName: (process.env.CNX_LIVE_CHANNEL_NAME || "SenseNova").trim(),
+    channelName: (process.env.CNX_LIVE_CHANNEL_NAME || "LiveGateway").trim(),
     apiBase: canonicalBase,
     altApiBase,
-    model: (process.env.CNX_LIVE_MODEL || "sensenova-6.8-flash-lite").trim(),
+    model: (process.env.CNX_LIVE_MODEL || "gpt-5.4").trim(),
   };
 }
 

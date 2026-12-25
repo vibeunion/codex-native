@@ -122,17 +122,6 @@ pub const CHANNEL_PRESETS: &[ChannelPreset] = &[
         ],
     },
     ChannelPreset {
-        id: "sensenova",
-        name: "SenseNova",
-        base_url: "https://token.sensenova.cn/v1",
-        wire_api: WireApi::ChatCompletions,
-        api_key_url: None,
-        default_models: &[
-            ("SenseNova 6.8 Flash", "sensenova-6.8-flash"),
-            ("SenseNova 6.8 Flash Lite", "sensenova-6.8-flash-lite"),
-        ],
-    },
-    ChannelPreset {
         id: "azure_openai",
         name: "Azure OpenAI",
         base_url: "https://YOUR-RESOURCE.openai.azure.com/openai/v1",

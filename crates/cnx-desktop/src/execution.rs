@@ -264,17 +264,21 @@ impl PiDesktopApp {
     }
 
     pub fn effective_model_id(&self) -> String {
-        self.session
-            .model
-            .clone()
-            .filter(|m| !m.trim().is_empty())
+        let reg = &self.provider_ui.provider_registry;
+        crate::bootstrap::provider_init::filter_valid_model_ref(self.session.model.as_deref(), reg)
             .or_else(|| {
-                self.project_overrides
-                    .model
-                    .clone()
-                    .filter(|m| !m.trim().is_empty())
+                crate::bootstrap::provider_init::filter_valid_model_ref(
+                    self.project_overrides.model.as_deref(),
+                    reg,
+                )
             })
-            .unwrap_or_else(|| self.model_identifier.clone())
+            .or_else(|| {
+                crate::bootstrap::provider_init::filter_valid_model_ref(
+                    Some(&self.model_identifier),
+                    reg,
+                )
+            })
+            .unwrap_or_else(|| cnx_app::DEFAULT_MODELS[0].1.to_string())
     }
 
     pub fn effective_reasoning_effort(&self) -> cnx_runtime::ReasoningEffort {
@@ -356,10 +360,11 @@ impl PiDesktopApp {
         &self,
         slug: &str,
     ) -> Option<(ModelConfig, Vec<(String, String)>)> {
-        let trimmed = slug.trim();
-        if trimmed.is_empty() {
-            return None;
-        }
+        let trimmed = crate::bootstrap::provider_init::filter_valid_model_ref(
+            Some(slug),
+            &self.provider_ui.provider_registry,
+        )?;
+        let trimmed = trimmed.as_str();
         let creds = CredentialStore::new(CredentialStore::default_path());
         let env_fallback = self.legacy_fallback.as_ref();
         let resolved =
@@ -385,12 +390,17 @@ impl PiDesktopApp {
         let creds = CredentialStore::new(CredentialStore::default_path());
         let env_fallback = self.legacy_fallback.as_ref();
         let preferred_model = self.effective_model_id();
-        let has_override = self
-            .session
-            .model
-            .as_deref()
-            .is_some_and(|m| !m.trim().is_empty())
-            || self.project_overrides.model.is_some();
+        let reg = &self.provider_ui.provider_registry;
+        let has_override = crate::bootstrap::provider_init::filter_valid_model_ref(
+            self.session.model.as_deref(),
+            reg,
+        )
+        .is_some()
+            || crate::bootstrap::provider_init::filter_valid_model_ref(
+                self.project_overrides.model.as_deref(),
+                reg,
+            )
+            .is_some();
         let target = if has_override {
             self.provider_ui.provider_registry.resolve_target(
                 &preferred_model,

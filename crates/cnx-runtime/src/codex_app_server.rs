@@ -36,7 +36,7 @@ use crate::PiAgent;
 /// Returns `true` when `model` speaks OpenAI Responses / ChatGPT OAuth or targets
 /// official OpenAI endpoints supported by `codex app-server`.
 /// Third-party native protocols (`AnthropicMessages`, `GeminiNative`) and third-party
-/// ChatCompletions-only endpoints (`deepseek`, `sensenova`, `bigmodel`, `dashscope`, etc.)
+/// ChatCompletions-only endpoints (`deepseek`, `bigmodel`, `dashscope`, etc.)
 /// return `false` so they automatically route directly to built-in `cnx-runtime` (`PiAgent`).
 pub fn is_codex_app_server_compatible_model(model: &ModelConfig) -> bool {
     if model.uses_anthropic_api() || model.uses_gemini_api() {

@@ -88,20 +88,31 @@ pub(crate) fn resolve_session_turn_target(
     project_model_override: Option<&str>,
     preferred_model: &str,
 ) -> Option<cnx_runtime::provider_registry::ResolvedModelTarget> {
+    let has_sensenova_channel =
+        crate::bootstrap::provider_init::registry_has_configured_sensenova_channel(registry);
     let clean_session_override = session_model_override
         .map(str::trim)
-        .filter(|m| !m.is_empty());
+        .filter(|m| !m.is_empty())
+        .filter(|m| {
+            has_sensenova_channel || !crate::bootstrap::provider_init::is_sensenova_model_ref(m)
+        });
     let clean_project_override = project_model_override
         .map(str::trim)
-        .filter(|m| !m.is_empty());
+        .filter(|m| !m.is_empty())
+        .filter(|m| {
+            has_sensenova_channel || !crate::bootstrap::provider_init::is_sensenova_model_ref(m)
+        });
+    let clean_sticky_provider = session_sticky_provider
+        .map(str::trim)
+        .filter(|p| !p.is_empty())
+        .filter(|p| {
+            has_sensenova_channel || !crate::bootstrap::provider_init::is_sensenova_model_ref(p)
+        });
 
     // 1. Explicit per-thread model override (`/model try <id>` or thread-only model picker):
     // use sticky provider source prefix only to disambiguate which channel serves this override.
     if let Some(m_override) = clean_session_override {
-        if let Some(sticky_key) = session_sticky_provider
-            .map(str::trim)
-            .filter(|p| !p.is_empty())
-        {
+        if let Some(sticky_key) = clean_sticky_provider {
             let sticky_query = if m_override.contains("::") {
                 m_override.to_string()
             } else if let Some((chan, _)) = sticky_key.split_once("::") {
@@ -127,7 +138,15 @@ pub(crate) fn resolve_session_turn_target(
     registry
         .active_model()
         .and_then(|active| registry.resolve_target(&active.key, creds, env_fallback))
-        .or_else(|| registry.resolve_target(preferred_model, creds, env_fallback))
+        .or_else(|| {
+            if !has_sensenova_channel
+                && crate::bootstrap::provider_init::is_sensenova_model_ref(preferred_model)
+            {
+                None
+            } else {
+                registry.resolve_target(preferred_model, creds, env_fallback)
+            }
+        })
 }
 
 enum TurnLoopAction {
@@ -291,6 +310,46 @@ impl PiDesktopApp {
         let (question_tx, questions) =
             tokio::sync::mpsc::unbounded_channel::<cnx_runtime::UserQuestionRequest>();
 
+        let has_sensenova_channel =
+            crate::bootstrap::provider_init::registry_has_configured_sensenova_channel(
+                &self.provider_ui.provider_registry,
+            );
+        if !has_sensenova_channel {
+            let active_key_for_heal = self
+                .provider_ui
+                .provider_registry
+                .active_model()
+                .map(|m| m.key.clone());
+            let mut healed_turn_state = false;
+            if self.session.id == session_id {
+                healed_turn_state |=
+                    crate::bootstrap::provider_init::sanitize_foreign_sensenova_session_fields(
+                        &mut self.session,
+                        false,
+                        active_key_for_heal.as_deref(),
+                    );
+            }
+            if let Some(hist) = self.session_history.get_mut(&session_id) {
+                healed_turn_state |=
+                    crate::bootstrap::provider_init::sanitize_foreign_sensenova_session_fields(
+                        hist,
+                        false,
+                        active_key_for_heal.as_deref(),
+                    );
+            }
+            if self
+                .project_overrides
+                .model
+                .as_deref()
+                .is_some_and(crate::bootstrap::provider_init::is_sensenova_model_ref)
+            {
+                self.project_overrides.model = None;
+                healed_turn_state = true;
+            }
+            if healed_turn_state {
+                self.persist_active_session();
+            }
+        }
         let creds = CredentialStore::new(CredentialStore::default_path());
         let env_fallback = self.legacy_fallback.as_ref();
         let session_sticky_provider = self
@@ -375,7 +434,10 @@ impl PiDesktopApp {
                 cnx_runtime::codex_config::load_project_codex_config(&run_workspace)
             {
                 if session_model_override.is_none() {
-                    if let Some(m) = proj_cfg.model {
+                    if let Some(m) = proj_cfg.model.filter(|m| {
+                        has_sensenova_channel
+                            || !crate::bootstrap::provider_init::is_sensenova_model_ref(m)
+                    }) {
                         model.model = m;
                     }
                 }
@@ -887,7 +949,12 @@ impl PiDesktopApp {
             .model_routing
             .fallback_models
             .iter()
-            .filter(|slug| !slug.trim().is_empty() && slug.trim() != model.model.as_str())
+            .filter(|slug| {
+                !slug.trim().is_empty()
+                    && slug.trim() != model.model.as_str()
+                    && (has_sensenova_channel
+                        || !crate::bootstrap::provider_init::is_sensenova_model_ref(slug))
+            })
             .filter_map(|slug| {
                 self.provider_ui
                     .provider_registry
@@ -1410,6 +1477,21 @@ mod tests {
         .expect("resolved active target");
         assert_eq!(resolved.model_id, "deepseek-v4.1-flash");
         assert_eq!(resolved.model_key, deepseek_key);
+
+        // Stale foreign `sensenova*` thread/project overrides on a non-SenseNova registry must
+        // never override the active gateway model.
+        let healed_resolved = resolve_session_turn_target(
+            &reg,
+            &creds,
+            None,
+            Some(&format!("ch:{ch_id}::sensenova-6.8-flash-lite")),
+            Some("sensenova-6.8-flash-lite"),
+            Some("sensenova-6.8-flash"),
+            "sensenova-6.8-flash-lite",
+        )
+        .expect("resolved active target ignoring foreign sensenova residuals");
+        assert_eq!(healed_resolved.model_id, "deepseek-v4.1-flash");
+        assert_eq!(healed_resolved.model_key, deepseek_key);
 
         // When an explicit thread override (`session.model = Some(...)`) IS set, sticky channel
         // disambiguation still works cleanly.

@@ -2,24 +2,32 @@ use anyhow::{ensure, Context as _, Result};
 use cnx_runtime::{AgentEvent, Message, ModelConfig, PiAgent};
 use tokio::sync::mpsc;
 
-const EXPECTED_OUTPUT: &str = "SenseNova-CodexNative-Integration-Success";
+const EXPECTED_OUTPUT: &str = "CodexNative-LiveProbe-Integration-Success";
 
 #[tokio::main]
 async fn main() -> Result<()> {
-    println!("=== Testing SenseNova Live Agent Integration ===");
+    println!("=== Testing OpenAI-Compatible Live Agent Integration ===");
 
-    let api_key = ["SENSENOVA_API_KEY", "OPENAI_API_KEY"]
-        .into_iter()
-        .filter_map(|name| std::env::var(name).ok())
-        .find(|key| !key.trim().is_empty())
-        .context("Live test requires SENSENOVA_API_KEY or OPENAI_API_KEY")?;
+    let api_key = std::env::var("OPENAI_API_KEY")
+        .ok()
+        .filter(|key| !key.trim().is_empty())
+        .context("Live probe requires a non-empty OPENAI_API_KEY")?;
+
+    let model = std::env::var("OPENAI_MODEL")
+        .ok()
+        .map(|m| m.trim().to_string())
+        .filter(|m| !m.is_empty())
+        .unwrap_or_else(|| "gpt-5.4".to_string());
 
     let config = ModelConfig {
         provider: "openai-compatible".to_string(),
-        model: "sensenova-6.8-flash-lite".to_string(),
+        model,
         api_base: Some(
             std::env::var("OPENAI_BASE_URL")
-                .unwrap_or_else(|_| "https://token.sensenova.cn/v1/chat/completions".into()),
+                .ok()
+                .map(|b| b.trim().to_string())
+                .filter(|b| !b.is_empty())
+                .unwrap_or_else(|| "https://api.openai.com/v1".into()),
         ),
         api_key: Some(api_key),
         temperature: 0.1,
@@ -30,7 +38,7 @@ async fn main() -> Result<()> {
     let agent = PiAgent::new(workspace, config);
 
     let mut messages = vec![Message::user(
-        "请使用 bash 工具执行命令 `echo 'SenseNova-CodexNative-Integration-Success'` 并输出结果。",
+        "请使用 bash 工具执行命令 `echo 'CodexNative-LiveProbe-Integration-Success'` 并输出结果。",
     )];
 
     let (tx, mut rx) = mpsc::channel::<AgentEvent>(100);
@@ -124,16 +132,16 @@ async fn main() -> Result<()> {
     agent_handle.await??;
     ensure!(
         !tool_failed && !provider_failed,
-        "Live test reported a failure"
+        "Live probe reported a failure"
     );
     ensure!(
         model_completed,
-        "Live test did not complete a model response"
+        "Live probe did not complete a model response"
     );
     ensure!(
         verified_tool_output,
-        "Live test did not execute bash successfully with the exact requested output"
+        "Live probe did not execute bash successfully with the exact requested output"
     );
-    println!("\n=== SenseNova Live Agent Integration Test PASSED! ===");
+    println!("\n=== OpenAI-Compatible Live Agent Integration Probe PASSED! ===");
     Ok(())
 }

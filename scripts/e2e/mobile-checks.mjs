@@ -1,5 +1,5 @@
 // Mobile PWA Playwright browser verification steps (10-16) over cnx-relayd E2EE tunnel.
-// Supports both offline mock mode and live OpenAI-compatible LLM mode (e.g. SenseNova).
+// Supports both offline mock mode and live OpenAI-compatible LLM mode.
 
 import assert from "node:assert/strict";
 import fs from "node:fs";
@@ -190,7 +190,7 @@ export async function runMobilePwaChecks({
     "手机 PWA 实时弹出工具审批卡片并远程点击「批准一次」放行桌面写入",
     async () => {
       const writePrompt = liveCfg.enabled
-        ? "请立即调用 write_file 工具在当前工作区创建文件 notes/mobile_approved.md，content 参数填入 SenseNova-Mobile-Approved（不要调用其他工具）。"
+        ? "请立即调用 write_file 工具在当前工作区创建文件 notes/mobile_approved.md，content 参数填入 CodexNative-Mobile-Approved（不要调用其他工具）。"
         : "请从手机端远程触发写入审批 e2e-write:notes/mobile_approved.md";
       const prevAssistantCount = await page.locator(".msg-assistant").count();
       await page.fill("#prompt-in", writePrompt);
@@ -239,7 +239,7 @@ export async function runMobilePwaChecks({
       assert.ok(fs.existsSync(mobileApprovedFile));
       const diskContent = fs.readFileSync(mobileApprovedFile, "utf8");
       if (liveCfg.enabled) {
-        assert.ok(diskContent.includes("SenseNova-Mobile-Approved"));
+        assert.ok(diskContent.includes("CodexNative-Mobile-Approved"));
       }
       return {
         approvedFromMobile: "notes/mobile_approved.md",

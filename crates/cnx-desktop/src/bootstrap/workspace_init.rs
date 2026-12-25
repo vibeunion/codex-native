@@ -164,15 +164,12 @@ impl PiDesktopApp {
         workspace_policy::apply_managed_preferences(&mut preferences, &deployment_store.policy());
         let language = preferences.language;
         let t = language.text();
-        let provider_init::BootstrappedProviderState {
-            provider_registry_store,
-            provider_registry,
-            model_identifier,
-            api_base,
-            api_key,
-            legacy_fallback,
-            need_codex_import_probe,
-        } = provider_init::bootstrap_provider_state(&preferences, runtime_key);
+        let bp = provider_init::bootstrap_provider_state(
+            &mut preferences,
+            &mut saved.project_overrides,
+            &mut saved.sessions,
+            runtime_key,
+        );
         let agent = Arc::new(PiAgent::new(workspace_dir.clone(), ModelConfig::default()));
         let input_state = cx.new(|cx| {
             TextareaState::new(window, cx)
@@ -211,18 +208,6 @@ impl PiDesktopApp {
             .map(PathBuf::from)
             .collect();
         let mut session_history = saved.sessions;
-        let has_sensenova_channel = provider_registry
-            .channels
-            .iter()
-            .any(|c| c.base_url.to_ascii_lowercase().contains("sensenova"));
-        let active_key_for_heal = provider_registry.active_model().map(|m| m.key.clone());
-        for existing_sess in session_history.values_mut() {
-            provider_init::sanitize_foreign_sensenova_session_fields(
-                existing_sess,
-                has_sensenova_channel,
-                active_key_for_heal.as_deref(),
-            );
-        }
         let mut session = projects::project_session(
             &session_history,
             &saved.active_id,
@@ -336,15 +321,15 @@ impl PiDesktopApp {
         };
         let settings_ui = state_init::init_settings_ui_state(
             &preferences,
-            &api_base,
-            &model_identifier,
+            &bp.api_base,
+            &bp.model_identifier,
             window,
             cx,
         );
         let provider_ui = state_init::init_provider_ui_state(
             language,
-            provider_registry_store,
-            provider_registry,
+            bp.provider_registry_store,
+            bp.provider_registry,
             window,
             cx,
         );
@@ -460,10 +445,10 @@ impl PiDesktopApp {
             language,
             theme_preference: preferences.theme,
             preferences,
-            api_base,
-            api_key,
-            legacy_fallback,
-            model_identifier,
+            api_base: bp.api_base,
+            api_key: bp.api_key,
+            legacy_fallback: bp.legacy_fallback,
+            model_identifier: bp.model_identifier,
             provider_ui,
             status_message: String::new(),
             tokens_used: 0,
@@ -631,7 +616,7 @@ impl PiDesktopApp {
         app.spawn_startup_probe(
             window,
             initial_extra_roots,
-            need_codex_import_probe,
+            bp.need_codex_import_probe,
             probe_voice_bin,
             cx,
         );
@@ -645,6 +630,9 @@ impl PiDesktopApp {
         }
         if app.preferences.native_tray_enabled && !headless_test {
             app.ensure_native_helper_poller(cx);
+        }
+        if bp.startup_healed {
+            app.persist_active_session();
         }
         if !headless_test {
             window.activate_window();

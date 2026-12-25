@@ -381,7 +381,7 @@ mod tests {
     }
 
     #[test]
-    fn draft_composer_shows_full_sensenova_model_without_overlap() {
+    fn draft_composer_shows_full_model_name_without_overlap() {
         // Draft composer 672px - 26px shell chrome = 646px available.
         let available = px(646.);
         let mode_w = px(70.);

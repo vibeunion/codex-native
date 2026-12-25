@@ -1,5 +1,5 @@
 // Desktop GPUI RPC feature verification steps for codex-native E2E tour.
-// Supports both offline deterministic mock mode and live LLM gateway mode (e.g. SenseNova).
+// Supports both offline deterministic mock mode and live LLM gateway mode.
 
 import assert from "node:assert/strict";
 import fs from "node:fs";
@@ -533,7 +533,7 @@ export async function runDesktopFeatureChecks({
     "桌面端 CodexStrict 写入工具拦截弹窗与批准执行闭环",
     async () => {
       const prompt = liveCfg.enabled
-        ? "请立即调用 write_file 工具在当前工作区创建文件 notes/desktop_approved.md，content 参数填入 SenseNova-Desktop-Approved（不要调用其他工具）。"
+        ? "请立即调用 write_file 工具在当前工作区创建文件 notes/desktop_approved.md，content 参数填入 CodexNative-Desktop-Approved（不要调用其他工具）。"
         : "请创建桌面端巡检记录 e2e-write:notes/desktop_approved.md";
       await driver.call("ui/chat_submit", { prompt });
       const pendingSnap = await pollUntil(
@@ -594,7 +594,7 @@ export async function runDesktopFeatureChecks({
       assert.ok(fs.existsSync(writtenFile), "Approved file must exist on disk");
       const diskText = fs.readFileSync(writtenFile, "utf8");
       if (liveCfg.enabled) {
-        assert.ok(diskText.includes("SenseNova-Desktop-Approved"));
+        assert.ok(diskText.includes("CodexNative-Desktop-Approved"));
       }
       return {
         approvedFile: "notes/desktop_approved.md",

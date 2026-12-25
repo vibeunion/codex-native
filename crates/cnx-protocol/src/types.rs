@@ -629,9 +629,6 @@ impl Default for ModelConfig {
         let baked_key = crate::AppIdentity::default_provider_api_key()
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty());
-        let sensenova_key = std::env::var("SENSENOVA_API_KEY")
-            .ok()
-            .filter(|s| !s.trim().is_empty());
         let openai_key = std::env::var("OPENAI_API_KEY")
             .ok()
             .filter(|s| !s.trim().is_empty());
@@ -653,19 +650,6 @@ impl Default for ModelConfig {
                     .or(baked_base)
                     .or_else(|| Some("https://api.openai.com/v1".into())),
                 api_key: openai_key.or(baked_key),
-                temperature: 0.2,
-                max_tokens: Some(8192),
-            };
-        }
-
-        if let Some(api_key) = sensenova_key {
-            return Self {
-                provider: "openai-compatible".into(),
-                model: "sensenova-6.8-flash-lite".into(),
-                api_base: Some(
-                    openai_base.unwrap_or_else(|| "https://token.sensenova.cn/v1".into()),
-                ),
-                api_key: Some(api_key),
                 temperature: 0.2,
                 max_tokens: Some(8192),
             };
@@ -1031,16 +1015,10 @@ mod tests {
     use super::*;
 
     #[test]
-    fn model_config_default_does_not_seed_sensenova_without_explicit_key() {
-        if std::env::var("SENSENOVA_API_KEY")
-            .ok()
-            .is_some_and(|v| !v.trim().is_empty())
-        {
-            return;
-        }
+    fn model_config_default_never_seeds_sensenova() {
         let cfg = ModelConfig::default();
         if crate::AppIdentity::default_provider_model().is_none() {
-            assert_ne!(cfg.model, "sensenova-6.8-flash-lite");
+            assert!(!cfg.model.to_ascii_lowercase().starts_with("sensenova"));
         }
         if crate::AppIdentity::default_provider_base_url().is_none()
             && std::env::var("OPENAI_BASE_URL").is_err()

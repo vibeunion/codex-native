@@ -9,14 +9,14 @@ use tokio::{
     time::timeout,
 };
 
-const MARKER: &str = "SenseNova-CodexNative-Integration-Success";
+const MARKER: &str = "CodexNative-LiveProbe-Integration-Success";
 
 fn probe_command(workspace: &std::path::Path) -> Command {
-    let mut command = Command::new(env!("CARGO_BIN_EXE_sensenova-live-test"));
+    let mut command = Command::new(env!("CARGO_BIN_EXE_openai-live-probe"));
     command
         .current_dir(workspace)
-        .env_remove("SENSENOVA_API_KEY")
         .env_remove("OPENAI_API_KEY")
+        .env_remove("OPENAI_MODEL")
         .env_remove("OPENAI_BASE_URL")
         .env_remove("HTTP_PROXY")
         .env_remove("HTTPS_PROXY")
@@ -141,11 +141,11 @@ async fn missing_or_blank_credentials_are_not_success() {
             format!("http://{}/v1", listener.local_addr().unwrap()),
         );
         if let Some(key) = key {
-            command.env("SENSENOVA_API_KEY", key);
+            command.env("OPENAI_API_KEY", key);
         }
         let output = probe_output(&mut command).await;
         assert_rejected(&output);
-        assert!(String::from_utf8_lossy(&output.stderr).contains("API_KEY"));
+        assert!(String::from_utf8_lossy(&output.stderr).contains("OPENAI_API_KEY"));
         assert!(
             matches!(listener.accept(), Err(error) if error.kind() == std::io::ErrorKind::WouldBlock),
             "probe contacted the provider without a credential"
@@ -204,7 +204,7 @@ async fn successful_probe_returns_real_tool_output_to_the_provider() {
         response(json!({"content":"Verified"})),
     ])
     .await;
-    let output = probe_output(fixture.command().env("SENSENOVA_API_KEY", " \t")).await;
+    let output = probe_output(&mut fixture.command()).await;
     assert!(output.status.success(), "{output:?}");
     assert!(String::from_utf8_lossy(&output.stdout).contains("PASSED"));
     let requests = timeout(Duration::from_secs(5), &mut fixture.server)

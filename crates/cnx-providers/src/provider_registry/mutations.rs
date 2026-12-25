@@ -346,52 +346,51 @@ impl ProviderRegistry {
         removed
     }
 
-    /// Removes stale SenseNova placeholder models (`sensenova-*`) that were seeded into
-    /// non-SenseNova channels by legacy migrations, while preserving genuine SenseNova channels
-    /// and explicit user-added models on non-Legacy channels.
+    /// Removes stale SenseNova residual models (`sensenova*`) from every non-SenseNova channel,
+    /// OAuth account, and OAuth provider pool (regardless of `ModelOrigin`), while preserving
+    /// explicitly user-configured SenseNova endpoints.
     pub fn prune_foreign_sensenova_models(&mut self) -> usize {
-        let channel_meta: HashMap<&str, (bool, ChannelSource)> = self
+        let sensenova_channels: HashSet<&str> = self
             .channels
             .iter()
-            .map(|c| {
-                (
-                    c.id.as_str(),
-                    (
-                        c.base_url.to_ascii_lowercase().contains("sensenova"),
-                        c.source,
-                    ),
-                )
-            })
+            .filter(|c| c.base_url.to_ascii_lowercase().contains("sensenova"))
+            .map(|c| c.id.as_str())
             .collect();
+        let sensenova_accounts: HashSet<&str> = self
+            .accounts
+            .iter()
+            .filter(|a| a.base_url.to_ascii_lowercase().contains("sensenova"))
+            .map(|a| a.id.as_str())
+            .collect();
+
         let before = self.models.len();
         self.models.retain(|m| {
-            let ModelSource::Channel { channel_id } = &m.source else {
-                return true;
-            };
-            let Some(&(is_sensenova_channel, source_kind)) = channel_meta.get(channel_id.as_str())
-            else {
-                return true;
-            };
-            if is_sensenova_channel {
-                return true;
-            }
             let lower_id = m.model_id.trim().to_ascii_lowercase();
             if !lower_id.starts_with("sensenova") {
                 return true;
             }
-            if m.origin == ModelOrigin::Builtin {
-                return false;
+            match &m.source {
+                ModelSource::Channel { channel_id } => {
+                    sensenova_channels.contains(channel_id.as_str())
+                }
+                ModelSource::Account { account_id } => {
+                    sensenova_accounts.contains(account_id.as_str())
+                }
+                ModelSource::ProviderPool { .. } => false,
             }
-            if source_kind == ChannelSource::Legacy && lower_id == "sensenova-6.8-flash-lite" {
-                return false;
-            }
-            true
         });
         let removed = before.saturating_sub(self.models.len());
-        if removed > 0 {
+        let prev_active = self.active_model_key.clone();
+        if removed > 0
+            || self
+                .active_model_key
+                .as_deref()
+                .is_some_and(|k| k.to_ascii_lowercase().contains("sensenova"))
+        {
             self.ensure_active_model_valid();
         }
-        removed
+        let healed_active = usize::from(self.active_model_key != prev_active && removed == 0);
+        removed + healed_active
     }
 
     pub fn prune_unconfigured_legacy_default_channel(
@@ -406,19 +405,12 @@ impl ProviderRegistry {
             .channels
             .iter()
             .filter(|c| {
-                c.source == ChannelSource::Legacy
-                    && c.name == "SenseNova"
-                    && normalize_base_url(&c.base_url) == "https://token.sensenova.cn/v1"
+                matches!(c.source, ChannelSource::Legacy | ChannelSource::Preset)
+                    && (c.name.trim().eq_ignore_ascii_case("sensenova")
+                        || c.base_url.to_ascii_lowercase().contains("sensenova"))
                     && !channel_keys
                         .get(&c.id)
                         .is_some_and(|k| !k.api_key.trim().is_empty())
-                    && self
-                        .models
-                        .iter()
-                        .filter(|m| {
-                            matches!(&m.source, ModelSource::Channel { channel_id } if channel_id == &c.id)
-                        })
-                        .all(|m| m.origin == ModelOrigin::Builtin)
             })
             .map(|c| c.id.clone())
             .collect();

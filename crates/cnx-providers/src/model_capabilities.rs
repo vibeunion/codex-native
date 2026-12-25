@@ -361,22 +361,6 @@ pub fn builtin_model_capabilities(model_id: &str) -> ModelCapabilities {
         );
     }
 
-    // SenseNova 6.8 Multimodal / Reasoning
-    if id.starts_with("sensenova-6.8") {
-        let ctx = if id.contains("lite") {
-            262_144
-        } else {
-            1_048_576
-        };
-        return caps(
-            VisionSupport::Supported,
-            L_M_H,
-            None,
-            Some(ctx),
-            Some(32_768),
-        );
-    }
-
     // DeepSeek
     if contains_any(&id, &["deepseek-vl", "deepseek-flash"]) {
         return caps(

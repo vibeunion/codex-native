@@ -578,16 +578,16 @@ fn retry_after_huge_float_does_not_panic_and_anthropic_caches_messages() {
 #[test]
 fn cross_endpoint_suffixes_normalize_and_assistant_reasoning_content_roundtrips() {
     assert_eq!(
-        request_url(Some("https://token.sensenova.cn/v1/chat/completions"))
+        request_url(Some("https://gateway.example.com/v1/chat/completions"))
             .unwrap()
             .as_str(),
-        "https://token.sensenova.cn/v1/chat/completions"
+        "https://gateway.example.com/v1/chat/completions"
     );
     assert_eq!(
-        request_url(Some("https://token.sensenova.cn/v1/responses"))
+        request_url(Some("https://gateway.example.com/v1/responses"))
             .unwrap()
             .as_str(),
-        "https://token.sensenova.cn/v1/chat/completions"
+        "https://gateway.example.com/v1/chat/completions"
     );
     assert_eq!(
         super::responses::responses_request_url(Some("https://api.openai.com/v1/chat/completions"))

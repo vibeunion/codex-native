@@ -42,8 +42,8 @@ name = "calc-cli"
 path = "src/bin/calc_cli.rs"
 
 [[bin]]
-name = "sensenova-live-test"
-path = "src/bin/sensenova_live_test.rs"
+name = "openai-live-probe"
+path = "src/bin/openai_live_probe.rs"
 
 [[bin]]
 name = "codex-harness"
