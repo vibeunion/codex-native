@@ -1721,7 +1721,7 @@ fn architecture_guardrails() {
         ["token.sensenova.cn", "SENSENOVA_API_KEY", "\"sensenova-6.8"];
     for rs_file in &all_crate_rs {
         let rel = rs_file.strip_prefix(&root).unwrap_or(rs_file);
-        let rel_str = rel.to_string_lossy();
+        let rel_str = rel.to_string_lossy().replace('\\', "/");
         if rel_str.contains("/tests/") || rel_str.starts_with("crates/cnx-protocol/tests/") {
             continue;
         }
