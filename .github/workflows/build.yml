@@ -203,6 +203,7 @@ jobs:
         run: |
           target_dir="${CARGO_TARGET_DIR:-target}"
           cargo build --locked -p cnx-oem
+          "$target_dir/debug/oem-prepare" --doctor
           "$target_dir/debug/oem-prepare" --github-env "$GITHUB_ENV"
 
       - name: Run Rustfmt Check
@@ -424,6 +425,8 @@ jobs:
           cargo build --locked -p cnx-oem
           if ($LASTEXITCODE -ne 0) { throw "OEM tool build failed" }
           $oemExe = Join-Path (Join-Path $cargoTargetDir "debug") "oem-prepare.exe"
+          & $oemExe --doctor
+          if ($LASTEXITCODE -ne 0) { throw "OEM doctor failed" }
           & $oemExe --github-env "$env:GITHUB_ENV"
           if ($LASTEXITCODE -ne 0) { throw "OEM preparation failed" }
 
@@ -1219,10 +1222,49 @@ jobs:
             $startLnk = Join-Path $fakeStartMenu "CodexNativeCiSmoke.lnk"
             $coreutilsLs = Join-Path $installedDir "coreutils\bin\ls.exe"
             $installedWhisperCli = Join-Path $installedDir "whisper\whisper-cli.exe"
-            foreach ($expected in @($installedExe, $desktopLnk, $startLnk, $coreutilsLs, $installedWhisperCli)) {
+            $installedWhisperModel = Join-Path $installedDir "models\$($env:WHISPER_MODEL_NAME)"
+            foreach ($expected in @($installedExe, $desktopLnk, $startLnk, $coreutilsLs, $installedWhisperCli, $installedWhisperModel)) {
               if (-not (Test-Path -LiteralPath $expected -PathType Leaf)) {
                 throw "Expected installed file missing after --install: $expected"
               }
+            }
+
+            # Clean-PATH (System32-only) real 0.5s 16kHz PCM WAV execution smoke for bundled whisper-cli.exe + DLLs
+            $smokeWav = Join-Path $sandboxRoot "whisper_clean_path_smoke.wav"
+            $sampleRate = 16000
+            $numSamples = 8000
+            $dataBytes = $numSamples * 2
+            $ms = New-Object System.IO.MemoryStream
+            $bw = New-Object System.IO.BinaryWriter($ms)
+            $bw.Write([System.Text.Encoding]::ASCII.GetBytes("RIFF"))
+            $bw.Write([int](36 + $dataBytes))
+            $bw.Write([System.Text.Encoding]::ASCII.GetBytes("WAVEfmt "))
+            $bw.Write([int]16)
+            $bw.Write([int16]1)
+            $bw.Write([int16]1)
+            $bw.Write([int]$sampleRate)
+            $bw.Write([int]($sampleRate * 2))
+            $bw.Write([int16]2)
+            $bw.Write([int16]16)
+            $bw.Write([System.Text.Encoding]::ASCII.GetBytes("data"))
+            $bw.Write([int]$dataBytes)
+            for ($s = 0; $s -lt $numSamples; $s++) {
+              $val = [int16]([Math]::Sin(2.0 * [Math]::PI * 440.0 * $s / $sampleRate) * 6000.0)
+              $bw.Write($val)
+            }
+            $bw.Flush()
+            [System.IO.File]::WriteAllBytes($smokeWav, $ms.ToArray())
+            $bw.Dispose()
+            $ms.Dispose()
+            $savedProcPath = $env:Path
+            try {
+              $env:Path = "$env:SystemRoot\System32;$env:SystemRoot;$(Split-Path -Parent $installedWhisperCli)"
+              $whisperSmokeOut = (& $installedWhisperCli --model $installedWhisperModel --file $smokeWav --language zh --no-timestamps --no-prints 2>&1 | Out-String)
+              if ($LASTEXITCODE -ne 0) {
+                throw "Clean-PATH packaged whisper-cli.exe inference smoke failed ($LASTEXITCODE): $whisperSmokeOut"
+              }
+            } finally {
+              $env:Path = $savedProcPath
             }
 
             $statusOut = (& $installedExe --install-status 2>&1 | Out-String)

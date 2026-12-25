@@ -338,10 +338,12 @@ pub use cnx_policy::{
     extract_outbound_submission_preview, ApprovalsReviewerMode, AutoReviewVerdict,
     OutboundSubmissionKind, OutboundSubmissionPreview, AUTO_REVIEW_RECEIPT_BADGE,
 };
-pub use cnx_protocol::SessionInitiator;
 pub use cnx_protocol::{
-    effective_session_initiator, is_default_new_task_title, next_numbered_fork_title,
-    strip_fork_title_suffix, ReplyLanguage, SidebarSourceFilter, WorkbenchMode,
+    classify_subprocess_exit_code, configure_isolated_companion_command,
+    effective_session_initiator, format_subprocess_exit_diagnostic, is_default_new_task_title,
+    next_numbered_fork_title, strip_fork_title_suffix, MessageSemanticKind, ReplyLanguage,
+    SessionInitiator, SessionLifecycleState, SidebarSourceFilter, SubprocessCrashKind,
+    SystemGuardKind, WorkbenchMode,
 };
 pub use cnx_providers::{
     build_quota_pause_schedule, parse_quota_reset_delay_secs, QuotaPauseSchedule,

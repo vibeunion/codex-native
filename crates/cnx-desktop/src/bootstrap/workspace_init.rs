@@ -116,6 +116,7 @@ impl PiDesktopApp {
             execution::reconcile_interrupted_tools(&mut session.messages);
         }
         let mut saved = desktop_state::SavedDesktop {
+            state_schema_version: meta.state_schema_version,
             preferences: meta.preferences,
             sessions: initial_sessions,
             task_states: meta.task_states,

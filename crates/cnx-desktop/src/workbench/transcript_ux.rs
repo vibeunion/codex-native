@@ -192,6 +192,85 @@ pub(crate) fn parse_system_guard_message(content: &str, is_zh: bool) -> Option<S
     None
 }
 
+pub(crate) fn is_compaction_summary_message(message: &Message) -> bool {
+    matches!(
+        message.effective_semantic_kind(),
+        cnx_runtime::MessageSemanticKind::CompactionSummary
+    )
+}
+
+pub(crate) fn resolve_system_guard_for_message(
+    message: &Message,
+    is_zh: bool,
+) -> Option<SystemGuardNotice> {
+    if let Some(parsed) = parse_system_guard_message(&message.content, is_zh) {
+        return Some(parsed);
+    }
+    let cnx_runtime::MessageSemanticKind::SystemGuard(kind) = message.effective_semantic_kind()
+    else {
+        return None;
+    };
+    let clean_body = message.content.trim().to_string();
+    Some(match kind {
+        cnx_runtime::SystemGuardKind::ZeroProgress => SystemGuardNotice {
+            header: if is_zh {
+                "系统守卫提示".into()
+            } else {
+                "System Guard Notice".into()
+            },
+            badge: if is_zh {
+                "无进展循环拦截".into()
+            } else {
+                "Zero-Progress Guard".into()
+            },
+            body: clean_body,
+            is_warning: true,
+        },
+        cnx_runtime::SystemGuardKind::DoomLoop => SystemGuardNotice {
+            header: if is_zh {
+                "系统守卫提示".into()
+            } else {
+                "System Guard Notice".into()
+            },
+            badge: if is_zh {
+                "连续失败熔断".into()
+            } else {
+                "Failure Circuit Breaker".into()
+            },
+            body: clean_body,
+            is_warning: true,
+        },
+        cnx_runtime::SystemGuardKind::BudgetCap => SystemGuardNotice {
+            header: if is_zh {
+                "系统守卫提示".into()
+            } else {
+                "System Guard Notice".into()
+            },
+            badge: if is_zh {
+                "会话预算上限".into()
+            } else {
+                "Session Budget Cap".into()
+            },
+            body: clean_body,
+            is_warning: true,
+        },
+        cnx_runtime::SystemGuardKind::PersistentGoal => SystemGuardNotice {
+            header: if is_zh {
+                "系统调度提示".into()
+            } else {
+                "System Automation Notice".into()
+            },
+            badge: if is_zh {
+                "持续目标推进".into()
+            } else {
+                "Persistent Goal".into()
+            },
+            body: clean_body,
+            is_warning: false,
+        },
+    })
+}
+
 // ============================================================================
 // 2. Unified Reasoning Duration & Localized Collapsed Reasoning Digest (#440, #441)
 // ============================================================================
@@ -1701,5 +1780,44 @@ mod tests {
         assert!(ref_path
             .readable_full_path
             .ends_with("CaseReportExportPanel.svelte"));
+    }
+
+    #[std::prelude::v1::test]
+    fn typed_message_semantic_kinds_render_without_leaking_protocol_tags_in_chinese() {
+        let steer = Message::steer_user("改用内网网关重试");
+        assert_eq!(
+            steer.effective_semantic_kind(),
+            cnx_runtime::MessageSemanticKind::SteerInstruction
+        );
+        let (is_steer, clean_steer) = steer.split_steer_body();
+        assert!(is_steer);
+        assert_eq!(clean_steer, "改用内网网关重试");
+        assert!(!clean_steer.contains("[Steer]"));
+
+        for (kind, expected_badge) in [
+            (cnx_runtime::SystemGuardKind::ZeroProgress, "无进展循环拦截"),
+            (cnx_runtime::SystemGuardKind::DoomLoop, "连续失败熔断"),
+            (cnx_runtime::SystemGuardKind::BudgetCap, "会话预算上限"),
+            (cnx_runtime::SystemGuardKind::PersistentGoal, "持续目标推进"),
+        ] {
+            let msg = Message::system_guard(kind, "工具执行已按安全策略暂停");
+            let notice = resolve_system_guard_for_message(&msg, true)
+                .expect("typed system guard must resolve without string prefix");
+            assert_eq!(notice.badge, expected_badge);
+            assert!(!notice.header.contains("Guard"));
+            assert!(
+                !notice.body.contains('['),
+                "leaked bracket tag: {}",
+                notice.body
+            );
+        }
+
+        let ws = Path::new(r"D:\work\anyong-repo");
+        let disp = format_tool_path_for_display(
+            r"\\?\D:\work\anyong-repo\crates\cnx-desktop\src\main.rs",
+            ws,
+        );
+        assert!(!disp.inline_display.contains(r"\\?\"));
+        assert!(!disp.readable_full_path.contains(r"\\?\"));
     }
 }

@@ -917,7 +917,13 @@ fn transcribe_with_whisper(config: &VoiceInputConfig, samples: &[f32]) -> anyhow
         .map_err(|error| anyhow::anyhow!("could not run {}: {error}", whisper_bin.display()))?;
         if !output.status.success() {
             let stderr = String::from_utf8_lossy(&output.stderr);
-            anyhow::bail!("whisper-cli failed: {}", stderr.trim());
+            let diag = cnx_runtime::format_subprocess_exit_diagnostic(
+                "whisper-cli",
+                output.status.code(),
+                &stderr,
+                false,
+            );
+            anyhow::bail!("whisper-cli failed: {diag}");
         }
         let transcript_path = output_prefix.with_extension("txt");
         let text = if transcript_path.is_file() {
@@ -1238,6 +1244,38 @@ pub fn localize_voice_error(raw: &str, chinese: bool) -> String {
     if lower.contains("whisper model") || lower.contains("whisper base model") {
         return voice_readiness_message(&VoiceReadinessIssue::MissingModel, chinese);
     }
+    if lower.contains("0xc0000135") {
+        return cnx_runtime::format_subprocess_exit_diagnostic(
+            "whisper-cli",
+            Some(cnx_protocol::process::NTSTATUS_DLL_NOT_FOUND as i32),
+            "",
+            chinese,
+        );
+    }
+    if lower.contains("0xc000007b") {
+        return cnx_runtime::format_subprocess_exit_diagnostic(
+            "whisper-cli",
+            Some(cnx_protocol::process::NTSTATUS_INVALID_IMAGE_FORMAT as i32),
+            "",
+            chinese,
+        );
+    }
+    if lower.contains("0xc0000409") {
+        return cnx_runtime::format_subprocess_exit_diagnostic(
+            "whisper-cli",
+            Some(cnx_protocol::process::NTSTATUS_STACK_BUFFER_OVERRUN as i32),
+            "",
+            chinese,
+        );
+    }
+    if lower.contains("0xc0000005") {
+        return cnx_runtime::format_subprocess_exit_diagnostic(
+            "whisper-cli",
+            Some(cnx_protocol::process::NTSTATUS_ACCESS_VIOLATION as i32),
+            "",
+            chinese,
+        );
+    }
     if lower.contains("could not run") || lower.contains("whisper-cli failed") {
         return if chinese {
             format!(
@@ -1460,7 +1498,13 @@ pub fn transcribe_audio_file(
         .map_err(|error| anyhow::anyhow!("could not run {}: {error}", whisper_bin.display()))?;
         if !output.status.success() {
             let stderr = String::from_utf8_lossy(&output.stderr);
-            anyhow::bail!("whisper-cli failed: {}", stderr.trim());
+            let diag = cnx_runtime::format_subprocess_exit_diagnostic(
+                "whisper-cli",
+                output.status.code(),
+                &stderr,
+                false,
+            );
+            anyhow::bail!("whisper-cli failed: {diag}");
         }
         let transcript_path = output_prefix.with_extension("txt");
         let raw = if transcript_path.is_file() {

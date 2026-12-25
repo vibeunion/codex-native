@@ -88,65 +88,14 @@ pub(crate) fn resolve_session_turn_target(
     project_model_override: Option<&str>,
     preferred_model: &str,
 ) -> Option<cnx_runtime::provider_registry::ResolvedModelTarget> {
-    let has_sensenova_channel =
-        crate::bootstrap::provider_init::registry_has_configured_sensenova_channel(registry);
-    let clean_session_override = session_model_override
-        .map(str::trim)
-        .filter(|m| !m.is_empty())
-        .filter(|m| {
-            has_sensenova_channel || !crate::bootstrap::provider_init::is_sensenova_model_ref(m)
-        });
-    let clean_project_override = project_model_override
-        .map(str::trim)
-        .filter(|m| !m.is_empty())
-        .filter(|m| {
-            has_sensenova_channel || !crate::bootstrap::provider_init::is_sensenova_model_ref(m)
-        });
-    let clean_sticky_provider = session_sticky_provider
-        .map(str::trim)
-        .filter(|p| !p.is_empty())
-        .filter(|p| {
-            has_sensenova_channel || !crate::bootstrap::provider_init::is_sensenova_model_ref(p)
-        });
-
-    // 1. Explicit per-thread model override (`/model try <id>` or thread-only model picker):
-    // use sticky provider source prefix only to disambiguate which channel serves this override.
-    if let Some(m_override) = clean_session_override {
-        if let Some(sticky_key) = clean_sticky_provider {
-            let sticky_query = if m_override.contains("::") {
-                m_override.to_string()
-            } else if let Some((chan, _)) = sticky_key.split_once("::") {
-                format!("{chan}::{m_override}")
-            } else {
-                format!("{sticky_key}::{m_override}")
-            };
-            if let Some(resolved) = registry.resolve_target(&sticky_query, creds, env_fallback) {
-                return Some(resolved);
-            }
-        }
-        return registry.resolve_target(m_override, creds, env_fallback);
-    }
-
-    // 2. Explicit per-project model override:
-    if let Some(p_override) = clean_project_override {
-        return registry.resolve_target(p_override, creds, env_fallback);
-    }
-
-    // 3. Global active model (shown in the composer bottom bar pill):
-    // must always take precedence over any prior turn's `session.model_provider` key so switching
-    // the model picker immediately takes effect on the current conversation's next turn / retry.
-    registry
-        .active_model()
-        .and_then(|active| registry.resolve_target(&active.key, creds, env_fallback))
-        .or_else(|| {
-            if !has_sensenova_channel
-                && crate::bootstrap::provider_init::is_sensenova_model_ref(preferred_model)
-            {
-                None
-            } else {
-                registry.resolve_target(preferred_model, creds, env_fallback)
-            }
-        })
+    registry.resolve_effective_turn_target(
+        creds,
+        env_fallback,
+        session_sticky_provider,
+        session_model_override,
+        project_model_override,
+        preferred_model,
+    )
 }
 
 enum TurnLoopAction {

@@ -6,6 +6,19 @@ use std::path::Path;
 
 use crate::types::{EngineKind, Message, Role, SessionInitiator, SessionSource};
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SessionLifecycleState {
+    /// Uncommitted, 0-message, 0-draft default-titled editor buffer; never shown in sidebar summaries.
+    EphemeralScratchpad,
+    /// 0-message user session holding unsent composer draft text, files, images, or skills.
+    Draft,
+    /// Active persisted conversation with messages, custom title, pinned flag, or dedicated worktree.
+    Committed,
+    /// Explicitly archived conversation.
+    Archived,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct MessageBranchPoint {
     pub anchor_index: usize,
@@ -100,6 +113,15 @@ impl Default for Session {
 
 impl Session {
     pub fn new(id: impl Into<String>, title: impl Into<String>) -> Self {
+        Self::new_with_initiator(id, title, SessionInitiator::User, None)
+    }
+
+    pub fn new_with_initiator(
+        id: impl Into<String>,
+        title: impl Into<String>,
+        initiator: SessionInitiator,
+        initiator_label: Option<String>,
+    ) -> Self {
         let now = now_ms();
         Self {
             id: id.into(),
@@ -109,8 +131,8 @@ impl Session {
             messages: Vec::new(),
             engine: EngineKind::default(),
             source: SessionSource::default(),
-            initiator: SessionInitiator::User,
-            initiator_label: None,
+            initiator,
+            initiator_label: initiator_label.filter(|s| !s.trim().is_empty()),
             codex_thread_id: None,
             parent_session_id: None,
             schema_version: 1,
@@ -469,6 +491,31 @@ impl Session {
             && is_default_new_task_title(&self.title)
     }
 
+    pub fn lifecycle_state(&self, has_external_draft: bool) -> SessionLifecycleState {
+        if self.archived {
+            SessionLifecycleState::Archived
+        } else if !self.messages.is_empty()
+            || self.pinned
+            || self.worktree_branch.is_some()
+            || self.worktree_path.is_some()
+            || self.remote_sandbox_id.is_some()
+            || !is_default_new_task_title(&self.title)
+        {
+            SessionLifecycleState::Committed
+        } else if has_external_draft {
+            SessionLifecycleState::Draft
+        } else {
+            SessionLifecycleState::EphemeralScratchpad
+        }
+    }
+
+    pub fn should_include_in_persisted_summaries(&self, has_external_draft: bool) -> bool {
+        !matches!(
+            self.lifecycle_state(has_external_draft),
+            SessionLifecycleState::EphemeralScratchpad
+        )
+    }
+
     pub fn export_codex_value(&self) -> Value {
         json!({
             "thread_id": self.codex_thread_id.as_ref().unwrap_or(&self.id),
@@ -504,6 +551,7 @@ pub fn is_default_new_task_title(title: &str) -> bool {
             | "新会话"
             | "new task"
             | "new conversation"
+            | "new session"
             | "new thread"
             | "new chat"
     )

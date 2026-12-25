@@ -24,6 +24,10 @@ pub use deployment::{
 };
 pub use identity::AppIdentity;
 pub use paths::{default_managed_data_dir, resolve_managed_data_dir, user_home_dir};
+pub use process::{
+    classify_subprocess_exit_code, configure_isolated_companion_command,
+    format_subprocess_exit_diagnostic, SubprocessCrashKind,
+};
 pub use relay_api::{
     format_relay_bytes, parse_cnxp_license_key, IssueLicenseRequest, IssueLicenseResponse,
     RelayHostControlMsg, RelayQuotaSnapshot, RelayTier, RenewLicenseRequest, RenewLicenseResponse,
@@ -33,16 +37,16 @@ pub use relay_api::{
 pub use sandbox_api::{CreateRemoteSandboxRequest, RemoteSandboxDiffSnapshot, RemoteSandboxInfo};
 pub use session::{
     effective_session_initiator, is_default_new_task_title, next_numbered_fork_title,
-    strip_fork_title_suffix, MessageBranchPoint, Session,
+    strip_fork_title_suffix, MessageBranchPoint, Session, SessionLifecycleState,
 };
 pub use tool::{Tool, ToolExecutionOutput, ToolRegistry};
 pub use types::{
     AgentEvent, AgentPersonality, AutomationTriggerKind, DlpRedactedEvent, EngineKind,
-    HookExecutedEvent, ImageAttachment, LoopGuardTriggeredEvent, Message, ModelConfig,
-    ProviderRateLimitInfo, ProviderRetryEvent, ReasoningEffort, ReplyLanguage, Role,
-    SessionInitiator, SessionSource, SidebarSourceFilter, ThemePreference, ToolCall,
-    ToolCallFinishedEvent, ToolCallStartedEvent, ToolOutputDeltaEvent, ToolResult, TurnProvenance,
-    WireApi, WorkbenchMode,
+    HookExecutedEvent, ImageAttachment, LoopGuardTriggeredEvent, Message, MessageSemanticKind,
+    ModelConfig, ProviderRateLimitInfo, ProviderRetryEvent, ReasoningEffort, ReplyLanguage, Role,
+    SessionInitiator, SessionSource, SidebarSourceFilter, SystemGuardKind, ThemePreference,
+    ToolCall, ToolCallFinishedEvent, ToolCallStartedEvent, ToolOutputDeltaEvent, ToolResult,
+    TurnProvenance, WireApi, WorkbenchMode,
 };
 pub use util::{
     clean_session_title_text, contains_ignore_case, new_task_id, unix_timestamp_now,

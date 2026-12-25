@@ -1,5 +1,6 @@
 mod automations;
 mod headless_runner;
+pub mod migrations;
 mod preferences;
 pub mod project_cleanup;
 mod storage;
@@ -22,6 +23,10 @@ pub use automations::{
 };
 #[cfg(test)]
 use cnx_runtime::Session;
+pub use migrations::{
+    migrate_desktop_meta_in_place, migrate_saved_desktop_in_place, migrate_session_in_place,
+    StateMigrationReport, CURRENT_DESKTOP_STATE_SCHEMA_VERSION,
+};
 #[cfg(test)]
 pub use preferences::check_budget_status;
 pub use preferences::{

@@ -1712,6 +1712,41 @@ fn architecture_guardrails() {
     );
     println!("Tracked baseline -> PiDesktopApp fields: {app_fields}");
 
+    // 27. OEM Vendor-Neutral Cleanliness & Companion Manifest SSOT Guardrails
+    let companions_manifest = root.join("oem/companions.toml");
+    if !companions_manifest.is_file() {
+        failures.push("oem/companions.toml companion SSOT manifest is missing".into());
+    }
+    let forbidden_vendor_default_tokens =
+        ["token.sensenova.cn", "SENSENOVA_API_KEY", "\"sensenova-6.8"];
+    for rs_file in &all_crate_rs {
+        let rel = rs_file.strip_prefix(&root).unwrap_or(rs_file);
+        let rel_str = rel.to_string_lossy();
+        if rel_str.contains("/tests/") || rel_str.starts_with("crates/cnx-protocol/tests/") {
+            continue;
+        }
+        let text = fs::read_to_string(rs_file).unwrap_or_default();
+        let lines: Vec<&str> = text.lines().collect();
+        let prod_end = lines
+            .iter()
+            .rposition(|l| l.trim_start().starts_with("#[cfg(test)]"))
+            .unwrap_or(lines.len());
+        let prod_text: String = lines[..prod_end]
+            .iter()
+            .filter(|l| !l.trim_start().starts_with("//"))
+            .copied()
+            .collect::<Vec<_>>()
+            .join("\n");
+        for tok in forbidden_vendor_default_tokens {
+            if prod_text.contains(tok) {
+                failures.push(format!(
+                    "{} non-test production code contains forbidden hardcoded vendor token `{tok}`",
+                    rel.display()
+                ));
+            }
+        }
+    }
+
     assert!(
         failures.is_empty(),
         "Architecture check FAILED:\n  - {}",

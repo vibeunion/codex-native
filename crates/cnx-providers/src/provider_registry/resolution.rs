@@ -360,4 +360,103 @@ impl ProviderRegistry {
             total_models,
         )
     }
+
+    /// True if at least one enabled channel explicitly targets a SenseNova endpoint.
+    pub fn has_configured_sensenova_channel(&self) -> bool {
+        self.channels
+            .iter()
+            .any(|c| c.enabled && c.base_url.to_ascii_lowercase().contains("sensenova"))
+    }
+
+    /// True if a bare model id or `source::model_id` composite key refers to a `sensenova*` model.
+    pub fn is_sensenova_model_ref(raw: &str) -> bool {
+        let lower = raw.trim().to_ascii_lowercase();
+        if lower.is_empty() {
+            return false;
+        }
+        lower.starts_with("sensenova")
+            || lower
+                .rsplit_once("::")
+                .is_some_and(|(_, id)| id.trim().starts_with("sensenova"))
+    }
+
+    /// Filters out empty or unconfigured legacy `sensenova*` model references.
+    pub fn filter_valid_model_ref(&self, raw: Option<&str>) -> Option<String> {
+        let trimmed = raw?.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        if !self.has_configured_sensenova_channel() && Self::is_sensenova_model_ref(trimmed) {
+            return None;
+        }
+        Some(trimmed.to_string())
+    }
+
+    /// Single canonical model-ID resolution funnel shared by the composer pill UI and turn dispatch:
+    /// 1. Explicit per-session model override
+    /// 2. Explicit per-project model override
+    /// 3. `preferred_model` / active global model
+    /// 4. `ultimate_default`
+    pub fn resolve_effective_model_id(
+        &self,
+        session_model_override: Option<&str>,
+        project_model_override: Option<&str>,
+        preferred_model: &str,
+        ultimate_default: &str,
+    ) -> String {
+        self.filter_valid_model_ref(session_model_override)
+            .or_else(|| self.filter_valid_model_ref(project_model_override))
+            .or_else(|| self.filter_valid_model_ref(Some(preferred_model)))
+            .or_else(|| {
+                self.active_model()
+                    .and_then(|m| self.filter_valid_model_ref(Some(&m.model_id)))
+            })
+            .unwrap_or_else(|| ultimate_default.to_string())
+    }
+
+    /// Single canonical turn-target resolution funnel:
+    /// 1. Explicit per-session model override (using `session_sticky_provider` ONLY to disambiguate channel prefix)
+    /// 2. Explicit per-project model override
+    /// 3. Global active model in `ProviderRegistry` (always beats prior turn's sticky `session.model_provider`)
+    /// 4. `preferred_model` fallback
+    pub fn resolve_effective_turn_target(
+        &self,
+        creds: &CredentialStore,
+        env_fallback: Option<&StoredApiKey>,
+        session_sticky_provider: Option<&str>,
+        session_model_override: Option<&str>,
+        project_model_override: Option<&str>,
+        preferred_model: &str,
+    ) -> Option<ResolvedModelTarget> {
+        let clean_session_override = self.filter_valid_model_ref(session_model_override);
+        let clean_project_override = self.filter_valid_model_ref(project_model_override);
+        let clean_sticky_provider = self.filter_valid_model_ref(session_sticky_provider);
+
+        if let Some(m_override) = clean_session_override.as_deref() {
+            if let Some(sticky_key) = clean_sticky_provider.as_deref() {
+                let sticky_query = if m_override.contains("::") {
+                    m_override.to_string()
+                } else if let Some((chan, _)) = sticky_key.split_once("::") {
+                    format!("{chan}::{m_override}")
+                } else {
+                    format!("{sticky_key}::{m_override}")
+                };
+                if let Some(resolved) = self.resolve_target(&sticky_query, creds, env_fallback) {
+                    return Some(resolved);
+                }
+            }
+            return self.resolve_target(m_override, creds, env_fallback);
+        }
+
+        if let Some(p_override) = clean_project_override.as_deref() {
+            return self.resolve_target(p_override, creds, env_fallback);
+        }
+
+        self.active_model()
+            .and_then(|active| self.resolve_target(&active.key, creds, env_fallback))
+            .or_else(|| {
+                self.filter_valid_model_ref(Some(preferred_model))
+                    .and_then(|clean_pref| self.resolve_target(&clean_pref, creds, env_fallback))
+            })
+    }
 }

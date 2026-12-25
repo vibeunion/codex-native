@@ -103,7 +103,12 @@ impl PiDesktopApp {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let (raw_body, epilogue) = split_user_input_epilogue(&message.content, None);
-        let (is_steer, body) = transcript_ux::split_steer_user_prefix(raw_body);
+        let (prefix_steer, body) = transcript_ux::split_steer_user_prefix(raw_body);
+        let is_steer = prefix_steer
+            || matches!(
+                message.effective_semantic_kind(),
+                cnx_runtime::MessageSemanticKind::SteerInstruction
+            );
         let attached_skills = message.skills.as_deref().unwrap_or(&[]);
         let attached_files = message.files.as_deref().unwrap_or(&[]);
         let attached_images = message.images.as_deref().unwrap_or(&[]);

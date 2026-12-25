@@ -222,6 +222,26 @@ begin
   end;
 end;
 
+procedure MigrateLegacySharedUninstallEntry(const AppDir: string);
+var
+  LegacyKey, LegacyInstallLoc, CurrentAppId: string;
+begin
+  CurrentAppId := LowerCase('{{#AppId}');
+  if CurrentAppId = '{9f7c3b2a-6e1d-4a84-b3d9-7c5e8a2f1d04}' then
+    Exit;
+  LegacyKey := 'Software\Microsoft\Windows\CurrentVersion\Uninstall\{9F7C3B2A-6E1D-4A84-B3D9-7C5E8A2F1D04}_is1';
+  if RegQueryStringValue(HKEY_CURRENT_USER, LegacyKey, 'InstallLocation', LegacyInstallLoc) then
+  begin
+    if LowerCase(TrimTrailingBackslash(LegacyInstallLoc)) = LowerCase(TrimTrailingBackslash(AppDir)) then
+      RegDeleteKeyIncludingSubkeys(HKEY_CURRENT_USER, LegacyKey);
+  end;
+  if RegQueryStringValue(HKEY_LOCAL_MACHINE, LegacyKey, 'InstallLocation', LegacyInstallLoc) then
+  begin
+    if LowerCase(TrimTrailingBackslash(LegacyInstallLoc)) = LowerCase(TrimTrailingBackslash(AppDir)) then
+      RegDeleteKeyIncludingSubkeys(HKEY_LOCAL_MACHINE, LegacyKey);
+  end;
+end;
+
 procedure EnsureMulticallCompanionLinks(const AppDir: string);
 var
   MainExe, OfficeExe, CalcExe: string;
@@ -284,6 +304,7 @@ begin
       );
       Exit;
     end;
+    MigrateLegacySharedUninstallEntry(AppDir);
     EnsureMulticallCompanionLinks(AppDir);
     if WizardIsTaskSelected('addtopath') then
     begin

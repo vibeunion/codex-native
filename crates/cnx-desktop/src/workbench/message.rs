@@ -25,8 +25,8 @@ impl PiDesktopApp {
                 return div().into_any_element();
             }
         }
-        if let Some(guard) = transcript_ux::parse_system_guard_message(
-            &message.content,
+        if let Some(guard) = transcript_ux::resolve_system_guard_for_message(
+            message,
             self.language == Language::Chinese,
         ) {
             return self.render_system_guard_card(&message.id, &guard, c, cx);
@@ -158,7 +158,7 @@ impl PiDesktopApp {
             });
         // The work cluster uses the 16px flex gap. Prose after it is a separate
         // flow item, so add the remaining 4px to reach the 20px turn gap.
-        let is_compacted_card = copy_text.starts_with("[Compacted history:");
+        let is_compacted_card = transcript_ux::is_compaction_summary_message(message);
         let compaction_expanded = is_compacted_card
             && self
                 .transcript_ui

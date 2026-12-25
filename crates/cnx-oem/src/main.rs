@@ -1,4 +1,5 @@
 mod brand;
+mod doctor;
 mod icons;
 
 use anyhow::{bail, Context, Result};
@@ -14,9 +15,9 @@ fn workspace_root() -> PathBuf {
 }
 
 fn usage() -> &'static str {
-    "oem-prepare [--repo-root PATH] [--config PATH] [--github-env PATH] [--skip-icons]\n\
+    "oem-prepare [--repo-root PATH] [--config PATH] [--github-env PATH] [--skip-icons] [--doctor]\n\
      oem-prepare --release-manifest DIR\n\n\
-     Python-free OEM brand/icon preparation tool for Codex Native."
+     Python-free OEM brand/icon preparation & production-readiness doctor for Codex Native."
 }
 
 struct Args {
@@ -24,6 +25,7 @@ struct Args {
     config: Option<PathBuf>,
     github_env: Option<PathBuf>,
     skip_icons: bool,
+    doctor_only: bool,
     release_manifest: Option<PathBuf>,
 }
 
@@ -33,6 +35,7 @@ fn parse_args() -> Result<Args> {
         config: None,
         github_env: None,
         skip_icons: false,
+        doctor_only: false,
         release_manifest: None,
     };
     let mut iter = std::env::args().skip(1);
@@ -54,6 +57,7 @@ fn parse_args() -> Result<Args> {
                 ));
             }
             "--skip-icons" => args.skip_icons = true,
+            "--doctor" => args.doctor_only = true,
             "--release-manifest" => {
                 args.release_manifest = Some(PathBuf::from(
                     iter.next()
@@ -83,6 +87,18 @@ fn main() -> Result<()> {
         .unwrap_or_else(|| repo_root.join("oem").join("brand.toml"));
     let mut resolved: BTreeMap<String, String> =
         brand::resolve_brand_config(&repo_root, &config_path)?;
+    if args.doctor_only {
+        let report = doctor::run_oem_doctor(&repo_root, &config_path, &resolved)?;
+        println!(
+            "OEM doctor OK: slug={} bundle_id={} windows_app_id={} companions={} checks_passed={}",
+            report.brand_slug,
+            report.bundle_id,
+            report.resolved_windows_app_id,
+            report.companion_count,
+            report.checks_passed
+        );
+        return Ok(());
+    }
     if !args.skip_icons {
         match brand::load_logo_bytes(&repo_root, &resolved["APP_LOGO_PATH"])? {
             Some(logo_bytes) => {
@@ -156,5 +172,14 @@ windows_app_id = "{9F7C3B2A-6E1D-4A84-B3D9-7C5E8A2F1D04}"
             brand::derive_windows_app_id("com.acme.desktop", ""),
             "{A1D40D09-59C1-5DE2-A7A4-1CD4457867A6}"
         );
+    }
+
+    #[test]
+    fn workspace_oem_doctor_passes_on_live_repository() {
+        let root = workspace_root();
+        let config = root.join("oem/brand.toml");
+        let resolved = brand::resolve_brand_config(&root, &config).unwrap();
+        let report = doctor::run_oem_doctor(&root, &config, &resolved).unwrap();
+        assert!(report.companion_count >= 4);
     }
 }

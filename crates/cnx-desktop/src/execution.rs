@@ -264,21 +264,14 @@ impl PiDesktopApp {
     }
 
     pub fn effective_model_id(&self) -> String {
-        let reg = &self.provider_ui.provider_registry;
-        crate::bootstrap::provider_init::filter_valid_model_ref(self.session.model.as_deref(), reg)
-            .or_else(|| {
-                crate::bootstrap::provider_init::filter_valid_model_ref(
-                    self.project_overrides.model.as_deref(),
-                    reg,
-                )
-            })
-            .or_else(|| {
-                crate::bootstrap::provider_init::filter_valid_model_ref(
-                    Some(&self.model_identifier),
-                    reg,
-                )
-            })
-            .unwrap_or_else(|| cnx_app::DEFAULT_MODELS[0].1.to_string())
+        self.provider_ui
+            .provider_registry
+            .resolve_effective_model_id(
+                self.session.model.as_deref(),
+                self.project_overrides.model.as_deref(),
+                &self.model_identifier,
+                cnx_app::DEFAULT_MODELS[0].1,
+            )
     }
 
     pub fn effective_reasoning_effort(&self) -> cnx_runtime::ReasoningEffort {

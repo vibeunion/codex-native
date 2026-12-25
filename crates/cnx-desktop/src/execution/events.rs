@@ -434,9 +434,7 @@ impl PiDesktopApp {
             }
             AgentEvent::SteerInjected { content } => {
                 if let Some(target) = self.session_mut(session_id) {
-                    target
-                        .messages
-                        .push(Message::user(format!("[Steer]: {content}")));
+                    target.messages.push(Message::steer_user(content));
                 }
             }
             AgentEvent::AutoCompacted {
@@ -569,7 +567,10 @@ impl PiDesktopApp {
                     )
                 };
                 if let Some(target) = self.session_mut(session_id) {
-                    target.messages.push(Message::assistant(msg.clone()));
+                    target.messages.push(Message::system_guard(
+                        cnx_runtime::SystemGuardKind::DoomLoop,
+                        msg.clone(),
+                    ));
                 }
                 if self.session.id == session_id {
                     self.status_message = msg;
@@ -589,7 +590,10 @@ impl PiDesktopApp {
                     )
                 };
                 if let Some(target) = self.session_mut(session_id) {
-                    target.messages.push(Message::assistant(msg.clone()));
+                    target.messages.push(Message::system_guard(
+                        cnx_runtime::SystemGuardKind::BudgetCap,
+                        msg.clone(),
+                    ));
                 }
                 if self.session.id == session_id {
                     self.status_message = msg;

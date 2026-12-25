@@ -1,0 +1,51 @@
+# Single-Source-of-Truth (SSOT) Companion Binary & Asset Manifest.
+# Audited by `cargo run -p cnx-oem -- --doctor` against:
+#   - `crates/cnx-integrations/src/voice_models.rs`
+#   - `crates/cnx-desktop/src/installer.rs`
+#   - `scripts/installer.iss`
+#   - `.github/workflows/build.yml` (and `.cnb.yml` in OEM mirrors)
+
+schema_version = 1
+
+[companions.whisper_model]
+version = "base-q5_1"
+artifact_name = "ggml-base-q5_1.bin"
+relative_install_path = "models/ggml-base-q5_1.bin"
+sha256 = "422f1ae452ade6f30a004d7e5c6a43195e4433bc370bf23fac9cc591f01a8898"
+platforms = ["windows-x64", "windows-arm64", "macos-arm64"]
+required_in_installer = true
+
+[companions.whisper_cli_win_x64]
+version = "b5907"
+artifact_name = "whisper-bin-x64.zip"
+relative_install_path = "whisper/whisper-cli.exe"
+archive_sha256 = "ecca07b277d943e9b9f4712856a144b857271a6b333104e511e1988e80db582b"
+requires_sibling_dlls = true
+platforms = ["windows-x64"]
+required_in_installer = true
+
+[companions.whisper_cli_win_arm64]
+version = "b5907"
+artifact_name = "whisper-bin-win-cpu-arm64.zip"
+relative_install_path = "whisper/whisper-cli.exe"
+archive_sha256 = "4e522946827dcbc517d3cd7ee8d6cfe760e8143076924ac8513622694aa3ccfd"
+requires_sibling_dlls = true
+platforms = ["windows-arm64"]
+required_in_installer = false
+
+[companions.coreutils_win_x64]
+version = "2026.9.3"
+artifact_name = "coreutils-2026.9.3-x64.zip"
+relative_install_path = "coreutils/coreutils.exe"
+archive_sha256 = "e01a35c1856991e313564f02b540c6079274f0ecb3be22de764edd5341eabfaa"
+sha256 = "ce0b117da06f8df2c221b2ab1a8a06f0c8ef5002ffab84912b8e2dcbe3263f8a"
+platforms = ["windows-x64"]
+required_in_installer = true
+
+[companions.inno_setup_win_x64]
+version = "7.1.1"
+artifact_name = "innosetup-7.1.1-x64.exe"
+relative_install_path = "build-tool/ISCC.exe"
+sha256 = "8a5a6711c3766a6e5fb74f280ba0e3551e719ce94538d901fdbd1f8f9920b3f0"
+platforms = ["windows-x64"]
+required_in_installer = false

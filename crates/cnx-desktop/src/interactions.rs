@@ -253,6 +253,7 @@ impl PiDesktopApp {
             }
         }
         desktop_state::SavedDesktopMeta {
+            state_schema_version: desktop_state::CURRENT_DESKTOP_STATE_SCHEMA_VERSION,
             preferences: self.preferences.clone(),
             session_summaries,
             session_files,
@@ -426,6 +427,7 @@ impl PiDesktopApp {
             }
         }
         SavedDesktop {
+            state_schema_version: desktop_state::CURRENT_DESKTOP_STATE_SCHEMA_VERSION,
             sessions,
             task_states,
             active_id: self.session.id.clone(),
@@ -1110,6 +1112,7 @@ fn single_msg_sig(idx: usize, m: &Message) -> u64 {
     idx.hash(&mut h);
     m.id.hash(&mut h);
     std::mem::discriminant(&m.role).hash(&mut h);
+    m.semantic_kind.hash(&mut h);
     m.content.len().hash(&mut h);
     m.reasoning.as_ref().map(|r| r.len()).hash(&mut h);
     m.tool_calls.as_ref().map(|c| c.len()).hash(&mut h);

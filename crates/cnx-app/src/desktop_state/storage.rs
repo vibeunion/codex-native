@@ -238,6 +238,11 @@ fn filter_blank_skeleton_summaries(
     draft_images: &HashMap<String, Vec<cnx_runtime::ImageAttachment>>,
 ) {
     for (id, summary) in summaries.iter_mut() {
+        let (eff_init, eff_label) = summary.effective_initiator();
+        summary.initiator = eff_init;
+        if summary.initiator_label.is_none() {
+            summary.initiator_label = eff_label;
+        }
         summary.has_draft = summary.has_draft
             || drafts_contain_payload(drafts, draft_skills, draft_files, draft_images, id);
     }
@@ -247,6 +252,8 @@ fn filter_blank_skeleton_summaries(
 #[derive(Default, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct SavedDesktopMeta {
+    #[serde(default)]
+    pub state_schema_version: u32,
     pub preferences: Preferences,
     #[serde(default, skip_serializing_if = "HashMap::is_empty")]
     pub session_summaries: HashMap<String, SessionSummary>,
@@ -299,6 +306,8 @@ impl SavedDesktopMeta {
 #[derive(Default, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct SavedDesktop {
+    #[serde(default)]
+    pub state_schema_version: u32,
     pub preferences: Preferences,
     pub sessions: HashMap<String, Session>,
     pub task_states: HashMap<String, crate::task_state::TaskState>,
@@ -374,6 +383,7 @@ pub(super) struct StateRevision {
 #[serde(default)]
 struct LoadedDesktopDoc {
     store_revision: u64,
+    state_schema_version: u32,
     preferences: Preferences,
     sessions: HashMap<String, Session>,
     session_summaries: HashMap<String, SessionSummary>,
@@ -435,6 +445,8 @@ struct CompactMessageRef<'a> {
     id: &'a str,
     role: cnx_runtime::Role,
     content: &'a str,
+    #[serde(skip_serializing_if = "cnx_runtime::MessageSemanticKind::is_standard")]
+    semantic_kind: cnx_runtime::MessageSemanticKind,
     #[serde(skip_serializing_if = "Option::is_none")]
     reasoning: &'a Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -592,6 +604,7 @@ fn compact_message_ref(m: &cnx_runtime::Message) -> CompactMessageRef<'_> {
         id: &m.id,
         role: m.role.clone(),
         content: if dedup_content { "" } else { &m.content },
+        semantic_kind: m.effective_semantic_kind(),
         reasoning: &m.reasoning,
         reasoning_signature: &m.reasoning_signature,
         encrypted_reasoning: &m.encrypted_reasoning,
@@ -946,7 +959,8 @@ impl Store {
                         Err(err) => return Err(err),
                     }
                 }
-                let saved = SavedDesktop {
+                let mut saved = SavedDesktop {
+                    state_schema_version: doc.state_schema_version,
                     preferences: doc.preferences,
                     sessions,
                     task_states: doc.task_states,
@@ -968,6 +982,7 @@ impl Store {
                     usage_ledger: doc.usage_ledger,
                     agentconfig_configurations: doc.agentconfig_configurations,
                 };
+                let _ = super::migrations::migrate_saved_desktop_in_place(&mut saved);
                 Ok((saved, externalized))
             }
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
@@ -1012,6 +1027,7 @@ impl Store {
                             .or_insert_with(|| Self::session_filename(id));
                     }
                     let mut meta = SavedDesktopMeta {
+                        state_schema_version: doc.state_schema_version,
                         preferences: doc.preferences,
                         session_summaries: summaries,
                         session_files: files,
@@ -1034,12 +1050,10 @@ impl Store {
                         usage_ledger: doc.usage_ledger,
                         agentconfig_configurations: doc.agentconfig_configurations,
                     };
-                    filter_blank_skeleton_summaries(
-                        &mut meta.session_summaries,
-                        &meta.drafts,
-                        &meta.draft_skills,
-                        &meta.draft_files,
-                        &meta.draft_images,
+                    let _ = super::migrations::migrate_desktop_meta_in_place(
+                        &mut meta,
+                        None,
+                        &mut doc.sessions,
                     );
                     return Ok((meta, None, doc.sessions, HashSet::new()));
                 }
@@ -1082,19 +1096,14 @@ impl Store {
                     }
                     None => None,
                 };
+                let mut active_session = active_session;
                 let externalized: HashSet<String> = doc.session_files.keys().cloned().collect();
                 self.reconcile_summaries_with_external_sessions(
                     &mut doc.session_summaries,
                     &doc.session_files,
                 );
-                filter_blank_skeleton_summaries(
-                    &mut doc.session_summaries,
-                    &doc.drafts,
-                    &doc.draft_skills,
-                    &doc.draft_files,
-                    &doc.draft_images,
-                );
-                let meta = SavedDesktopMeta {
+                let mut meta = SavedDesktopMeta {
+                    state_schema_version: doc.state_schema_version,
                     preferences: doc.preferences,
                     session_summaries: doc.session_summaries,
                     session_files: doc.session_files,
@@ -1117,7 +1126,13 @@ impl Store {
                     usage_ledger: doc.usage_ledger,
                     agentconfig_configurations: doc.agentconfig_configurations,
                 };
-                Ok((meta, active_session, HashMap::new(), externalized))
+                let mut empty_inline = HashMap::new();
+                let _ = super::migrations::migrate_desktop_meta_in_place(
+                    &mut meta,
+                    active_session.as_mut(),
+                    &mut empty_inline,
+                );
+                Ok((meta, active_session, empty_inline, externalized))
             }
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
                 *lock_unpoisoned(&self.observed_revision) = None;
@@ -1224,9 +1239,21 @@ impl Store {
             let filename = Self::session_filename(id);
             expected_files.insert(filename.clone());
             session_files.insert(id.clone(), filename);
-            session_summaries.insert(id.clone(), SessionSummary::from_session(session));
+            let has_draft = drafts_contain_payload(
+                &state.drafts,
+                &state.draft_skills,
+                &state.draft_files,
+                &state.draft_images,
+                id,
+            );
+            if session.should_include_in_persisted_summaries(has_draft) {
+                let mut summary = SessionSummary::from_session(session);
+                summary.has_draft = has_draft;
+                session_summaries.insert(id.clone(), summary);
+            }
         }
         let meta = SavedDesktopMeta {
+            state_schema_version: super::migrations::CURRENT_DESKTOP_STATE_SCHEMA_VERSION,
             preferences: state.preferences.clone(),
             session_summaries,
             session_files,

@@ -402,11 +402,38 @@ impl TurnProvenance {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SystemGuardKind {
+    ZeroProgress,
+    DoomLoop,
+    BudgetCap,
+    PersistentGoal,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+#[serde(tag = "kind", content = "guard", rename_all = "snake_case")]
+pub enum MessageSemanticKind {
+    #[default]
+    Standard,
+    SteerInstruction,
+    SystemGuard(SystemGuardKind),
+    CompactionSummary,
+}
+
+impl MessageSemanticKind {
+    pub fn is_standard(&self) -> bool {
+        matches!(self, Self::Standard)
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Message {
     pub id: String,
     pub role: Role,
     pub content: String,
+    #[serde(default, skip_serializing_if = "MessageSemanticKind::is_standard")]
+    pub semantic_kind: MessageSemanticKind,
     #[serde(skip_serializing_if = "Option::is_none", default)]
     pub reasoning: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -433,11 +460,62 @@ pub struct Message {
 }
 
 impl Message {
+    pub fn infer_semantic_kind_from_content(role: &Role, content: &str) -> MessageSemanticKind {
+        let trimmed = content.trim_start();
+        if matches!(role, Role::User) {
+            for prefix in ["[Steer]:", "[steer]:", "[STEER]:", "[Steer]", "[steer]"] {
+                if trimmed.starts_with(prefix) {
+                    return MessageSemanticKind::SteerInstruction;
+                }
+            }
+        }
+        if trimmed.starts_with("[Zero-Progress Guard]") {
+            return MessageSemanticKind::SystemGuard(SystemGuardKind::ZeroProgress);
+        }
+        if trimmed.starts_with("[Doom-Loop Guard]") || trimmed.starts_with("[Doom-Loop 熔断]") {
+            return MessageSemanticKind::SystemGuard(SystemGuardKind::DoomLoop);
+        }
+        if trimmed.starts_with("[Budget Cap Reached]") || trimmed.starts_with("[会话预算上限]")
+        {
+            return MessageSemanticKind::SystemGuard(SystemGuardKind::BudgetCap);
+        }
+        if trimmed.starts_with("[Persistent Goal Mode]") {
+            return MessageSemanticKind::SystemGuard(SystemGuardKind::PersistentGoal);
+        }
+        if trimmed.starts_with("[Compacted history:") {
+            return MessageSemanticKind::CompactionSummary;
+        }
+        MessageSemanticKind::Standard
+    }
+
+    pub fn effective_semantic_kind(&self) -> MessageSemanticKind {
+        if !self.semantic_kind.is_standard() {
+            return self.semantic_kind;
+        }
+        Self::infer_semantic_kind_from_content(&self.role, &self.content)
+    }
+
+    pub fn split_steer_body(&self) -> (bool, &str) {
+        let trimmed = self.content.trim_start();
+        for prefix in ["[Steer]:", "[steer]:", "[STEER]:", "[Steer]", "[steer]"] {
+            if let Some(rest) = trimmed.strip_prefix(prefix) {
+                return (true, rest.trim_start());
+            }
+        }
+        if matches!(self.semantic_kind, MessageSemanticKind::SteerInstruction) {
+            return (true, self.content.as_str());
+        }
+        (false, self.content.as_str())
+    }
+
     pub fn system(content: impl Into<String>) -> Self {
+        let content = content.into();
+        let semantic_kind = Self::infer_semantic_kind_from_content(&Role::System, &content);
         Self {
             id: uuid_simple(),
             role: Role::System,
-            content: content.into(),
+            content,
+            semantic_kind,
             reasoning: None,
             tool_calls: None,
             tool_result: None,
@@ -454,10 +532,13 @@ impl Message {
     }
 
     pub fn user(content: impl Into<String>) -> Self {
+        let content = content.into();
+        let semantic_kind = Self::infer_semantic_kind_from_content(&Role::User, &content);
         Self {
             id: uuid_simple(),
             role: Role::User,
-            content: content.into(),
+            content,
+            semantic_kind,
             reasoning: None,
             tool_calls: None,
             tool_result: None,
@@ -471,6 +552,24 @@ impl Message {
             provenance: None,
             timestamp: now_ms(),
         }
+    }
+
+    pub fn steer_user(content: impl Into<String>) -> Self {
+        let raw = content.into();
+        let clean = raw
+            .trim_start()
+            .strip_prefix("[Steer]:")
+            .unwrap_or(raw.as_str())
+            .trim_start();
+        let mut msg = Self::user(format!("[Steer]: {clean}"));
+        msg.semantic_kind = MessageSemanticKind::SteerInstruction;
+        msg
+    }
+
+    pub fn system_guard(kind: SystemGuardKind, content: impl Into<String>) -> Self {
+        let mut msg = Self::assistant(content);
+        msg.semantic_kind = MessageSemanticKind::SystemGuard(kind);
+        msg
     }
 
     /// Creates a user message with deduplicated, non-empty attached skill IDs.
@@ -504,10 +603,13 @@ impl Message {
             }
             (!normalized.is_empty()).then_some(normalized)
         }
+        let content = content.into();
+        let semantic_kind = Self::infer_semantic_kind_from_content(&Role::User, &content);
         Self {
             id: uuid_simple(),
             role: Role::User,
-            content: content.into(),
+            content,
+            semantic_kind,
             reasoning: None,
             tool_calls: None,
             tool_result: None,
@@ -524,10 +626,13 @@ impl Message {
     }
 
     pub fn assistant(content: impl Into<String>) -> Self {
+        let content = content.into();
+        let semantic_kind = Self::infer_semantic_kind_from_content(&Role::Assistant, &content);
         Self {
             id: uuid_simple(),
             role: Role::Assistant,
-            content: content.into(),
+            content,
+            semantic_kind,
             reasoning: None,
             tool_calls: None,
             tool_result: None,
@@ -564,6 +669,7 @@ impl Message {
             id: uuid_simple(),
             role: Role::Tool,
             content: output_str.clone(),
+            semantic_kind: MessageSemanticKind::Standard,
             reasoning: None,
             tool_calls: None,
             tool_result: Some(ToolResult {
