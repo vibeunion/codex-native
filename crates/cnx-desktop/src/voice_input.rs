@@ -6,13 +6,16 @@
 //! encoding, and calls the locally installed `whisper-cli` process.
 
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
-use cpal::{FromSample, Sample, SampleFormat, SizedSample, Stream, StreamConfig};
+use cpal::{
+    BufferSize, ErrorKind, FromSample, Sample, SampleFormat, SizedSample, Stream, StreamConfig,
+    SupportedBufferSize, SupportedStreamConfig, I24, U24,
+};
 use std::collections::VecDeque;
 use std::fs::{self, File};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, SyncSender};
 use std::sync::{Arc, Mutex};
 use std::thread;
@@ -244,12 +247,98 @@ fn push_event(events: &Arc<Mutex<VecDeque<VoiceEvent>>>, event: VoiceEvent) {
     }
 }
 
-fn run_session(
-    config: &VoiceInputConfig,
-    stop: &AtomicBool,
+const SAMPLE_QUEUE_CAPACITY: usize = 512;
+const MAX_STREAM_REBUILDS: usize = 3;
+const WASAPI_TARGET_RING_BUFFER_MS: u32 = 250;
+const WASAPI_MIN_RING_BUFFER_FRAMES: u32 = 4_096;
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+enum StreamCallbackDisposition {
+    /// Transient glitch or automatic OS route/priority notice; stream stays alive.
+    TransientContinue,
+    /// Endpoint configuration invalidated mid-capture; rebuild the stream.
+    RebuildStream,
+    /// Unrecoverable hardware/permission failure; abort the recording session.
+    FatalStop,
+}
+
+fn classify_stream_callback_error(kind: ErrorKind) -> StreamCallbackDisposition {
+    match kind {
+        ErrorKind::Xrun | ErrorKind::DeviceChanged | ErrorKind::RealtimeDenied => {
+            StreamCallbackDisposition::TransientContinue
+        }
+        ErrorKind::StreamInvalidated => StreamCallbackDisposition::RebuildStream,
+        _ => StreamCallbackDisposition::FatalStop,
+    }
+}
+
+fn format_cpal_stream_error(error: &cpal::Error) -> String {
+    format!("microphone stream error [kind={:?}]: {error}", error.kind())
+}
+
+fn preferred_wasapi_buffer_frames(sample_rate: u32, supported_buffer: &SupportedBufferSize) -> u32 {
+    let target = ((sample_rate as u64 * WASAPI_TARGET_RING_BUFFER_MS as u64) / 1_000)
+        .max(WASAPI_MIN_RING_BUFFER_FRAMES as u64) as u32;
+    match *supported_buffer {
+        // Software WASAPI stacks report a synthetic `min == max == period` placeholder
+        // even though shared-mode `IAudioClient::Initialize` accepts any larger ring buffer.
+        // Only clamp when a hardware-offloaded stack exposes a distinct `[min, max]` range.
+        SupportedBufferSize::Range { min, max } if max > min => target.clamp(min.max(1), max),
+        _ => target,
+    }
+}
+
+fn preferred_input_stream_configs_for_platform(
+    supported: &SupportedStreamConfig,
+    is_windows: bool,
+) -> Vec<StreamConfig> {
+    let default_cfg: StreamConfig = (*supported).into();
+    if !is_windows {
+        return vec![default_cfg];
+    }
+    let mut out = Vec::with_capacity(3);
+    let frames = preferred_wasapi_buffer_frames(supported.sample_rate(), supported.buffer_size());
+    if frames > 0 {
+        out.push(StreamConfig {
+            buffer_size: BufferSize::Fixed(frames),
+            ..default_cfg
+        });
+    }
+    if let SupportedBufferSize::Range { min, max } = *supported.buffer_size() {
+        let clamped = max.max(min).max(1);
+        let hw_cfg = StreamConfig {
+            buffer_size: BufferSize::Fixed(clamped),
+            ..default_cfg
+        };
+        if !out.contains(&hw_cfg) {
+            out.push(hw_cfg);
+        }
+    }
+    if !out.contains(&default_cfg) {
+        out.push(default_cfg);
+    }
+    out
+}
+
+#[derive(Default)]
+struct StreamMonitorState {
+    needs_rebuild: AtomicBool,
+    fatal_stop: AtomicBool,
+    fatal_emitted: AtomicBool,
+    transient_notices: AtomicUsize,
+}
+
+struct OpenedInputStream {
+    stream: Stream,
+    samples_rx: mpsc::Receiver<Vec<f32>>,
+    monitor: Arc<StreamMonitorState>,
+    source_rate: u32,
+}
+
+fn open_active_input_stream(
+    host: &cpal::Host,
     events: &Arc<Mutex<VecDeque<VoiceEvent>>>,
-) -> anyhow::Result<()> {
-    let host = cpal::default_host();
+) -> anyhow::Result<OpenedInputStream> {
     let device = host
         .default_input_device()
         .ok_or_else(|| anyhow::anyhow!("no microphone input device is available"))?;
@@ -258,20 +347,58 @@ fn run_session(
         .map_err(|error| anyhow::anyhow!("could not open microphone input: {error}"))?;
     let source_rate = supported.sample_rate();
     let channels = supported.channels() as usize;
-    let stream_config: StreamConfig = supported.into();
-    let (samples_tx, samples_rx) = mpsc::sync_channel::<Vec<f32>>(32);
+    let sample_format = supported.sample_format();
+    let candidates = preferred_input_stream_configs_for_platform(&supported, cfg!(windows));
 
-    let stream = build_stream(
-        &device,
-        &stream_config,
-        supported.sample_format(),
-        channels,
-        samples_tx,
-        events.clone(),
-    )?;
-    stream.play().map_err(|error| {
-        anyhow::anyhow!("microphone permission or stream start failed: {error}")
-    })?;
+    let mut last_err: Option<anyhow::Error> = None;
+    for candidate in candidates {
+        let (samples_tx, samples_rx) = mpsc::sync_channel::<Vec<f32>>(SAMPLE_QUEUE_CAPACITY);
+        let monitor = Arc::new(StreamMonitorState::default());
+        match build_stream(
+            &device,
+            &candidate,
+            sample_format,
+            channels,
+            samples_tx,
+            events.clone(),
+            monitor.clone(),
+        ) {
+            Ok(stream) => {
+                stream.play().map_err(|error| {
+                    anyhow::anyhow!("microphone permission or stream start failed: {error}")
+                })?;
+                return Ok(OpenedInputStream {
+                    stream,
+                    samples_rx,
+                    monitor,
+                    source_rate,
+                });
+            }
+            Err(err) => {
+                tracing::debug!(
+                    buffer_size = ?candidate.buffer_size,
+                    sample_rate = source_rate,
+                    error = %err,
+                    "Retrying microphone stream initialization with fallback buffer config"
+                );
+                last_err = Some(err);
+            }
+        }
+    }
+    Err(last_err.unwrap_or_else(|| anyhow::anyhow!("could not open microphone input")))
+}
+
+fn run_session(
+    config: &VoiceInputConfig,
+    stop: &AtomicBool,
+    events: &Arc<Mutex<VecDeque<VoiceEvent>>>,
+) -> anyhow::Result<()> {
+    let host = cpal::default_host();
+    let opened = open_active_input_stream(&host, events)?;
+    let mut stream = Some(opened.stream);
+    let mut samples_rx = opened.samples_rx;
+    let mut monitor = opened.monitor;
+    let mut source_rate = opened.source_rate;
 
     let mut resampler = LinearResampler::new(source_rate, config.sample_rate);
     let mut segmenter = VadSegmenter::with_config(
@@ -282,24 +409,111 @@ fn run_session(
         config.max_speech_ms,
     );
 
+    // Decouple Whisper subprocess execution from audio packet draining so multi-second
+    // CPU transcription never stalls WASAPI/CoreAudio capture buffers.
+    let (segments_tx, segments_rx) = mpsc::channel::<Vec<f32>>();
+    let stt_failed = Arc::new(AtomicBool::new(false));
+    let stt_error: Arc<Mutex<Option<anyhow::Error>>> = Arc::new(Mutex::new(None));
+    let stt_config = config.clone();
+    let stt_events = events.clone();
+    let stt_failed_worker = stt_failed.clone();
+    let stt_error_worker = stt_error.clone();
+    let stt_handle = thread::Builder::new()
+        .name("codex-native-voice-stt".into())
+        .spawn(move || {
+            while let Ok(segment) = segments_rx.recv() {
+                if stt_failed_worker.load(Ordering::Acquire) {
+                    break;
+                }
+                if let Err(err) = transcribe_segment(&stt_config, &stt_events, &segment) {
+                    if let Ok(mut slot) = stt_error_worker.lock() {
+                        if slot.is_none() {
+                            *slot = Some(err);
+                        }
+                    }
+                    stt_failed_worker.store(true, Ordering::Release);
+                    break;
+                }
+            }
+        })
+        .map_err(|err| anyhow::anyhow!("could not start voice transcription worker: {err}"))?;
+
+    let mut rebuild_attempts = 0usize;
+    let mut loop_error: Option<anyhow::Error> = None;
+
     while !stop.load(Ordering::Acquire) {
+        if stt_failed.load(Ordering::Acquire) || monitor.fatal_stop.load(Ordering::Acquire) {
+            break;
+        }
+        if monitor.needs_rebuild.swap(false, Ordering::AcqRel) {
+            drop(stream.take());
+            if rebuild_attempts >= MAX_STREAM_REBUILDS {
+                loop_error = Some(anyhow::anyhow!(
+                    "microphone stream invalidated repeatedly after device change"
+                ));
+                break;
+            }
+            rebuild_attempts += 1;
+            thread::sleep(Duration::from_millis(120));
+            match open_active_input_stream(&host, events) {
+                Ok(reopened) => {
+                    stream = Some(reopened.stream);
+                    samples_rx = reopened.samples_rx;
+                    monitor = reopened.monitor;
+                    if reopened.source_rate != source_rate {
+                        source_rate = reopened.source_rate;
+                        resampler = LinearResampler::new(source_rate, config.sample_rate);
+                    }
+                    continue;
+                }
+                Err(err) => {
+                    loop_error = Some(err);
+                    break;
+                }
+            }
+        }
+
         match samples_rx.recv_timeout(Duration::from_millis(50)) {
             Ok(raw) => {
                 let samples = resampler.process(&raw);
                 for segment in segmenter.push(&samples) {
-                    transcribe_segment(config, events, &segment)?;
+                    if segments_tx.send(segment).is_err() {
+                        break;
+                    }
                 }
             }
             Err(mpsc::RecvTimeoutError::Timeout) => {}
             Err(mpsc::RecvTimeoutError::Disconnected) => {
-                anyhow::bail!("microphone stream ended unexpectedly")
+                if stop.load(Ordering::Acquire) || monitor.fatal_stop.load(Ordering::Acquire) {
+                    break;
+                }
+                if rebuild_attempts < MAX_STREAM_REBUILDS {
+                    monitor.needs_rebuild.store(true, Ordering::Release);
+                    continue;
+                }
+                loop_error = Some(anyhow::anyhow!("microphone stream ended unexpectedly"));
+                break;
             }
         }
     }
 
-    drop(stream);
-    for segment in segmenter.finish() {
-        transcribe_segment(config, events, &segment)?;
+    let fatal_aborted = monitor.fatal_stop.load(Ordering::Acquire);
+    drop(stream.take());
+    if !fatal_aborted && loop_error.is_none() && !stt_failed.load(Ordering::Acquire) {
+        for segment in segmenter.finish() {
+            if segments_tx.send(segment).is_err() {
+                break;
+            }
+        }
+    }
+    drop(segments_tx);
+    let _ = stt_handle.join();
+
+    if let Some(err) = stt_error.lock().unwrap_or_else(|e| e.into_inner()).take() {
+        return Err(err);
+    }
+    if let Some(err) = loop_error {
+        return Err(err);
     }
     Ok(())
 }
@@ -311,32 +525,44 @@ fn build_stream(
     channels: usize,
     samples_tx: SyncSender<Vec<f32>>,
     events: Arc<Mutex<VecDeque<VoiceEvent>>>,
+    monitor: Arc<StreamMonitorState>,
 ) -> anyhow::Result<Stream> {
-    let error_events = events.clone();
     let stream = match format {
         SampleFormat::I8 => {
-            build_input_stream::<i8>(device, config, channels, samples_tx, error_events)?
+            build_input_stream::<i8>(device, config, channels, samples_tx, events, monitor)?
         }
         SampleFormat::I16 => {
-            build_input_stream::<i16>(device, config, channels, samples_tx, error_events)?
+            build_input_stream::<i16>(device, config, channels, samples_tx, events, monitor)?
+        }
+        SampleFormat::I24 => {
+            build_input_stream::<I24>(device, config, channels, samples_tx, events, monitor)?
         }
         SampleFormat::I32 => {
-            build_input_stream::<i32>(device, config, channels, samples_tx, error_events)?
+            build_input_stream::<i32>(device, config, channels, samples_tx, events, monitor)?
+        }
+        SampleFormat::I64 => {
+            build_input_stream::<i64>(device, config, channels, samples_tx, events, monitor)?
         }
         SampleFormat::U8 => {
-            build_input_stream::<u8>(device, config, channels, samples_tx, error_events)?
+            build_input_stream::<u8>(device, config, channels, samples_tx, events, monitor)?
         }
         SampleFormat::U16 => {
-            build_input_stream::<u16>(device, config, channels, samples_tx, error_events)?
+            build_input_stream::<u16>(device, config, channels, samples_tx, events, monitor)?
+        }
+        SampleFormat::U24 => {
+            build_input_stream::<U24>(device, config, channels, samples_tx, events, monitor)?
         }
         SampleFormat::U32 => {
-            build_input_stream::<u32>(device, config, channels, samples_tx, error_events)?
+            build_input_stream::<u32>(device, config, channels, samples_tx, events, monitor)?
+        }
+        SampleFormat::U64 => {
+            build_input_stream::<u64>(device, config, channels, samples_tx, events, monitor)?
         }
         SampleFormat::F32 => {
-            build_input_stream::<f32>(device, config, channels, samples_tx, error_events)?
+            build_input_stream::<f32>(device, config, channels, samples_tx, events, monitor)?
         }
         SampleFormat::F64 => {
-            build_input_stream::<f64>(device, config, channels, samples_tx, error_events)?
+            build_input_stream::<f64>(device, config, channels, samples_tx, events, monitor)?
         }
         other => anyhow::bail!("unsupported microphone sample format: {other:?}"),
     };
@@ -349,23 +575,45 @@ fn build_input_stream<T>(
     channels: usize,
     samples_tx: SyncSender<Vec<f32>>,
     events: Arc<Mutex<VecDeque<VoiceEvent>>>,
+    monitor: Arc<StreamMonitorState>,
 ) -> anyhow::Result<Stream>
 where
     T: SizedSample + Sample,
     f32: FromSample<T>,
 {
-    let error_events = events.clone();
+    let error_events = events;
     Ok(device.build_input_stream(
         *config,
         move |data: &[T], _| {
             let mono = downmix(data, channels);
             let _ = samples_tx.try_send(mono);
         },
-        move |error| {
-            push_event(
-                &error_events,
-                VoiceEvent::Error(format!("microphone stream error: {error}")),
-            );
+        move |error| match classify_stream_callback_error(error.kind()) {
+            StreamCallbackDisposition::TransientContinue => {
+                if monitor.transient_notices.fetch_add(1, Ordering::Relaxed) == 0 {
+                    tracing::debug!(
+                        kind = ?error.kind(),
+                        error = %error,
+                        "Ignoring non-fatal microphone stream notice and continuing capture"
+                    );
+                }
+            }
+            StreamCallbackDisposition::RebuildStream => {
+                tracing::info!(
+                    error = %error,
+                    "Microphone stream invalidated; scheduling capture stream rebuild"
+                );
+                monitor.needs_rebuild.store(true, Ordering::Release);
+            }
+            StreamCallbackDisposition::FatalStop => {
+                monitor.fatal_stop.store(true, Ordering::Release);
+                if !monitor.fatal_emitted.swap(true, Ordering::AcqRel) {
+                    push_event(
+                        &error_events,
+                        VoiceEvent::Error(format_cpal_stream_error(&error)),
+                    );
+                }
+            }
         },
         None,
     )?)
@@ -686,6 +934,18 @@ pub fn detect_whisper_cli(configured: &Path) -> WhisperBinaryStatus {
     ] {
         candidates.push(PathBuf::from(fixed));
     }
+    if let Some(managed_dir) = cnx_runtime::default_managed_data_dir() {
+        for name in binary_name_candidates("whisper-cli") {
+            candidates.push(managed_dir.join("bin").join(&name));
+            candidates.push(managed_dir.join(&name));
+        }
+    }
+    if let Some(local_appdata) = std::env::var_os("LOCALAPPDATA").filter(|v| !v.is_empty()) {
+        let winget_links = PathBuf::from(local_appdata).join("Microsoft/WinGet/Links");
+        for name in binary_name_candidates("whisper-cli") {
+            candidates.push(winget_links.join(name));
+        }
+    }
     if let Some(home) = user_home_dir() {
         for name in binary_name_candidates("whisper-cli") {
             candidates.push(home.join(".codex-native/bin").join(name));
@@ -770,14 +1030,55 @@ pub fn localize_voice_error(raw: &str, chinese: bool) -> String {
     let lower = trimmed.to_ascii_lowercase();
     if lower.contains("no microphone input device") {
         return if chinese {
-            "未检测到可用的麦克风输入设备，请检查麦克风连接与系统隐私设置。".to_string()
+            "未检测到可用的麦克风输入设备，请检查麦克风连接与系统声音输入设置。".to_string()
         } else {
-            "No microphone input device is available. Check your microphone and system privacy settings."
+            "No microphone input device is available. Check your microphone connection and system sound input settings."
                 .to_string()
+        };
+    }
+    if lower.contains("buffer underrun or overrun") || lower.contains("kind=xrun") {
+        return if chinese {
+            "麦克风音频缓冲区出现瞬时抖动，请重新点击麦克风重试。".to_string()
+        } else {
+            "Microphone capture experienced a transient buffer glitch; click the microphone to retry."
+                .to_string()
+        };
+    }
+    if lower.contains("kind=devicebusy")
+        || lower.contains("temporarily busy")
+        || lower.contains("exclusive")
+        || lower.contains("device in use")
+    {
+        return if chinese {
+            format!(
+                "麦克风正被其他程序独占占用：请关闭占用麦克风的通话/录音软件，或在 Windows 声音设置中取消勾选“允许应用程序独占控制该设备”。原因：{trimmed}"
+            )
+        } else {
+            format!(
+                "The microphone is currently held in exclusive mode by another application. Close the competing app or disable exclusive control in Windows Sound settings. Reason: {trimmed}"
+            )
+        };
+    }
+    if lower.contains("kind=devicenotavailable")
+        || lower.contains("kind=streaminvalidated")
+        || lower.contains("stream invalidated")
+        || lower.contains("stream ended unexpectedly")
+        || lower.contains("may have been disconnected")
+    {
+        return if chinese {
+            format!(
+                "麦克风连接已中断或默认输入设备发生切换，请确认麦克风连接正常后重新开始录音。原因：{trimmed}"
+            )
+        } else {
+            format!(
+                "The microphone was disconnected or the default input device changed during capture. Reconnect the microphone and start recording again. Reason: {trimmed}"
+            )
         };
     }
     if lower.contains("could not open microphone input")
         || lower.contains("microphone permission")
+        || lower.contains("permission denied")
+        || lower.contains("access is denied")
         || lower.contains("microphone stream")
     {
         return if chinese {
@@ -1094,6 +1395,12 @@ fn discover_model_path() -> Option<PathBuf> {
             }
         }
     }
+    if let Some(managed_dir) = cnx_runtime::default_managed_data_dir() {
+        candidates.push(managed_dir.join("models/whisper/ggml-base-q5_1.bin"));
+        candidates.push(managed_dir.join("models/whisper/ggml-base.bin"));
+        candidates.push(managed_dir.join("models/ggml-base-q5_1.bin"));
+        candidates.push(managed_dir.join("models/ggml-base.bin"));
+    }
     if let Some(home) = home {
         candidates
             .push(home.join("Library/Application Support/Codex Native/models/ggml-base-q5_1.bin"));
@@ -1263,10 +1570,93 @@ mod tests {
     }
 
     #[test]
-    fn localize_voice_error_explains_microphone_permission_and_binary_failures() {
+    fn classify_stream_callback_error_ignores_xrun_route_and_realtime_notices() {
+        assert_eq!(
+            classify_stream_callback_error(ErrorKind::Xrun),
+            StreamCallbackDisposition::TransientContinue
+        );
+        assert_eq!(
+            classify_stream_callback_error(ErrorKind::DeviceChanged),
+            StreamCallbackDisposition::TransientContinue
+        );
+        assert_eq!(
+            classify_stream_callback_error(ErrorKind::RealtimeDenied),
+            StreamCallbackDisposition::TransientContinue
+        );
+        assert_eq!(
+            classify_stream_callback_error(ErrorKind::StreamInvalidated),
+            StreamCallbackDisposition::RebuildStream
+        );
+        assert_eq!(
+            classify_stream_callback_error(ErrorKind::PermissionDenied),
+            StreamCallbackDisposition::FatalStop
+        );
+        assert_eq!(
+            classify_stream_callback_error(ErrorKind::DeviceBusy),
+            StreamCallbackDisposition::FatalStop
+        );
+        assert_eq!(
+            classify_stream_callback_error(ErrorKind::DeviceNotAvailable),
+            StreamCallbackDisposition::FatalStop
+        );
+    }
+
+    #[test]
+    fn preferred_wasapi_buffer_configs_expand_ring_buffer_with_default_fallback() {
+        let sw_supported = SupportedStreamConfig::new(
+            2,
+            48_000,
+            SupportedBufferSize::Range { min: 480, max: 480 },
+            SampleFormat::F32,
+        );
+        assert_eq!(
+            preferred_wasapi_buffer_frames(48_000, sw_supported.buffer_size()),
+            12_000
+        );
+        let win_cfgs = preferred_input_stream_configs_for_platform(&sw_supported, true);
+        assert_eq!(win_cfgs[0].buffer_size, BufferSize::Fixed(12_000));
+        assert_eq!(win_cfgs.last().unwrap().buffer_size, BufferSize::Default);
+
+        let hw_offload = SupportedStreamConfig::new(
+            1,
+            16_000,
+            SupportedBufferSize::Range {
+                min: 320,
+                max: 2_048,
+            },
+            SampleFormat::I16,
+        );
+        assert_eq!(
+            preferred_wasapi_buffer_frames(16_000, hw_offload.buffer_size()),
+            2_048
+        );
+
+        let unix_cfgs = preferred_input_stream_configs_for_platform(&sw_supported, false);
+        assert_eq!(unix_cfgs.len(), 1);
+        assert_eq!(unix_cfgs[0].buffer_size, BufferSize::Default);
+    }
+
+    #[test]
+    fn localize_voice_error_explains_microphone_permission_busy_disconnect_and_binary_failures() {
         let zh_mic =
             localize_voice_error("could not open microphone input: device unavailable", true);
         assert!(zh_mic.contains("麦克风"));
+        let zh_busy = localize_voice_error(
+            "microphone stream error [kind=DeviceBusy]: The requested device is temporarily busy.",
+            true,
+        );
+        assert!(zh_busy.contains("独占占用"));
+        let zh_disc = localize_voice_error(
+            "microphone stream error [kind=DeviceNotAvailable]: The requested audio device is not available.",
+            true,
+        );
+        assert!(zh_disc.contains("连接已中断"));
+        let zh_xrun = localize_voice_error(
+            "microphone stream error: A buffer underrun or overrun occurred.",
+            true,
+        );
+        assert!(zh_xrun.contains("瞬时抖动"));
+        assert!(!zh_xrun.contains("隐私和安全性"));
         let en_mic = localize_voice_error("no microphone input device is available", false);
         assert!(en_mic.contains("microphone"));
         let zh_bin = localize_voice_error("could not run whisper-cli: not found", true);
