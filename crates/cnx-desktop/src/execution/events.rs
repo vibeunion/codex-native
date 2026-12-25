@@ -158,18 +158,35 @@ impl PiDesktopApp {
                         || m.tool_calls.as_ref().is_some_and(|tc| !tc.is_empty())
                 })
         });
+        let prev_msg_count = self.session_ref(session_id).map_or(0, |s| s.messages.len());
         let mut touches_review_or_terminal = false;
+        let mut immediate_session_checkpoint = false;
         for event in events {
             match &event {
+                AgentEvent::ToolCallStarted(_)
+                | AgentEvent::SteerInjected { .. }
+                | AgentEvent::LoopGuardTriggered(_)
+                | AgentEvent::BudgetLimitReached { .. }
+                | AgentEvent::Error(_) => {
+                    immediate_session_checkpoint = true;
+                }
                 AgentEvent::ToolCallFinished(_) => {
                     touches_review_or_terminal = true;
+                    immediate_session_checkpoint = true;
                 }
-                AgentEvent::Completed { .. } if turn_had_tools => {
-                    touches_review_or_terminal = true;
+                AgentEvent::Completed { .. } => {
+                    immediate_session_checkpoint = true;
+                    if turn_had_tools {
+                        touches_review_or_terminal = true;
+                    }
                 }
                 _ => {}
             }
             self.apply_agent_event_for_session_inner(session_id, event, cx);
+        }
+        let post_msg_count = self.session_ref(session_id).map_or(0, |s| s.messages.len());
+        if immediate_session_checkpoint || post_msg_count > prev_msg_count {
+            self.persist_session_deltas_only();
         }
         if transcript_only_delta {
             self.publish_remote_host_snapshot_throttled(std::time::Duration::from_millis(120));
@@ -183,7 +200,7 @@ impl PiDesktopApp {
             self.scroll_ui.transcript_list.scroll_to_end();
         }
         if transcript_only_delta {
-            self.schedule_save_throttled(std::time::Duration::from_millis(1500), cx);
+            self.schedule_save_throttled(std::time::Duration::from_millis(900), cx);
             self.notify_transcript(cx);
         } else if !touches_review_or_terminal && !self.settings_ui.show_settings {
             self.schedule_save(cx);
@@ -1273,6 +1290,31 @@ impl PiDesktopApp {
             }
         }
         self.persist_active_session();
+        cnx_app::crash_sentinel::update_active_context_in_root(
+            &desktop_state::state_root(),
+            Some(&self.workspace_dir),
+            Some(&self.session.id),
+            Some(&self.session.title),
+            self.any_session_executing(),
+            desktop_state::now(),
+        );
+        if let Some(ref err) = existing_error {
+            tracing::warn!(
+                session_id = %session_id,
+                was_stopped,
+                tokens = session_tokens,
+                error = %err,
+                "Conversation turn finished with error"
+            );
+        } else {
+            tracing::info!(
+                session_id = %session_id,
+                was_stopped,
+                verification = %verification_status,
+                tokens = session_tokens,
+                "Conversation turn finished"
+            );
+        }
         cx.emit(projects::ProjectEvent::RefreshTree);
         if !was_stopped
             && self

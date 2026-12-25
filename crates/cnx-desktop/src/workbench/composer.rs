@@ -161,9 +161,9 @@ impl PiDesktopApp {
         let model_label_width = shaped_text_width(
             window,
             &model_label,
-            self.ui_text(14.),
-            gpui::FontWeight::NORMAL,
-        );
+            self.ui_text(13.5),
+            gpui::FontWeight::MEDIUM,
+        ) + px(22.);
         let toolbar_fit = composer_toolbar::fit(
             toolbar_available,
             mode_label_width,

@@ -803,6 +803,7 @@ pub(crate) fn maybe_start(
                     .timer(Duration::from_millis(80))
                     .await;
                 if is_headless_requested() {
+                    crate::diagnostics::finalize_process_clean_shutdown();
                     std::process::exit(0);
                 }
                 cx.update(|cx| cx.quit());

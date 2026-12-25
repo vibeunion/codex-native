@@ -3647,10 +3647,15 @@ impl PiDesktopApp {
     pub(crate) fn enter_crash_safe_mode_action(&mut self, cx: &mut Context<Self>) {
         self.overlay_ui.crash_sentinel =
             cnx_app::crash_sentinel::enter_safe_mode_in_root(&desktop_state::state_root());
+        for (server_id, _, _, connected) in self.mcp_manager.server_summaries() {
+            if connected {
+                self.mcp_manager.disconnect_server(&server_id);
+            }
+        }
         self.status_message = self
             .tr(
-                "已进入安全恢复模式（已暂停重型外部 MCP 自启与非信任工作区钩子）",
-                "Safe Mode active (external MCP auto-start and untrusted hooks paused)",
+                "已进入安全恢复模式（仅本次运行暂停重型外部 MCP 服务与非信任工作区钩子，现有对话与文件不受影响）",
+                "Safe Mode active (external MCP servers and untrusted hooks paused for this run; chats and files unaffected)",
             )
             .into();
         self.notify_composer(cx);
@@ -3658,6 +3663,7 @@ impl PiDesktopApp {
     }
 
     pub(crate) fn dismiss_crash_safe_mode_banner_action(&mut self, cx: &mut Context<Self>) {
+        self.overlay_ui.crash_details_expanded = false;
         self.overlay_ui.crash_sentinel =
             cnx_app::crash_sentinel::acknowledge_safe_mode_recovery_in_root(
                 &desktop_state::state_root(),

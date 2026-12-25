@@ -1197,10 +1197,15 @@ pub(super) fn init_overlay_ui_state(
         local_env_run_input: new_input("Run 动作命令 (如 cargo run / pnpm dev)...", window, cx),
         local_env_test_input: new_input("Test 动作命令 (如 cargo test / pnpm test)...", window, cx),
         handoff_preflight_notice: None,
-        crash_sentinel: cnx_app::crash_sentinel::mark_startup_begin_in_root(
+        crash_sentinel: cnx_app::crash_sentinel::ensure_process_startup_marked_in_root(
             &desktop_state::state_root(),
             desktop_state::now(),
-        ),
+            std::process::id(),
+            env!("CARGO_PKG_VERSION"),
+            &cnx_app::crash_sentinel::UncleanExitHint::default(),
+        )
+        .0,
+        crash_details_expanded: false,
         last_design_audit: None,
         background_close_banner_visible: preferences.bg_automation_daemon_enabled
             && !preferences.background_close_notice_shown,

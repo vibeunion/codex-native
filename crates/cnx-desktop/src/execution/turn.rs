@@ -199,6 +199,31 @@ where
 }
 
 impl PiDesktopApp {
+    pub(super) fn record_turn_started_diagnostics(
+        &self,
+        session_id: &str,
+        needs_async_mentions: bool,
+    ) {
+        if let Some(target_ref) = self.session_ref(session_id) {
+            cnx_app::crash_sentinel::update_active_context_in_root(
+                &desktop_state::state_root(),
+                Some(&self.workspace_dir),
+                Some(&target_ref.id),
+                Some(&target_ref.title),
+                true,
+                desktop_state::now(),
+            );
+            tracing::info!(
+                session_id = %target_ref.id,
+                session_title = %target_ref.title,
+                workspace = %self.workspace_dir.display(),
+                model = %self.effective_model_id(),
+                needs_async_mentions,
+                "Conversation turn started"
+            );
+        }
+    }
+
     pub(super) fn start_agent_turn_for_session(
         &mut self,
         session_id: String,

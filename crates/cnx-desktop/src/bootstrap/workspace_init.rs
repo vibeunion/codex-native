@@ -139,9 +139,7 @@ impl PiDesktopApp {
         };
         let mut session_summaries = meta.session_summaries;
         for (id, s) in &saved.sessions {
-            session_summaries
-                .entry(id.clone())
-                .or_insert_with(|| desktop_state::SessionSummary::from_session(s));
+            session_summaries.insert(id.clone(), desktop_state::SessionSummary::from_session(s));
         }
         saved.skip_missed_automations(desktop_state::now());
         let mut preferences = saved.preferences.clone();
@@ -272,19 +270,34 @@ impl PiDesktopApp {
         mcp_manager.set_elicitation_sender(elicit_tx);
         mcp_manager.set_sampling_sender(sampling_tx);
         mcp_manager.set_change_sender(mcp_change_tx);
+        let overlay_ui =
+            state_init::init_overlay_ui_state(t, &preferences, &session.id, window, cx);
+        cnx_app::crash_sentinel::update_active_context_in_root(
+            &desktop_state::state_root(),
+            Some(&workspace_dir),
+            Some(&session.id),
+            Some(&session.title),
+            false,
+            desktop_state::now(),
+        );
         let runtime = crate::shared_desktop_runtime();
-        let enabled_mcp_servers: Vec<_> = preferences
-            .mcp_servers
-            .iter()
-            .filter(|s| s.enabled)
-            .cloned()
-            .collect();
-        for server in enabled_mcp_servers {
-            let mgr = mcp_manager.clone();
-            let cached = preferences.mcp_cached_tools.get(&server.id).cloned();
-            runtime.spawn(async move {
-                let _ = mgr.boot_server_smart(server, cached).await;
-            });
+        if !overlay_ui
+            .crash_sentinel
+            .should_skip_heavy_startup_integrations()
+        {
+            let enabled_mcp_servers: Vec<_> = preferences
+                .mcp_servers
+                .iter()
+                .filter(|s| s.enabled)
+                .cloned()
+                .collect();
+            for server in enabled_mcp_servers {
+                let mgr = mcp_manager.clone();
+                let cached = preferences.mcp_cached_tools.get(&server.id).cloned();
+                runtime.spawn(async move {
+                    let _ = mgr.boot_server_smart(server, cached).await;
+                });
+            }
         }
         cnx_runtime::set_browser_site_download_policies(
             preferences.browser_site_download_policies.clone(),
@@ -296,8 +309,6 @@ impl PiDesktopApp {
                 .map(PathBuf::from),
         );
         let live_skill_recorder = skill_capture::LiveSkillRecorder::new();
-        let overlay_ui =
-            state_init::init_overlay_ui_state(t, &preferences, &session.id, window, cx);
         let headless_test = crate::headless_platform::is_headless_requested();
         let native_tray = native_tray::NativeTrayController::new();
         if preferences.native_tray_enabled && !headless_test {
@@ -554,6 +565,7 @@ impl PiDesktopApp {
                 pending_failed_save: None,
                 storage_error,
                 save_task: None,
+                delta_save_task: None,
             },
             _subscriptions: Vec::new(),
             #[cfg(feature = "nsh-ui")]

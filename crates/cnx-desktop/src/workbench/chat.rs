@@ -126,8 +126,14 @@ impl PiDesktopApp {
                 .use_keyed_state("empty-conversation-scroll", cx, |_, _| ScrollHandle::new())
                 .read(cx)
                 .clone();
+            let leading_spacer_h = if window.viewport_size().height < px(780.) {
+                px(20.)
+            } else {
+                px(44.)
+            };
             return div()
                 .id("empty-conversation")
+                .v_flex()
                 .flex_1()
                 .min_w_0()
                 .min_h_0()
@@ -138,11 +144,13 @@ impl PiDesktopApp {
                 .child(
                     div()
                         .v_flex()
+                        .w_full()
                         .min_h_full()
+                        .pb(px(28.))
                         .items_center()
                         // native desktop's draft timeline uses a viewport-based leading spacer,
                         // then lets the trailing space absorb the remaining height.
-                        .child(div().w_full().h(px(48.)))
+                        .child(div().w_full().h(leading_spacer_h))
                         .child(
                             draft_greeting_frame(content_width, window.viewport_size().width)
                                 .child(

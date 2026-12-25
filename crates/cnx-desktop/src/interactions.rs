@@ -429,6 +429,9 @@ impl PiDesktopApp {
         }
     }
     pub fn schedule_save(&mut self, cx: &mut Context<Self>) {
+        if self.any_session_executing() {
+            self.schedule_save_throttled(Duration::from_millis(900), cx);
+        }
         self.persistence.save_task = Some(cx.spawn(async move |this, cx| {
             cx.background_executor()
                 .timer(Duration::from_millis(400))
@@ -445,16 +448,24 @@ impl PiDesktopApp {
     }
 
     pub fn schedule_save_throttled(&mut self, delay: Duration, cx: &mut Context<Self>) {
-        if self.persistence.save_task.is_some() {
+        if self.persistence.delta_save_task.is_some() {
             return;
         }
-        self.persistence.save_task = Some(cx.spawn(async move |this, cx| {
+        self.persistence.delta_save_task = Some(cx.spawn(async move |this, cx| {
             cx.background_executor().timer(delay).await;
             let _ = this.update(cx, |this, cx| {
-                this.persistence.save_task = None;
+                this.persistence.delta_save_task = None;
                 let prev_err = this.persistence.storage_error.clone();
-                if this.is_executing {
+                if this.any_session_executing() {
                     this.persist_session_deltas_only();
+                    cnx_app::crash_sentinel::update_active_context_in_root(
+                        &desktop_state::state_root(),
+                        Some(&this.workspace_dir),
+                        Some(&this.session.id),
+                        Some(&this.session.title),
+                        true,
+                        desktop_state::now(),
+                    );
                 } else {
                     this.persist_active_session();
                 }

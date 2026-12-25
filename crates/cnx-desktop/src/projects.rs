@@ -783,6 +783,7 @@ pub(super) struct DesktopShell {
     workspaces: HashMap<PathBuf, Entity<PiDesktopApp>>,
     workspace_lru: std::collections::VecDeque<PathBuf>,
     subscriptions: HashMap<PathBuf, Subscription>,
+    _shell_subscriptions: Vec<Subscription>,
     roots: Vec<PathBuf>,
     registry_store: desktop_state::ProjectRegistryStore,
     registry: desktop_state::ProjectRegistry,
@@ -889,11 +890,23 @@ impl DesktopShell {
             current_dir.clone(),
             cx.subscribe_in(&current, window, Self::on_project_event),
         );
+        let shell_subscriptions = vec![
+            cx.on_app_quit(|this, cx| {
+                this.flush_all_workspaces_sync(cx);
+                crate::diagnostics::finalize_process_clean_shutdown();
+                async {}
+            }),
+            cx.on_release(|this, cx| {
+                this.flush_all_workspaces_sync(cx);
+                crate::diagnostics::finalize_process_clean_shutdown();
+            }),
+        ];
         let mut shell = Self {
             current,
             workspaces,
             workspace_lru,
             subscriptions,
+            _shell_subscriptions: shell_subscriptions,
             roots,
             registry_store,
             registry,
@@ -903,6 +916,24 @@ impl DesktopShell {
         };
         shell.sync_current_project_metadata(cx);
         shell
+    }
+
+    fn flush_all_workspaces_sync(&mut self, cx: &mut App) {
+        let mut entities: Vec<Entity<PiDesktopApp>> = self.workspaces.values().cloned().collect();
+        if !entities.iter().any(|e| e == &self.current) {
+            entities.push(self.current.clone());
+        }
+        for entity in entities {
+            entity.update(cx, |app, cx| {
+                let val = app.input_state.read(cx).value().to_string();
+                if val.trim().is_empty() {
+                    app.draft_state.drafts.remove(&app.session.id);
+                } else {
+                    app.draft_state.drafts.insert(app.session.id.clone(), val);
+                }
+                app.persist_active_session_sync();
+            });
+        }
     }
 
     pub(crate) fn current_app(&self) -> Entity<PiDesktopApp> {
@@ -1275,6 +1306,22 @@ impl DesktopShell {
             self.workspace_lru.retain(|p| p != &evict);
         }
         self.current = next.clone();
+        {
+            let active = self.current.read(cx);
+            cnx_app::crash_sentinel::update_active_context_in_root(
+                &desktop_state::state_root(),
+                Some(&active.workspace_dir),
+                Some(&active.session.id),
+                Some(&active.session.title),
+                active.any_session_executing(),
+                desktop_state::now(),
+            );
+            tracing::info!(
+                workspace = %active.workspace_dir.display(),
+                session_id = %active.session.id,
+                "Activated workspace root"
+            );
+        }
         self.sync_current_project_metadata(cx);
         Some(next)
     }
