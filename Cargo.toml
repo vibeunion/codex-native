@@ -40,7 +40,7 @@ rustls-native-certs = "0.8.5"
 serde = { version = "1.0.230", features = ["derive"] }
 serde_json = "1.0.157"
 anyhow = "1.0.105"
-thiserror = "2.0.21"
+thiserror = "2.0.24"
 async-trait = "0.1.92"
 futures = "0.3.34"
 tracing = "0.1.45"
@@ -59,27 +59,27 @@ libc = "0.2.192"
 tempfile = "3.27.0"
 pbkdf2 = "0.13.0"
 flate2 = "1.1.11"
-zstd = { version = "0.14.5", default-features = false }
-xcap = "0.10.2"
+zstd = { version = "0.14.6", default-features = false }
+xcap = "0.11.0"
 image = { version = "0.25.10", default-features = false, features = ["png", "jpeg"] }
 rightkit-ocr = { version = "0.3.0", default-features = false, features = ["native"] }
 gpui-kit = { version = "1.1.0", default-features = false, features = ["gpui-fast", "component", "assets", "x11", "web-threads"] }
 gpui-fps = { version = "1.1.0", default-features = false, features = ["gpui-fast"] }
 gpui-fast-platform = { version = "0.1.24", default-features = false, features = ["windows-manifest-provided-by-host"] }
-nsh-core = "0.10.1"
-nsh-base = { version = "0.10.1", default-features = false, features = ["plot"] }
-nsh-bundler = { version = "0.10.1", default-features = false }
-nsh-engine = { version = "0.10.1", default-features = false, features = ["js-core"] }
-nsh-platform-gpui = { version = "0.10.1", default-features = false, features = ["js", "plot", "svg"] }
+nsh-core = "0.11.0"
+nsh-base = { version = "0.11.0", default-features = false, features = ["plot"] }
+nsh-bundler = { version = "0.11.0", default-features = false }
+nsh-engine = { version = "0.11.0", default-features = false, features = ["js-core"] }
+nsh-platform-gpui = { version = "0.11.0", default-features = false, features = ["js", "plot", "svg"] }
 accessibility-sys = "0.2.0"
 core-foundation-sys = "0.8.7"
 uiautomation = "0.26.0"
 encoding_rs = "0.8.44"
 brush-core = "0.6.0"
 brush-builtins = "0.3.0"
-uuid = { version = "1.29.3", features = ["v5"] }
+uuid = { version = "1.30.0", features = ["v5"] }
 zbus = { version = "6.8.0", default-features = false, features = ["tokio", "service"] }
-mimalloc = { version = "0.1", default-features = false }
+mimalloc = { version = "3.7.3", default-features = false }
 
 [profile.release]
 lto = "thin"
