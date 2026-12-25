@@ -393,7 +393,14 @@ impl ProcessLauncher for CnxProcessLauncher {
                 cmd.args(&request.args);
                 cmd
             };
-            cnx_protocol::process::hide_std_console_window(&mut std_cmd);
+            // CREATE_NO_WINDOW makes the loader fail with STATUS_DLL_INIT_FAILED
+            // (exit code truncated to 66) under the restricted Windows sandbox token.
+            let restricted_sandbox = request.env.iter().any(|(k, v)| {
+                k.eq_ignore_ascii_case("CODEX_SANDBOX") && v == "windows_restricted_process"
+            });
+            if !restricted_sandbox {
+                cnx_protocol::process::hide_std_console_window(&mut std_cmd);
+            }
             std_cmd
                 .current_dir(&request.working_dir)
                 .env_clear()
