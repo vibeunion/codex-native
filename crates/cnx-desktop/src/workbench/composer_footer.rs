@@ -495,18 +495,36 @@ impl PiDesktopApp {
         } else {
             eff_sandbox.mode.label_en()
         };
+        let engine_can_switch = settings::engine_switch_available();
+        let current_engine = self.session.engine;
+        let pi_engine_active =
+            engine_can_switch && current_engine == cnx_runtime::EngineKind::PiNative;
+        let engine_short_lbl = match current_engine {
+            cnx_runtime::EngineKind::CodexCompatible => self.tr("Codex 双擎", "Codex Dual"),
+            cnx_runtime::EngineKind::PiNative => self.tr("Pi 原生", "Pi Native"),
+        };
         let has_custom_options = plan_active
+            || pi_engine_active
             || self.preferences.reasoning_effort != cnx_runtime::ReasoningEffort::Default
             || tier_active
             || eff_sandbox.mode != cnx_runtime::SandboxMode::WorkspaceWrite
             || !eff_sandbox.allow_network
             || self.aux_ui.best_of_n > 1;
         let has_active_strip = plan_active
+            || pi_engine_active
             || tier_active
             || self.aux_ui.best_of_n > 1
             || self.aux_ui.audio_transcribing;
         let mut run_options_tip = if is_zh {
-            format!("运行选项 · 思考: {reasoning_label} · 通道: {tier_lbl} · 沙箱: {sb_label}")
+            if engine_can_switch {
+                format!("运行选项 · 引擎: {engine_short_lbl} · 思考: {reasoning_label} · 通道: {tier_lbl} · 沙箱: {sb_label}")
+            } else {
+                format!("运行选项 · 思考: {reasoning_label} · 通道: {tier_lbl} · 沙箱: {sb_label}")
+            }
+        } else if engine_can_switch {
+            format!(
+                "Run options · Engine: {engine_short_lbl} · Reasoning: {reasoning_label} · Tier: {tier_lbl} · Sandbox: {sb_label}"
+            )
         } else {
             format!(
                 "Run options · Reasoning: {reasoning_label} · Tier: {tier_lbl} · Sandbox: {sb_label}"
@@ -621,6 +639,37 @@ impl PiDesktopApp {
                                     .when(has_active_strip, |container| {
                                         container.child(
                                             composer_toolbar::options_row()
+                                                .when(pi_engine_active, |row| {
+                                                    row.child(
+                                                        composer_toolbar::option_button("composer-pi-engine-pill")
+                                                            .ghost()
+                                                            .border_color(rgba(c.dock_border_active))
+                                                            .bg(rgba(c.selected))
+                                                            .tooltip(self.tr(
+                                                                "当前为 Pi 自由模式（点击切回 Codex 双擎主备）",
+                                                                "Pi Native runtime active (click to switch back to Codex Dual-Engine)",
+                                                            ))
+                                                            .disabled(self.is_executing)
+                                                            .child(
+                                                                div()
+                                                                    .h_flex()
+                                                                    .items_center()
+                                                                    .gap(px(4.))
+                                                                    .whitespace_nowrap()
+                                                                    .text_size(self.ui_text(11.))
+                                                                    .font_medium()
+                                                                    .text_color(rgb(c.link))
+                                                                    .child(self.tr("Pi 原生 ×", "Pi Native ×")),
+                                                            )
+                                                            .on_click(cx.listener(|this, _, window, cx| {
+                                                                this.set_engine_mode(
+                                                                    cnx_runtime::EngineKind::CodexCompatible,
+                                                                    window,
+                                                                    cx,
+                                                                );
+                                                            })),
+                                                    )
+                                                })
                                                 .when(plan_active, |row| {
                                                     row.child(
                                                         composer_toolbar::option_button("composer-plan-mode")
@@ -1288,6 +1337,19 @@ impl PiDesktopApp {
                                                                                 "上下文透视",
                                                                                 "Context X-Ray",
                                                                             );
+                                                                            let engine_sub_lbl = format!(
+                                                                                "{}: {}",
+                                                                                self.tr("运行引擎", "Engine"),
+                                                                                engine_short_lbl
+                                                                            );
+                                                                            let codex_eng_lbl = self.tr(
+                                                                                "Codex 双擎主备（优先 App-Server，自动回退内置内核）",
+                                                                                "Codex Dual-Engine (Official App-Server + Built-in fallback)",
+                                                                            );
+                                                                            let pi_eng_lbl = self.tr(
+                                                                                "Pi 自由模式（纯内置原生内核）",
+                                                                                "Pi Native (100% Built-in Runtime)",
+                                                                            );
                                                                             move |menu, window, cx| {
                                                                                 let (supports_rsum, supports_fast_tier) = app
                                                                                     .upgrade()
@@ -1299,6 +1361,7 @@ impl PiDesktopApp {
                                                                                         )
                                                                                     })
                                                                                     .unwrap_or((false, false));
+                                                                                let engine_app = app.clone();
                                                                                 let plan_app = app.clone();
                                                                                 let effort_app = app.clone();
                                                                                 let rsum_app = app.clone();
@@ -1306,7 +1369,51 @@ impl PiDesktopApp {
                                                                                 let sandbox_app = app.clone();
                                                                                 let arena_app = app.clone();
                                                                                 let xray_app = app.clone();
-                                                                                menu.item(
+                                                                                menu.when(engine_can_switch, |menu| {
+                                                                                    menu.submenu(
+                                                                                        engine_sub_lbl.clone(),
+                                                                                        window,
+                                                                                        cx,
+                                                                                        move |sub, _, _| {
+                                                                                            let codex_app = engine_app.clone();
+                                                                                            let pi_app = engine_app.clone();
+                                                                                            sub.item(
+                                                                                                PopupMenuItem::new(codex_eng_lbl)
+                                                                                                    .checked(
+                                                                                                        current_engine
+                                                                                                            == cnx_runtime::EngineKind::CodexCompatible,
+                                                                                                    )
+                                                                                                    .on_click(move |_, window, cx| {
+                                                                                                        let _ = codex_app.update(cx, |this, cx| {
+                                                                                                            this.set_engine_mode(
+                                                                                                                cnx_runtime::EngineKind::CodexCompatible,
+                                                                                                                window,
+                                                                                                                cx,
+                                                                                                            );
+                                                                                                        });
+                                                                                                    }),
+                                                                                            )
+                                                                                            .item(
+                                                                                                PopupMenuItem::new(pi_eng_lbl)
+                                                                                                    .checked(
+                                                                                                        current_engine
+                                                                                                            == cnx_runtime::EngineKind::PiNative,
+                                                                                                    )
+                                                                                                    .on_click(move |_, window, cx| {
+                                                                                                        let _ = pi_app.update(cx, |this, cx| {
+                                                                                                            this.set_engine_mode(
+                                                                                                                cnx_runtime::EngineKind::PiNative,
+                                                                                                                window,
+                                                                                                                cx,
+                                                                                                            );
+                                                                                                        });
+                                                                                                    }),
+                                                                                            )
+                                                                                        },
+                                                                                    )
+                                                                                    .separator()
+                                                                                })
+                                                                                .item(
                                                                                     PopupMenuItem::new(plan_lbl)
                                                                                         .checked(plan_active)
                                                                                         .on_click(move |_, _, cx| {
@@ -1890,7 +1997,7 @@ impl PiDesktopApp {
                                                                                                         this.set_thread_only_model_override(&model, None, cx);
                                                                                                         return;
                                                                                                     }
-                                                                                                    this.session.model = None;
+                                                                                                    this.sync_active_session_to_global_model(None);
                                                                                                     this.model_identifier = model.clone();
                                                                                                     this.preferences.model = model.clone();
                                                                                                     this.apply_reasoning_effort_for_model(&model);

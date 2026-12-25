@@ -925,15 +925,152 @@ impl PiDesktopApp {
                 false,
                 c,
             ));
+        let runtime_engine_card = self.general_runtime_engine_card(c, cx);
         div()
             .v_flex()
             .gap(px(16.))
+            .when_some(runtime_engine_card, |col, engine_card| {
+                col.child(engine_card)
+            })
             .child(general_card)
             .child(personality_and_worktree_card)
             .child(security_card)
             .child(self.permissions_settings_card(c, cx))
             .child(overrides_card)
             .into_any_element()
+    }
+
+    fn general_runtime_engine_card(
+        &self,
+        c: &ThemeColors,
+        #[cfg_attr(not(feature = "codex-harness"), allow(unused_variables))] cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        if !engine_switch_available() {
+            return None;
+        }
+        #[cfg(feature = "codex-harness")]
+        let small_size = self.ui_text(12.);
+        #[cfg(feature = "codex-harness")]
+        let is_zh = self.language == Language::Chinese;
+
+        let panel = card(c).child(setting_row(
+            self.tr("运行引擎 (Codex / Pi)", "Agent engine (Codex / Pi)"),
+            self.tr(
+                "Codex 双擎主备模式优先连接官方 App-Server，未安装或使用第三方兼容模型时自动回退内置内核；Pi 自由模式全程使用纯内置原生内核。",
+                "Codex Dual-Engine prefers official App-Server with automatic built-in fallback for 3rd-party gateways; Pi Native runs 100% in-process.",
+            ),
+            SettingsSelect::new(
+                "settings-engine",
+                settings_select(
+                    Select::new(&self.settings_ui.settings_engine),
+                    self.ui_text(14.),
+                    c,
+                )
+                .w_full()
+                .focus_ring(false)
+                .accessibility_label(self.tr("运行引擎", "Agent engine")),
+                c,
+                self.preferences.reduced_motion,
+            )
+            .w(px(208.))
+            .into_any_element(),
+            false,
+            c,
+        ));
+
+        #[cfg(feature = "codex-harness")]
+        let panel = {
+            let status = &self.native_ui.codex_engine_status;
+            let installing = self.native_ui.codex_engine_installing;
+            let status_summary = status.summary_label(is_zh);
+            let path_hint = status
+                .binary_path
+                .as_ref()
+                .map(|p| format!(" · {}", p.display()))
+                .unwrap_or_default();
+            let is_managed = status.source == Some(cnx_runtime::CodexBinarySource::ManagedStore);
+            let is_bundled_harness =
+                status.source == Some(cnx_runtime::CodexBinarySource::BundledHarness);
+            panel
+                .child(div().h(px(1.)).bg(rgba(c.settings_border)))
+                .child(
+                    div()
+                        .px(px(16.))
+                        .py(px(12.))
+                        .h_flex()
+                        .flex_wrap()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(12.))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w(px(220.))
+                                .v_flex()
+                                .gap(px(4.))
+                                .child(
+                                    div()
+                                        .font_medium()
+                                        .child(self.tr("Codex 内核组件", "Codex Kernel Component")),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(small_size)
+                                        .text_color(rgba(c.muted_foreground))
+                                        .child(format!("{status_summary}{path_hint}")),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .h_flex()
+                                .flex_wrap()
+                                .items_center()
+                                .gap(px(8.))
+                                .child(
+                                    Button::new("general-codex-redetect")
+                                        .ghost()
+                                        .small()
+                                        .disabled(installing)
+                                        .child(self.tr("重新探测", "Re-detect"))
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.redetect_codex_engine_action(cx);
+                                        })),
+                                )
+                                .when(!is_bundled_harness, |row| {
+                                    row.child(
+                                        Button::new("general-codex-install")
+                                            .secondary()
+                                            .small()
+                                            .disabled(installing)
+                                            .child(if installing {
+                                                self.tr("下载安装中…", "Installing…")
+                                            } else if status.installed {
+                                                self.tr("更新托管内核", "Update Kernel")
+                                            } else {
+                                                self.tr("一键安装内核", "Install Kernel")
+                                            })
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.install_codex_engine_action(cx);
+                                            })),
+                                    )
+                                })
+                                .when(is_managed, |row| {
+                                    row.child(
+                                        Button::new("general-codex-uninstall")
+                                            .ghost()
+                                            .small()
+                                            .disabled(installing)
+                                            .child(self.tr("移除托管版", "Uninstall Managed"))
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.uninstall_codex_engine_action(cx);
+                                            })),
+                                    )
+                                }),
+                        ),
+                )
+        };
+
+        Some(panel.into_any_element())
     }
 
     pub(super) fn advanced_and_sync_settings(
@@ -1150,27 +1287,53 @@ impl PiDesktopApp {
                         .v_flex()
                         .gap(px(16.))
                         .when(engine_switch_available(), |col| {
+                            let active_engine = self.session.engine;
+                            let primary = cx.theme().primary;
                             col.child(card(c).child(setting_row(
                                 self.tr("运行引擎", "Agent engine"),
                                 self.tr(
                                     "双擎主备模式优先连接官方 codex app-server 子进程，未安装或切至第三方模型时自动回退内置 cnx-runtime；Pi 自由模式全程使用纯内置单进程内核。",
                                     "Dual-engine mode prefers official codex app-server and auto-falls back to built-in cnx-runtime when uninstalled or using 3rd-party models; Pi Native runs 100% in-process.",
                                 ),
-                                SettingsSelect::new(
-                                    "settings-engine",
-                                    settings_select(
-                                        Select::new(&self.settings_ui.settings_engine),
-                                        self.ui_text(14.),
-                                        c,
+                                div()
+                                    .h_flex()
+                                    .flex_wrap()
+                                    .gap(px(6.))
+                                    .child(
+                                        chip_button(
+                                            "adv-engine-codex",
+                                            active_engine == cnx_runtime::EngineKind::CodexCompatible,
+                                            self.tr("Codex 双擎主备", "Codex Dual-Engine"),
+                                            small_size,
+                                            primary,
+                                            c,
+                                        )
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            this.set_engine_mode(
+                                                cnx_runtime::EngineKind::CodexCompatible,
+                                                window,
+                                                cx,
+                                            );
+                                        })),
                                     )
-                                    .w_full()
-                                    .focus_ring(false)
-                                    .accessibility_label(self.tr("运行引擎", "Agent engine")),
-                                    c,
-                                    self.preferences.reduced_motion,
-                                )
-                                .w(px(208.))
-                                .into_any_element(),
+                                    .child(
+                                        chip_button(
+                                            "adv-engine-pi",
+                                            active_engine == cnx_runtime::EngineKind::PiNative,
+                                            self.tr("Pi 自由模式（纯内置内核）", "Pi Native"),
+                                            small_size,
+                                            primary,
+                                            c,
+                                        )
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            this.set_engine_mode(
+                                                cnx_runtime::EngineKind::PiNative,
+                                                window,
+                                                cx,
+                                            );
+                                        })),
+                                    )
+                                    .into_any_element(),
                                 false,
                                 c,
                             )))

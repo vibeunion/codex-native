@@ -4,16 +4,15 @@ compile_error!("Enable at least one runtime feature: codex-harness or cnx-native
 pub use cnx_protocol::ThemePreference;
 
 pub const DEFAULT_MODELS: &[(&str, &str)] = &[
-    ("SenseNova 6.8 Flash Lite", "sensenova-6.8-flash-lite"),
+    ("GPT-5.4 Codex", "gpt-5.4"),
+    ("DeepSeek V4.1 Flash", "deepseek-v4.1-flash"),
+    ("DeepSeek V4 Flash", "deepseek-v4-flash"),
+    ("GLM 5.2", "glm-5.2"),
+    ("Kimi K3", "kimi-k3"),
+    ("Claude 3.7 Sonnet", "claude-3-7-sonnet-20250219"),
     ("GPT-6.3 Astra", "gpt-6.3-astra"),
     ("GPT-6.1 Sol", "gpt-6.1-sol"),
     ("GPT-6.1 Terra", "gpt-6.1-terra"),
-    ("GPT-5.4 Codex", "gpt-5.4"),
-    ("GLM 5.2", "glm-5.2"),
-    ("Kimi K3", "kimi-k3"),
-    ("DeepSeek V4 Flash", "deepseek-v4-flash"),
-    ("DeepSeek V4.1 Flash", "deepseek-v4.1-flash"),
-    ("Claude 3.7 Sonnet", "claude-3-7-sonnet-20250219"),
     ("GPT-4o", "gpt-4o"),
 ];
 

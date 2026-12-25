@@ -757,6 +757,15 @@ impl PiDesktopApp {
         }
     }
 
+    pub(crate) fn sync_active_session_to_global_model(&mut self, active_key: Option<String>) {
+        self.session.model = None;
+        self.session.model_provider = active_key.clone();
+        if let Some(hist) = self.session_history.get_mut(&self.session.id) {
+            hist.model = None;
+            hist.model_provider = active_key;
+        }
+    }
+
     pub(crate) fn select_managed_model(
         &mut self,
         key: &str,
@@ -771,6 +780,7 @@ impl PiDesktopApp {
             .provider_registry
             .set_active_model_by_key(key)
         {
+            self.sync_active_session_to_global_model(Some(key.to_string()));
             self.save_provider_registry();
             self.sync_active_target_to_fields(window, cx);
             let effective = self.effective_model_id();
@@ -790,15 +800,16 @@ impl PiDesktopApp {
         if self.is_executing {
             return;
         }
-        if self
+        if let Some(activated_key) = self
             .provider_ui
             .provider_registry
             .ensure_and_activate_catalog_model(slug, display_name)
-            .is_some()
         {
+            self.sync_active_session_to_global_model(Some(activated_key));
             self.save_provider_registry();
             self.sync_active_target_to_fields(window, cx);
         } else {
+            self.sync_active_session_to_global_model(None);
             self.model_identifier = slug.to_string();
             self.preferences.model = slug.to_string();
             self.settings_ui.settings_saved = false;

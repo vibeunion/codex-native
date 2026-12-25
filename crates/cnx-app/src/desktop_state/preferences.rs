@@ -843,7 +843,10 @@ impl Default for Preferences {
         Self {
             api_base: None,
             allow_environment_credentials: true,
-            model: crate::DEFAULT_MODELS[0].1.into(),
+            model: cnx_protocol::AppIdentity::default_provider_model()
+                .map(|m| m.trim().to_string())
+                .filter(|m| !m.is_empty())
+                .unwrap_or_else(|| crate::DEFAULT_MODELS[0].1.into()),
             language: Language::Chinese,
             theme: ThemePreference::default(),
             reduced_motion: false,
@@ -1370,6 +1373,18 @@ mod tests {
         let decoded: Preferences = serde_json::from_str(&encoded).unwrap();
         assert_eq!(decoded.model_routing.review_model, "review-specialist-v1");
         assert!(decoded.review_delivery_detached);
+    }
+
+    #[test]
+    fn default_preferences_do_not_seed_sensenova_placeholder_model() {
+        assert!(
+            !crate::DEFAULT_MODELS
+                .iter()
+                .any(|(_, id)| id.starts_with("sensenova")),
+            "DEFAULT_MODELS must remain vendor-neutral without SenseNova placeholders"
+        );
+        let prefs = Preferences::default();
+        assert!(!prefs.model.starts_with("sensenova"));
     }
 
     #[test]

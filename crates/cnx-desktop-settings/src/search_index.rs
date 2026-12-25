@@ -54,6 +54,21 @@ pub const SETTINGS_SEARCH_CATALOG: &[SettingsSearchEntry] = &[
         keywords: "language locale zh en english chinese 语言 中文 英文 双语",
     },
     SettingsSearchEntry {
+        id: "agent-engine-mode",
+        nav_section: SettingsSection::General,
+        target_section: SettingsSection::General,
+        extensions_tab: None,
+        usage_tab: None,
+        expand_card_id: None,
+        breadcrumb_zh: "常规 · 运行引擎",
+        breadcrumb_en: "General · Runtime Engine",
+        title_zh: "运行引擎切换（Codex 双擎主备 / Pi 原生内核）",
+        title_en: "Agent Runtime Engine (Codex Dual-Engine / Pi Native)",
+        desc_zh: "一键切换官方 Codex App-Server 双擎主备模式与纯内置 Pi 原生自由模式，查看或管理 Codex 内核组件状态。",
+        desc_en: "Switch between Codex Dual-Engine (official app-server + built-in fallback) and 100% in-process Pi Native runtime.",
+        keywords: "engine codex pi native runtime app-server dual kernel harness 运行引擎 内核 切换 双擎 原生 自由模式",
+    },
+    SettingsSearchEntry {
         id: "ui-font-size",
         nav_section: SettingsSection::Appearance,
         target_section: SettingsSection::Appearance,
@@ -457,6 +472,15 @@ mod tests {
 
     #[test]
     fn bilingual_multi_term_settings_search_finds_exact_destinations() {
+        let engine_zh = filter_settings_search("运行引擎");
+        assert!(engine_zh.iter().any(|e| {
+            e.id == "agent-engine-mode" && e.target_section == SettingsSection::General
+        }));
+        let engine_en = filter_settings_search("codex pi");
+        assert!(engine_en.iter().any(|e| {
+            e.id == "agent-engine-mode" && e.target_section == SettingsSection::General
+        }));
+
         let term_font = filter_settings_search("terminal font");
         assert!(term_font.iter().any(|e| e.id == "terminal-font-size"));
 

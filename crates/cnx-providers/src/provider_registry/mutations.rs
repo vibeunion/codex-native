@@ -346,6 +346,54 @@ impl ProviderRegistry {
         removed
     }
 
+    /// Removes stale SenseNova placeholder models (`sensenova-*`) that were seeded into
+    /// non-SenseNova channels by legacy migrations, while preserving genuine SenseNova channels
+    /// and explicit user-added models on non-Legacy channels.
+    pub fn prune_foreign_sensenova_models(&mut self) -> usize {
+        let channel_meta: HashMap<&str, (bool, ChannelSource)> = self
+            .channels
+            .iter()
+            .map(|c| {
+                (
+                    c.id.as_str(),
+                    (
+                        c.base_url.to_ascii_lowercase().contains("sensenova"),
+                        c.source,
+                    ),
+                )
+            })
+            .collect();
+        let before = self.models.len();
+        self.models.retain(|m| {
+            let ModelSource::Channel { channel_id } = &m.source else {
+                return true;
+            };
+            let Some(&(is_sensenova_channel, source_kind)) = channel_meta.get(channel_id.as_str())
+            else {
+                return true;
+            };
+            if is_sensenova_channel {
+                return true;
+            }
+            let lower_id = m.model_id.trim().to_ascii_lowercase();
+            if !lower_id.starts_with("sensenova") {
+                return true;
+            }
+            if m.origin == ModelOrigin::Builtin {
+                return false;
+            }
+            if source_kind == ChannelSource::Legacy && lower_id == "sensenova-6.8-flash-lite" {
+                return false;
+            }
+            true
+        });
+        let removed = before.saturating_sub(self.models.len());
+        if removed > 0 {
+            self.ensure_active_model_valid();
+        }
+        removed
+    }
+
     pub fn prune_unconfigured_legacy_default_channel(
         &mut self,
         channel_keys: &HashMap<String, StoredApiKey>,

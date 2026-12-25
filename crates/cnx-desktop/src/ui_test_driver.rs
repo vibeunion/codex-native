@@ -1549,7 +1549,7 @@ fn dispatch_foreground_rpc(
                 let ch_name = params
                     .get("channel_name")
                     .and_then(Value::as_str)
-                    .unwrap_or("SenseNova")
+                    .unwrap_or("Custom Gateway")
                     .trim()
                     .to_string();
                 let raw_base = params

@@ -275,8 +275,15 @@ impl ProviderRegistry {
                     .map(normalize_base_url)
                     .filter(|s| !s.is_empty())
             })
-            .unwrap_or_else(|| "https://token.sensenova.cn/v1".into());
-        let channel_name = if norm_base.contains("sensenova") {
+            .unwrap_or_else(|| {
+                if trimmed_model.to_ascii_lowercase().starts_with("sensenova") {
+                    "https://token.sensenova.cn/v1".into()
+                } else {
+                    "https://api.openai.com/v1".into()
+                }
+            });
+        let is_sensenova_base = norm_base.to_ascii_lowercase().contains("sensenova");
+        let channel_name = if is_sensenova_base {
             "SenseNova"
         } else if norm_base.contains("deepseek") {
             "DeepSeek"
@@ -307,6 +314,9 @@ impl ProviderRegistry {
             channel_id: channel_id.clone(),
         };
         for (name, id) in builtin_models {
+            if !is_sensenova_base && id.trim().to_ascii_lowercase().starts_with("sensenova") {
+                continue;
+            }
             let key = model_key_for(&channel_source, id);
             self.models.push(ManagedModel::new(
                 key,
@@ -317,7 +327,9 @@ impl ProviderRegistry {
                 ModelOrigin::Builtin,
             ));
         }
-        if !trimmed_model.is_empty() {
+        let skip_foreign_sensenova_model =
+            !is_sensenova_base && trimmed_model.to_ascii_lowercase().starts_with("sensenova");
+        if !trimmed_model.is_empty() && !skip_foreign_sensenova_model {
             if let Some(provider) = legacy_auth_provider.filter(|p| p.supplies_model_credential()) {
                 let pool_source = ModelSource::ProviderPool { provider };
                 if let Some(existing) = self

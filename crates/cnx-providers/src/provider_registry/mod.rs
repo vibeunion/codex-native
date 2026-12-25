@@ -1122,6 +1122,93 @@ mod tests {
     }
 
     #[test]
+    fn migrate_from_legacy_env_key_defaults_to_openai_and_skips_foreign_sensenova_models() {
+        let temp = tempfile::tempdir().unwrap();
+        let creds = CredentialStore::new(temp.path().join("credentials.json"));
+        let mut reg = ProviderRegistry::default();
+
+        reg.migrate_from_legacy(
+            None,
+            "gpt-5.4",
+            None,
+            true,
+            &creds,
+            &[
+                ("SenseNova 6.8 Flash Lite", "sensenova-6.8-flash-lite"),
+                ("GPT-5.4 Codex", "gpt-5.4"),
+            ],
+        );
+
+        assert_eq!(reg.channels.len(), 1);
+        assert_eq!(reg.channels[0].name, "OpenAI");
+        assert_eq!(reg.channels[0].base_url, "https://api.openai.com/v1");
+        assert!(
+            !reg.models
+                .iter()
+                .any(|m| m.model_id.starts_with("sensenova")),
+            "non-SenseNova channel must not inherit sensenova builtin placeholders"
+        );
+        assert_eq!(reg.active_model().unwrap().model_id, "gpt-5.4");
+    }
+
+    #[test]
+    fn prune_foreign_sensenova_models_heals_polluted_non_sensenova_gateways() {
+        let mut reg = ProviderRegistry::default();
+        let oem_id = reg.add_channel(
+            ChannelProfile {
+                id: "ch-oem".into(),
+                name: "西谷模型网关".into(),
+                base_url: "https://api.deepseek.com/v1".into(),
+                wire_api: WireApi::ChatCompletions,
+                enabled: true,
+                source: ChannelSource::Legacy,
+                created_at: 1,
+            },
+            &[
+                ("SenseNova 6.8 Flash Lite", "sensenova-6.8-flash-lite"),
+                ("DeepSeek V4.1 Flash", "deepseek-v4.1-flash"),
+            ],
+        );
+        let sn_id = reg.add_channel(
+            ChannelProfile {
+                id: "ch-sn".into(),
+                name: "SenseNova".into(),
+                base_url: "https://token.sensenova.cn/v1".into(),
+                wire_api: WireApi::ChatCompletions,
+                enabled: true,
+                source: ChannelSource::Preset,
+                created_at: 2,
+            },
+            &[("SenseNova 6.8 Flash Lite", "sensenova-6.8-flash-lite")],
+        );
+        let polluted_key = model_key_for(
+            &ModelSource::Channel {
+                channel_id: oem_id.clone(),
+            },
+            "sensenova-6.8-flash-lite",
+        );
+        reg.active_model_key = Some(polluted_key);
+
+        let removed = reg.prune_foreign_sensenova_models();
+        assert_eq!(removed, 1);
+        assert!(!reg.models.iter().any(|m| {
+            m.source
+                == ModelSource::Channel {
+                    channel_id: oem_id.clone(),
+                }
+                && m.model_id.starts_with("sensenova")
+        }));
+        assert!(reg.models.iter().any(|m| {
+            m.source
+                == ModelSource::Channel {
+                    channel_id: sn_id.clone(),
+                }
+                && m.model_id == "sensenova-6.8-flash-lite"
+        }));
+        assert_eq!(reg.active_model().unwrap().model_id, "deepseek-v4.1-flash");
+    }
+
+    #[test]
     fn prune_unconfigured_legacy_default_channel_removes_auto_seeded_sensenova_only() {
         let temp = tempfile::tempdir().unwrap();
         let creds = CredentialStore::new(temp.path().join("credentials.json"));

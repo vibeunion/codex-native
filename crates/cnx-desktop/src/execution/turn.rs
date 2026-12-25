@@ -79,6 +79,57 @@ pub(crate) fn resolve_effective_policy_profile(
     preferences_profile
 }
 
+pub(crate) fn resolve_session_turn_target(
+    registry: &cnx_runtime::provider_registry::ProviderRegistry,
+    creds: &CredentialStore,
+    env_fallback: Option<&cnx_runtime::auth::StoredApiKey>,
+    session_sticky_provider: Option<&str>,
+    session_model_override: Option<&str>,
+    project_model_override: Option<&str>,
+    preferred_model: &str,
+) -> Option<cnx_runtime::provider_registry::ResolvedModelTarget> {
+    let clean_session_override = session_model_override
+        .map(str::trim)
+        .filter(|m| !m.is_empty());
+    let clean_project_override = project_model_override
+        .map(str::trim)
+        .filter(|m| !m.is_empty());
+
+    // 1. Explicit per-thread model override (`/model try <id>` or thread-only model picker):
+    // use sticky provider source prefix only to disambiguate which channel serves this override.
+    if let Some(m_override) = clean_session_override {
+        if let Some(sticky_key) = session_sticky_provider
+            .map(str::trim)
+            .filter(|p| !p.is_empty())
+        {
+            let sticky_query = if m_override.contains("::") {
+                m_override.to_string()
+            } else if let Some((chan, _)) = sticky_key.split_once("::") {
+                format!("{chan}::{m_override}")
+            } else {
+                format!("{sticky_key}::{m_override}")
+            };
+            if let Some(resolved) = registry.resolve_target(&sticky_query, creds, env_fallback) {
+                return Some(resolved);
+            }
+        }
+        return registry.resolve_target(m_override, creds, env_fallback);
+    }
+
+    // 2. Explicit per-project model override:
+    if let Some(p_override) = clean_project_override {
+        return registry.resolve_target(p_override, creds, env_fallback);
+    }
+
+    // 3. Global active model (shown in the composer bottom bar pill):
+    // must always take precedence over any prior turn's `session.model_provider` key so switching
+    // the model picker immediately takes effect on the current conversation's next turn / retry.
+    registry
+        .active_model()
+        .and_then(|active| registry.resolve_target(&active.key, creds, env_fallback))
+        .or_else(|| registry.resolve_target(preferred_model, creds, env_fallback))
+}
+
 enum TurnLoopAction {
     Batch(Vec<AgentEvent>),
     Checkpoint(Vec<AgentEvent>, cnx_runtime::agent::ToolCheckpoint),
@@ -257,60 +308,23 @@ impl PiDesktopApp {
         let preferred_model = session_model_override
             .clone()
             .unwrap_or_else(|| self.effective_model_id());
-        let target = if let Some(ref sticky_key) = session_sticky_provider {
-            let sticky_query = if let Some(ref m_override) = session_model_override {
-                if m_override.contains("::") {
-                    m_override.clone()
-                } else if let Some((chan, _)) = sticky_key.split_once("::") {
-                    format!("{chan}::{m_override}")
-                } else {
-                    format!("{sticky_key}::{m_override}")
-                }
-            } else {
-                sticky_key.clone()
-            };
-            self.provider_ui
-                .provider_registry
-                .resolve_target(&sticky_query, &creds, env_fallback)
-                .or_else(|| {
-                    self.provider_ui.provider_registry.resolve_target(
-                        &preferred_model,
-                        &creds,
-                        env_fallback,
-                    )
-                })
-        } else if session_model_override.is_some() || self.project_overrides.model.is_some() {
-            self.provider_ui.provider_registry.resolve_target(
-                &preferred_model,
-                &creds,
-                env_fallback,
-            )
-        } else {
-            self.provider_ui
-                .provider_registry
-                .active_model()
-                .and_then(|active| {
-                    self.provider_ui.provider_registry.resolve_target(
-                        &active.key,
-                        &creds,
-                        env_fallback,
-                    )
-                })
-                .or_else(|| {
-                    self.provider_ui.provider_registry.resolve_target(
-                        &preferred_model,
-                        &creds,
-                        env_fallback,
-                    )
-                })
-        };
+        let target = resolve_session_turn_target(
+            &self.provider_ui.provider_registry,
+            &creds,
+            env_fallback,
+            session_sticky_provider.as_deref(),
+            session_model_override.as_deref(),
+            self.project_overrides.model.as_deref(),
+            &preferred_model,
+        );
 
         let (mut model, extra_headers, active_account_id, fallback_accounts) = match target {
             Some(resolved) => {
-                if session_sticky_provider.is_none() {
+                if session_model_override.is_none() || session_sticky_provider.is_none() {
                     if self.session.id == session_id {
                         self.session.model_provider = Some(resolved.model_key.clone());
-                    } else if let Some(hist) = self.session_history.get_mut(&session_id) {
+                    }
+                    if let Some(hist) = self.session_history.get_mut(&session_id) {
                         hist.model_provider = Some(resolved.model_key.clone());
                     }
                 }
@@ -1352,6 +1366,77 @@ impl PiDesktopApp {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[std::prelude::v1::test]
+    fn resolve_session_turn_target_follows_global_active_model_over_stale_sticky_provider() {
+        let temp = tempfile::tempdir().unwrap();
+        let creds = CredentialStore::new(temp.path().join("credentials.json"));
+        let mut reg = cnx_runtime::provider_registry::ProviderRegistry::default();
+        let ch_id = reg.add_channel(
+            cnx_runtime::provider_registry::ChannelProfile {
+                id: "ch-oem".into(),
+                name: "西谷模型网关".into(),
+                base_url: "https://api.deepseek.com/v1".into(),
+                wire_api: cnx_runtime::provider_registry::WireApi::ChatCompletions,
+                enabled: true,
+                source: cnx_runtime::provider_registry::ChannelSource::Legacy,
+                created_at: 1,
+            },
+            &[
+                ("SenseNova 6.8 Flash Lite", "sensenova-6.8-flash-lite"),
+                ("DeepSeek V4.1 Flash", "deepseek-v4.1-flash"),
+            ],
+        );
+        let deepseek_key = cnx_runtime::provider_registry::model_key_for(
+            &cnx_runtime::provider_registry::ModelSource::Channel {
+                channel_id: ch_id.clone(),
+            },
+            "deepseek-v4.1-flash",
+        );
+        assert!(reg.set_active_model_by_key(&deepseek_key));
+
+        // Even if the session previously recorded `chan:ch-oem::sensenova-6.8-flash-lite` in
+        // `session.model_provider`, switching the global active model (with `session.model == None`)
+        // must immediately resolve to `deepseek-v4.1-flash`.
+        let resolved = resolve_session_turn_target(
+            &reg,
+            &creds,
+            None,
+            Some(&format!("ch:{ch_id}::sensenova-6.8-flash-lite")),
+            None,
+            None,
+            "deepseek-v4.1-flash",
+        )
+        .expect("resolved active target");
+        assert_eq!(resolved.model_id, "deepseek-v4.1-flash");
+        assert_eq!(resolved.model_key, deepseek_key);
+
+        // When an explicit thread override (`session.model = Some(...)`) IS set, sticky channel
+        // disambiguation still works cleanly.
+        let ch2_id = reg.add_channel(
+            cnx_runtime::provider_registry::ChannelProfile {
+                id: "ch-alt".into(),
+                name: "Alt Gateway".into(),
+                base_url: "https://api.openai.com/v1".into(),
+                wire_api: cnx_runtime::provider_registry::WireApi::ChatCompletions,
+                enabled: true,
+                source: cnx_runtime::provider_registry::ChannelSource::Manual,
+                created_at: 2,
+            },
+            &[("DeepSeek V4.1 Flash", "deepseek-v4.1-flash")],
+        );
+        let alt_resolved = resolve_session_turn_target(
+            &reg,
+            &creds,
+            None,
+            Some(&format!("ch:{ch2_id}::deepseek-v4.1-flash")),
+            Some("deepseek-v4.1-flash"),
+            None,
+            "deepseek-v4.1-flash",
+        )
+        .expect("resolved thread override on sticky channel");
+        assert_eq!(alt_resolved.base_url, "https://api.openai.com/v1");
+    }
 
     #[tokio::test]
     async fn turn_event_loop_exits_when_worker_channels_close_after_non_delta_event() {

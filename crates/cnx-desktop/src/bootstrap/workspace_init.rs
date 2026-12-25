@@ -211,6 +211,18 @@ impl PiDesktopApp {
             .map(PathBuf::from)
             .collect();
         let mut session_history = saved.sessions;
+        let has_sensenova_channel = provider_registry
+            .channels
+            .iter()
+            .any(|c| c.base_url.to_ascii_lowercase().contains("sensenova"));
+        let active_key_for_heal = provider_registry.active_model().map(|m| m.key.clone());
+        for existing_sess in session_history.values_mut() {
+            provider_init::sanitize_foreign_sensenova_session_fields(
+                existing_sess,
+                has_sensenova_channel,
+                active_key_for_heal.as_deref(),
+            );
+        }
         let mut session = projects::project_session(
             &session_history,
             &saved.active_id,

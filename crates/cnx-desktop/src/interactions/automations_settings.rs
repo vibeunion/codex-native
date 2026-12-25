@@ -666,6 +666,43 @@ impl PiDesktopApp {
         }
     }
 
+    pub fn set_engine_mode(
+        &mut self,
+        engine: cnx_runtime::EngineKind,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !settings::engine_switch_available() {
+            return;
+        }
+        let token = match engine {
+            cnx_runtime::EngineKind::PiNative => SharedString::from("Pi native"),
+            cnx_runtime::EngineKind::CodexCompatible => SharedString::from("Codex"),
+        };
+        self.change_engine(&token, cx);
+        let idx = settings::engine_index(self.session.engine);
+        self.settings_ui.settings_engine.update(cx, |state, cx| {
+            state.set_selected_index(Some(IndexPath::new(idx)), window, cx);
+        });
+        if self.settings_ui.settings_error.is_empty() {
+            self.status_message = match self.session.engine {
+                cnx_runtime::EngineKind::PiNative => self
+                    .tr(
+                        "运行引擎已切换为：Pi 自由模式（纯内置原生内核）",
+                        "Switched runtime engine: Pi Native (built-in runtime)",
+                    )
+                    .into(),
+                cnx_runtime::EngineKind::CodexCompatible => self
+                    .tr(
+                        "运行引擎已切换为：Codex 双擎主备（优先 App-Server，自动回退内置内核）",
+                        "Switched runtime engine: Codex Dual-Engine",
+                    )
+                    .into(),
+            };
+        }
+        cx.notify();
+    }
+
     pub fn change_engine(&mut self, value: &SharedString, cx: &mut Context<Self>) {
         if !settings::engine_switch_available() {
             return;

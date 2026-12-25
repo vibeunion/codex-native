@@ -828,7 +828,7 @@ impl PiDesktopApp {
                                     })
                                     .map(|(_, id)| (*id).to_string())
                                     .unwrap_or_else(|| query.to_string());
-                                self.session.model = None;
+                                self.sync_active_session_to_global_model(None);
                                 self.model_identifier = matched_id.clone();
                                 self.preferences.model = matched_id.clone();
                                 self.apply_reasoning_effort_for_model(&matched_id);

@@ -1311,7 +1311,12 @@ impl PiDesktopApp {
     }
 
     pub(crate) fn clear_thread_only_model_override(&mut self, cx: &mut Context<Self>) {
-        self.session.model = None;
+        let active_key = self
+            .provider_ui
+            .provider_registry
+            .active_model()
+            .map(|m| m.key.clone());
+        self.sync_active_session_to_global_model(active_key);
         self.persist_active_session();
         self.status_message = if self.language == Language::Chinese {
             format!(
@@ -3276,11 +3281,19 @@ impl PiDesktopApp {
             .map(|m| m.key.clone())
             .collect();
         if enabled.len() >= 2 {
-            let cur_pos = enabled
-                .iter()
-                .position(|k| {
-                    k == &self.model_identifier
-                        || k.ends_with(&format!(":{}", self.model_identifier))
+            let active_key = self
+                .provider_ui
+                .provider_registry
+                .active_model()
+                .map(|m| m.key.clone());
+            let cur_pos = active_key
+                .as_deref()
+                .and_then(|ak| enabled.iter().position(|k| k == ak))
+                .or_else(|| {
+                    enabled.iter().position(|k| {
+                        k == &self.model_identifier
+                            || k.ends_with(&format!(":{}", self.model_identifier))
+                    })
                 })
                 .unwrap_or(0);
             let next_key = enabled[(cur_pos + 1) % enabled.len()].clone();
@@ -3291,6 +3304,7 @@ impl PiDesktopApp {
                 .position(|(_, id)| *id == self.model_identifier)
                 .unwrap_or(0);
             let (_, next_id) = crate::MODELS[(cur_pos + 1) % crate::MODELS.len()];
+            self.sync_active_session_to_global_model(None);
             self.model_identifier = next_id.to_string();
             self.preferences.model = next_id.to_string();
             self.apply_reasoning_effort_for_model(next_id);
