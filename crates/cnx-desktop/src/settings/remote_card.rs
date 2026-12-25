@@ -1515,7 +1515,7 @@ impl PiDesktopApp {
                                 .text_color(rgba(c.foreground_subtle))
                                 .child("Telegram Bot Token"),
                         )
-                        .child(div().flex_1().child(Input::new(tg_inp).h(px(28.)))),
+                        .child(div().flex_1().child(self.settings_field(tg_inp, c))),
                 )
             })
             .when_some(
@@ -1533,7 +1533,7 @@ impl PiDesktopApp {
                                     .text_color(rgba(c.foreground_subtle))
                                     .child(self.tr("飞书机器人 Webhook", "Feishu Bot Webhook")),
                             )
-                            .child(div().flex_1().child(Input::new(fs_inp).h(px(28.))))
+                            .child(div().flex_1().child(self.settings_field(fs_inp, c)))
                             .child(
                                 Button::new("im-bot-save-creds")
                                     .secondary()

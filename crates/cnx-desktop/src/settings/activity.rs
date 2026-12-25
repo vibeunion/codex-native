@@ -279,7 +279,7 @@ impl PiDesktopApp {
             .child(
                 div()
                     .text_size(self.ui_text(14.))
-                    .line_height(px(24.))
+                    .line_height(relative(1.45))
                     .text_color(rgba(c.foreground_subtle))
                     .child(t.skills_settings_desc),
             )
@@ -649,42 +649,11 @@ impl PiDesktopApp {
                 div()
                     .h_flex()
                     .items_center()
-                    .gap(px(8.))
-                    .child(chip_button(
-                        "act-subtab-usage",
-                        true,
-                        self.tr("用量统计", "Usage"),
-                        small_text,
-                        primary,
-                        c,
-                    ))
-                    .child(
-                        chip_button(
-                            "act-subtab-advanced",
-                            false,
-                            self.tr("同步与高级", "Sync & Advanced"),
-                            small_text,
-                            primary,
-                            c,
-                        )
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.settings_ui.settings_section = Section::AgentConfig;
-                            this.preferences.settings_section =
-                                Some(Section::AgentConfig.key().into());
-                            this.persist_active_session();
-                            cx.notify();
-                        })),
-                    ),
-            )
-            .child(
-                div()
-                    .h_flex()
-                    .items_center()
                     .justify_between()
                     .child(
                         div()
                             .text_size(font_size)
-                            .line_height(px(24.))
+                            .line_height(relative(1.45))
                             .text_color(rgba(c.foreground_subtle))
                             .child(self.tr(
                                 "来自本机保存的会话与用量账本。不连接任何私有云端账单接口。",
@@ -1415,7 +1384,7 @@ impl PiDesktopApp {
                             ),
                     )
                     .when_some(self.policy_hooks.inputs.as_ref(), |col, ph_inputs| {
-                        col.child(Input::new(&ph_inputs.audit_filter_input).h(px(30.)))
+                        col.child(self.settings_field(&ph_inputs.audit_filter_input, c))
                     })
                     .when(!self.policy_hooks.audit_notice.is_empty(), |col| {
                         col.child(
@@ -1587,7 +1556,7 @@ impl PiDesktopApp {
                                         .v_flex()
                                         .gap(px(4.))
                                         .child(div().text_size(px(11.)).text_color(rgba(c.foreground_subtle)).child(self.tr("每日上限 (USD)", "Daily Cap (USD)")))
-                                        .child(Input::new(&ph_inputs.budget_daily_input).h(px(30.))),
+                                        .child(self.settings_field(&ph_inputs.budget_daily_input, c)),
                                 )
                                 .child(
                                     div()
@@ -1596,7 +1565,7 @@ impl PiDesktopApp {
                                         .v_flex()
                                         .gap(px(4.))
                                         .child(div().text_size(px(11.)).text_color(rgba(c.foreground_subtle)).child(self.tr("单会话上限 (USD)", "Session Cap (USD)")))
-                                        .child(Input::new(&ph_inputs.budget_session_input).h(px(30.))),
+                                        .child(self.settings_field(&ph_inputs.budget_session_input, c)),
                                 )
                                 .child(
                                     div()
@@ -1605,7 +1574,7 @@ impl PiDesktopApp {
                                         .v_flex()
                                         .gap(px(4.))
                                         .child(div().text_size(px(11.)).text_color(rgba(c.foreground_subtle)).child(self.tr("自动化上限 (USD)", "Automation Cap (USD)")))
-                                        .child(Input::new(&ph_inputs.budget_auto_input).h(px(30.))),
+                                        .child(self.settings_field(&ph_inputs.budget_auto_input, c)),
                                 ),
                         )
                     })
@@ -1649,7 +1618,7 @@ impl PiDesktopApp {
                                         .v_flex()
                                         .gap(px(4.))
                                         .child(div().text_size(px(11.)).text_color(rgba(c.foreground_subtle)).child(self.tr("Subagent 模型", "Subagent Model")))
-                                        .child(Input::new(&ph_inputs.route_subagent_input).h(px(30.))),
+                                        .child(self.settings_field(&ph_inputs.route_subagent_input, c)),
                                 )
                                 .child(
                                     div()
@@ -1658,7 +1627,7 @@ impl PiDesktopApp {
                                         .v_flex()
                                         .gap(px(4.))
                                         .child(div().text_size(px(11.)).text_color(rgba(c.foreground_subtle)).child(self.tr("/compact 模型", "/compact Model")))
-                                        .child(Input::new(&ph_inputs.route_compact_input).h(px(30.))),
+                                        .child(self.settings_field(&ph_inputs.route_compact_input, c)),
                                 )
                                 .child(
                                     div()
@@ -1667,7 +1636,7 @@ impl PiDesktopApp {
                                         .v_flex()
                                         .gap(px(4.))
                                         .child(div().text_size(px(11.)).text_color(rgba(c.foreground_subtle)).child(self.tr("摘要 / Commit 模型", "Summary Model")))
-                                        .child(Input::new(&ph_inputs.route_summary_input).h(px(30.))),
+                                        .child(self.settings_field(&ph_inputs.route_summary_input, c)),
                                 )
                                 .child(
                                     div()
@@ -1676,7 +1645,7 @@ impl PiDesktopApp {
                                         .v_flex()
                                         .gap(px(4.))
                                         .child(div().text_size(px(11.)).text_color(rgba(c.foreground_subtle)).child(self.tr("/review 审查模型", "/review Model")))
-                                        .child(Input::new(&ph_inputs.route_review_input).h(px(30.))),
+                                        .child(self.settings_field(&ph_inputs.route_review_input, c)),
                                 ),
                         )
                         .child(
@@ -1720,7 +1689,7 @@ impl PiDesktopApp {
                                             "Cross-Model / Cross-Channel Fallback Chain (comma-separated, used on 429/529/5xx)",
                                         )),
                                 )
-                                .child(Input::new(&ph_inputs.route_fallback_input).h(px(30.))),
+                                .child(self.settings_field(&ph_inputs.route_fallback_input, c)),
                         )
                     })
                     .when(!self.policy_hooks.budget_notice.is_empty(), |col| {

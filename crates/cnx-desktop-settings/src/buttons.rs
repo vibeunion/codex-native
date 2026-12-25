@@ -104,7 +104,7 @@ pub fn nav_content(label: &'static str, icon: Glyph, compact: bool, font_size: P
         .h_flex()
         .items_center()
         .text_size(font_size)
-        .line_height(px(20.))
+        .line_height(relative(1.4))
         .font_normal()
         .when(compact, |content| content.justify_center())
         .when(!compact, |content| content.gap(px(8.)))
@@ -126,7 +126,7 @@ pub fn nav_button(
         .w_full()
         .h(px(32.))
         .px(px(10.))
-        .rounded(px(12.))
+        .rounded(px(8.))
         .when(compact, |button| {
             button.w(px(40.)).h(px(40.)).p_0().mx_auto()
         })

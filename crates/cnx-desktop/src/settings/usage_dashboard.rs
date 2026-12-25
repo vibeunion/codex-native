@@ -508,12 +508,27 @@ impl PiDesktopApp {
             ("--".to_string(), "0".to_string(), "tokens")
         };
 
-        // Build 52-slot month header aligned 1:1 with the 52 equal-flex week columns.
+        // Build 52-slot month header aligned 1:1 with the 52 equal-flex week columns,
+        // enforcing a 4-column minimum gap so adjacent nowrap month labels never overlap.
         let mut month_by_col: [Option<&'static str>; HEATMAP_WEEKS] = [None; HEATMAP_WEEKS];
-        for &(week_idx, month) in &grid.month_anchors {
-            if week_idx < HEATMAP_WEEKS {
-                month_by_col[week_idx] = Some(month_short_label(month, is_zh));
+        let mut last_placed_col: Option<usize> = None;
+        for (anchor_pos, &(week_idx, month)) in grid.month_anchors.iter().enumerate() {
+            if week_idx >= HEATMAP_WEEKS {
+                continue;
             }
+            if anchor_pos == 0
+                && grid
+                    .month_anchors
+                    .get(1)
+                    .is_some_and(|&(next_week_idx, _)| next_week_idx.saturating_sub(week_idx) < 4)
+            {
+                continue;
+            }
+            if last_placed_col.is_some_and(|prev| week_idx.saturating_sub(prev) < 4) {
+                continue;
+            }
+            month_by_col[week_idx] = Some(month_short_label(month, is_zh));
+            last_placed_col = Some(week_idx);
         }
 
         let dow_labels = if is_zh {

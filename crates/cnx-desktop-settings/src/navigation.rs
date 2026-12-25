@@ -39,7 +39,7 @@ impl SettingsSection {
 
     pub fn label(self, language: Language) -> &'static str {
         match (self, language) {
-            (Self::General, Language::Chinese) => "常规与外观",
+            (Self::General, Language::Chinese) => "常规",
             (Self::Appearance, Language::Chinese) => "外观",
             (Self::Providers, Language::Chinese) => "模型与账号",
             (Self::AgentConfig, Language::Chinese) => "高级与同步",
@@ -47,7 +47,7 @@ impl SettingsSection {
             (Self::Subagents, Language::Chinese) => "多代理与指令",
             (Self::Skills, Language::Chinese) => "技能",
             (Self::Shortcuts, Language::Chinese) => "快捷键",
-            (Self::Activity, Language::Chinese) => "用量与同步",
+            (Self::Activity, Language::Chinese) => "用量与统计",
             (Self::General, _) => "General",
             (Self::Appearance, _) => "Appearance",
             (Self::Providers, _) => "Models & Accounts",
@@ -56,7 +56,66 @@ impl SettingsSection {
             (Self::Subagents, _) => "Agents & Prompts",
             (Self::Skills, _) => "Skills",
             (Self::Shortcuts, _) => "Shortcuts",
-            (Self::Activity, _) => "Usage & Sync",
+            (Self::Activity, _) => "Usage & Analytics",
+        }
+    }
+
+    pub fn subtitle(self, language: Language) -> &'static str {
+        match (self, language) {
+            (Self::General, Language::Chinese) => {
+                "管理界面语言、默认工作模式、沙箱执行边界、通知提示与本地离线语音。"
+            }
+            (Self::Appearance, Language::Chinese) => {
+                "统一配置浅色与深色主题、界面与代码终端三轨字号、阅读列宽及动效偏好。"
+            }
+            (Self::Providers, Language::Chinese) => {
+                "连接 API 渠道与 OAuth 账号池，管理可用模型目录、连通性探测与智能路由。"
+            }
+            (Self::Shortcuts, Language::Chinese) => {
+                "查看与自定义全局键盘快捷键、内置终端默认 Shell 及面板焦点切换。"
+            }
+            (Self::AgentCapabilities, Language::Chinese) => {
+                "管理 MCP 扩展服务、本地记忆库、命令审批护栏、DLP 脱敏与工作区配置。"
+            }
+            (Self::Skills, Language::Chinese) => {
+                "启用、编辑或从社区仓库安装 SKILL.md 领域技能包。"
+            }
+            (Self::Subagents, Language::Chinese) => {
+                "配置智能体回复风格、AGENTS.md 指令规范与多角色子智能体编排。"
+            }
+            (Self::Activity, Language::Chinese) => {
+                "查看 Token 活跃热力图、模型调用占比、预算限额预警与工具审计日志。"
+            }
+            (Self::AgentConfig, Language::Chinese) => {
+                "配置网络与 GitHub 代理、加密 Gist 云同步、SSH/容器远程沙箱及手机协同。"
+            }
+            (Self::General, _) => {
+                "Configure interface language, workbench defaults, sandbox boundaries, notifications, and offline voice."
+            }
+            (Self::Appearance, _) => {
+                "Customize theme mode, UI/code/terminal font scales, conversation width, and motion preferences."
+            }
+            (Self::Providers, _) => {
+                "Manage API channels, OAuth account pools, model catalogs, health probes, and task routing."
+            }
+            (Self::Shortcuts, _) => {
+                "Customize global keyboard shortcuts, integrated terminal shell, and panel focus bindings."
+            }
+            (Self::AgentCapabilities, _) => {
+                "Configure MCP servers, local memory, approval guardrails, secret DLP, and workspace configs."
+            }
+            (Self::Skills, _) => {
+                "Enable, author, or import SKILL.md domain skill packages."
+            }
+            (Self::Subagents, _) => {
+                "Tune assistant personality, AGENTS.md instructions, and parallel subagent profiles."
+            }
+            (Self::Activity, _) => {
+                "Inspect token activity heatmaps, model distribution, spend caps, and tool audit logs."
+            }
+            (Self::AgentConfig, _) => {
+                "Configure network proxies, encrypted Gist sync, remote SSH/container sandboxes, and mobile pairing."
+            }
         }
     }
 
@@ -64,7 +123,7 @@ impl SettingsSection {
         match self {
             Self::General => Glyph::Settings2,
             Self::Appearance => Glyph::Palette,
-            Self::Providers => Glyph::Package,
+            Self::Providers => Glyph::SlidersHorizontal,
             Self::AgentConfig => Glyph::FileKey,
             Self::AgentCapabilities => Glyph::Package,
             Self::Subagents => Glyph::Bot,
@@ -82,13 +141,14 @@ impl SettingsSection {
     }
 }
 
-/// Consolidated 6-item primary desktop settings navigation groups.
+/// Unified ZCode-aligned 9-section desktop settings navigation groups.
 pub fn settings_nav_groups() -> [(&'static str, &'static [SettingsSection]); 3] {
     [
         (
             "basics",
             &[
                 SettingsSection::General,
+                SettingsSection::Appearance,
                 SettingsSection::Providers,
                 SettingsSection::Shortcuts,
             ],
@@ -97,10 +157,14 @@ pub fn settings_nav_groups() -> [(&'static str, &'static [SettingsSection]); 3] 
             "agent-capabilities",
             &[
                 SettingsSection::AgentCapabilities,
+                SettingsSection::Skills,
                 SettingsSection::Subagents,
             ],
         ),
-        ("data-and-stats", &[SettingsSection::Activity]),
+        (
+            "data-and-stats",
+            &[SettingsSection::Activity, SettingsSection::AgentConfig],
+        ),
     ]
 }
 
@@ -402,6 +466,7 @@ mod tests {
                 "basics",
                 &[
                     SettingsSection::General,
+                    SettingsSection::Appearance,
                     SettingsSection::Providers,
                     SettingsSection::Shortcuts
                 ][..]
@@ -413,16 +478,20 @@ mod tests {
                 "agent-capabilities",
                 &[
                     SettingsSection::AgentCapabilities,
+                    SettingsSection::Skills,
                     SettingsSection::Subagents
                 ][..]
             )
         );
         assert_eq!(
             groups[2],
-            ("data-and-stats", &[SettingsSection::Activity][..])
+            (
+                "data-and-stats",
+                &[SettingsSection::Activity, SettingsSection::AgentConfig][..]
+            )
         );
         let total_nav_items: usize = groups.iter().map(|(_, s)| s.len()).sum();
-        assert_eq!(total_nav_items, 6);
+        assert_eq!(total_nav_items, 9);
         assert!(groups
             .iter()
             .any(|(_, sections)| sections.contains(&SettingsSection::AgentCapabilities)));

@@ -41,7 +41,12 @@ impl PiDesktopApp {
         cx.notify();
     }
 
-    pub(crate) fn mcp_extensions_card(&self, c: &ThemeColors, cx: &mut Context<Self>) -> Div {
+    pub(crate) fn mcp_extensions_card(
+        &self,
+        narrow: bool,
+        c: &ThemeColors,
+        cx: &mut Context<Self>,
+    ) -> Div {
         let builtin_ids: HashSet<String> = builtin_presets().into_iter().map(|p| p.id).collect();
         let mut servers = builtin_presets();
         for saved_srv in &self.preferences.mcp_servers {
@@ -112,9 +117,9 @@ impl PiDesktopApp {
         };
 
         let left_rail = div()
-            .w(px(214.))
             .flex_shrink_0()
-            .border_r_1()
+            .when(!narrow, |d| d.w(px(216.)).border_r_1())
+            .when(narrow, |d| d.w_full().border_b_1())
             .border_color(rgba(c.settings_border))
             .bg(rgba(c.card_user_bg))
             .p(px(8.))
@@ -451,9 +456,8 @@ impl PiDesktopApp {
             .child(
                 div()
                     .w_full()
-                    .min_h(px(360.))
-                    .h_flex()
-                    .items_stretch()
+                    .when(!narrow, |d| d.min_h(px(360.)).h_flex().items_stretch())
+                    .when(narrow, |d| d.v_flex())
                     .child(left_rail)
                     .child(div().flex_1().min_w_0().child(right_detail)),
             )
@@ -768,6 +772,8 @@ impl PiDesktopApp {
                     .font_family(cx.theme().mono_font_family.clone())
                     .text_size(px(11.5))
                     .text_color(rgba(c.foreground_subtle))
+                    .min_w_0()
+                    .truncate()
                     .child(endpoint_line),
             )
             .when(has_strict_issues, |col| {
@@ -1194,9 +1200,7 @@ impl PiDesktopApp {
                                             .gap(px(4.))
                                             .child(
                                                 div().flex_1().child(
-                                                    gpui_kit::component::input::Input::new(
-                                                        &mcp_inputs.mcp_inspector_tool_input,
-                                                    ),
+                                                    self.settings_field(&mcp_inputs.mcp_inspector_tool_input, c),
                                                 ),
                                             )
                                             .child(
@@ -1205,8 +1209,8 @@ impl PiDesktopApp {
                                                     preset.id
                                                 ))
                                                 .primary()
-                                                .xsmall()
-                                                .child(self.tr("执行工具", "Call Tool"))
+                                                .small()
+                                                .h(px(32.)).px(px(12.)).rounded(px(8.)).child(self.tr("执行工具", "Call Tool"))
                                                 .on_click(cx.listener(move |this, _, _, cx| {
                                                     this.run_mcp_inspector_tool(
                                                         run_id.clone(),
@@ -1278,23 +1282,19 @@ impl PiDesktopApp {
                                         .gap(px(4.))
                                         .child(
                                             div().flex_1().child(
-                                                gpui_kit::component::input::Input::new(
-                                                    &mcp_inputs.mcp_secret_env_key_input,
-                                                ),
+                                                self.settings_field(&mcp_inputs.mcp_secret_env_key_input, c),
                                             ),
                                         )
                                         .child(
                                             div().flex_1().child(
-                                                gpui_kit::component::input::Input::new(
-                                                    &mcp_inputs.mcp_secret_name_input,
-                                                ),
+                                                self.settings_field(&mcp_inputs.mcp_secret_name_input, c),
                                             ),
                                         )
                                         .child(
                                             Button::new(format!("mcp-bind-sec-{}", preset.id))
                                                 .outline()
-                                                .xsmall()
-                                                .child(self.tr("绑定密钥", "Bind Secret"))
+                                                .small()
+                                                .h(px(32.)).px(px(12.)).rounded(px(8.)).child(self.tr("绑定密钥", "Bind Secret"))
                                                 .on_click(cx.listener(
                                                     move |this, _, window, cx| {
                                                         this.bind_mcp_secret_env(
@@ -1453,12 +1453,10 @@ impl PiDesktopApp {
                                 .child(
                                     div()
                                         .w(px(140.))
-                                        .child(Input::new(&mcp_inputs.mcp_name_input)),
+                                        .child(self.settings_field(&mcp_inputs.mcp_name_input, c)),
                                 )
                                 .child(
-                                    div().flex_1().child(Input::new(
-                                        &mcp_inputs.mcp_command_or_url_input,
-                                    )),
+                                    div().flex_1().child(self.settings_field(&mcp_inputs.mcp_command_or_url_input, c)),
                                 ),
                         )
                         .child(
@@ -1468,18 +1466,18 @@ impl PiDesktopApp {
                                 .child(
                                     div()
                                         .flex_1()
-                                        .child(Input::new(&mcp_inputs.mcp_args_input)),
+                                        .child(self.settings_field(&mcp_inputs.mcp_args_input, c)),
                                 )
                                 .child(
                                     div()
                                         .flex_1()
-                                        .child(Input::new(&mcp_inputs.mcp_header_input)),
+                                        .child(self.settings_field(&mcp_inputs.mcp_header_input, c)),
                                 )
                                 .child(
                                     Button::new("mcp-save-custom")
                                         .primary()
                                         .small()
-                                        .child(self.tr("连接并保存", "Connect & Save"))
+                                        .h(px(32.)).px(px(12.)).rounded(px(8.)).child(self.tr("连接并保存", "Connect & Save"))
                                         .on_click(cx.listener(|this, _, window, cx| {
                                             this.add_custom_mcp_server_from_form(window, cx);
                                         })),
@@ -1600,7 +1598,7 @@ impl PiDesktopApp {
                                 .child(
                                     div()
                                         .text_size(px(11.))
-                                        .line_height(px(16.))
+                                        .line_height(gpui::relative(1.45))
                                         .text_color(rgba(c.foreground_subtle))
                                         .child(edesc),
                                 )
@@ -1648,7 +1646,7 @@ impl PiDesktopApp {
                         row.child(
                             div()
                                 .flex_1()
-                                .child(Input::new(&sr_inputs.mcp_registry_search_input)),
+                                .child(self.settings_field(&sr_inputs.mcp_registry_search_input, c)),
                         )
                     })
                     .child(
@@ -1656,7 +1654,7 @@ impl PiDesktopApp {
                             .primary()
                             .small()
                             .disabled(self.sync_remote.mcp_registry_loading)
-                            .child(if self.sync_remote.mcp_registry_loading {
+                            .h(px(32.)).px(px(12.)).rounded(px(8.)).child(if self.sync_remote.mcp_registry_loading {
                                 self.tr("搜索中…", "Searching…")
                             } else {
                                 self.tr("搜 GitHub MCP", "Search GitHub")

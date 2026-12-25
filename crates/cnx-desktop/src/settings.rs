@@ -32,15 +32,29 @@ pub(crate) use cnx_desktop_settings::{
     session_tool_calls, setting_control_frame, setting_row, setting_row_frame, settings_caption,
     settings_choices, settings_compact_rail_width, settings_frame, settings_group_label,
     settings_input, settings_nav_groups, settings_save_feedback, settings_save_row,
-    settings_select, settings_title, settings_uses_stacked_top_rail, shortcut_key_group,
-    shortcut_keycap, shortcut_row_frame, theme_index, theme_labels, usage_strip, CommandKind,
-    LocalUsage, ModelStatusFilter, ProviderNavSelection, SettingsChoices, SettingsCommand,
-    SettingsField, SettingsSearchEntry, SettingsSection as Section, SettingsSelect, SettingsSwitch,
-    Shortcut, ACCOUNT_OAUTH_LABEL, INTERFACE_FONT_FIELD_HEIGHT, INTERFACE_FONT_FIELD_WIDTH,
+    settings_section_header, settings_segmented_tabs, settings_select, settings_text_field,
+    settings_title, settings_uses_stacked_top_rail, shortcut_key_group, shortcut_keycap,
+    shortcut_row_frame, theme_index, theme_labels, usage_strip, CommandKind, LocalUsage,
+    ModelStatusFilter, ProviderNavSelection, SettingsChoices, SettingsCommand, SettingsField,
+    SettingsSearchEntry, SettingsSection as Section, SettingsSelect, SettingsSwitch, Shortcut,
+    ACCOUNT_OAUTH_LABEL, INTERFACE_FONT_FIELD_HEIGHT, INTERFACE_FONT_FIELD_WIDTH,
     SETTINGS_SEARCH_CATALOG,
 };
 
 impl PiDesktopApp {
+    pub(crate) fn settings_field(
+        &self,
+        input: &Entity<InputState>,
+        c: &ThemeColors,
+    ) -> SettingsField {
+        settings_text_field(
+            input,
+            self.ui_text(13.5),
+            c,
+            self.preferences.reduced_motion,
+        )
+    }
+
     pub(crate) fn render_settings_section_content(
         &self,
         section: Section,
@@ -49,13 +63,14 @@ impl PiDesktopApp {
         c: &ThemeColors,
         cx: &mut Context<Self>,
     ) -> AnyElement {
+        let master_narrow = narrow || window.viewport_size().width < px(860.);
         match section {
             Section::General => self.general_settings(c, cx),
             Section::Appearance => self.appearance_settings(c, cx),
-            Section::Providers => self.provider_settings_v2(c, cx),
+            Section::Providers => self.provider_settings_v2(master_narrow, c, cx),
             Section::AgentConfig => self.advanced_and_sync_settings(c, cx),
             Section::Shortcuts => self.shortcut_settings(window, c, cx),
-            Section::AgentCapabilities => self.agent_capabilities_settings(narrow, c, cx),
+            Section::AgentCapabilities => self.agent_capabilities_settings(master_narrow, c, cx),
             Section::Subagents => self.subagents_settings(narrow, c, cx),
             Section::Skills => self.skills_settings(c, cx),
             Section::Activity => self.activity_settings(c, cx),

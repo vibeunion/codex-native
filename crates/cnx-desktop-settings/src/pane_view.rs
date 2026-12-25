@@ -29,8 +29,8 @@ use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::input::{Input, InputState};
 use gpui_kit::component::{Icon, Selectable, Sizable, StyledExt, Theme};
 use gpui_kit::gpui::{
-    self, div, px, rgb, rgba, AnyElement, App, Context, Entity, InteractiveElement, IntoElement,
-    ParentElement, Render, SharedString, StatefulInteractiveElement, Styled, Window,
+    self, div, px, relative, rgb, rgba, AnyElement, App, Context, Entity, InteractiveElement,
+    IntoElement, ParentElement, Render, SharedString, StatefulInteractiveElement, Styled, Window,
 };
 use gpui_kit::prelude::FluentBuilder;
 use std::collections::HashMap;
@@ -186,12 +186,7 @@ impl<H: SettingsPaneHost> TypedSettingsSurface<H> {
                 idx += 1;
                 let label = section.label(language);
                 let hit_badge = section_hit_counts.get(&section).copied().unwrap_or(0);
-                let selected = !search_active
-                    && (chrome.active_section == section
-                        || (section == SettingsSection::General
-                            && chrome.active_section == SettingsSection::Appearance)
-                        || (section == SettingsSection::Activity
-                            && chrome.active_section == SettingsSection::AgentConfig));
+                let selected = !search_active && chrome.active_section == section;
                 let pill_text = if hit_badge > 0 {
                     format!("{label} ({hit_badge})")
                 } else {
@@ -359,11 +354,14 @@ impl<H: SettingsPaneHost> TypedSettingsSurface<H> {
 
         let ordered_sections = [
             SettingsSection::General,
+            SettingsSection::Appearance,
             SettingsSection::Providers,
             SettingsSection::Shortcuts,
             SettingsSection::AgentCapabilities,
+            SettingsSection::Skills,
             SettingsSection::Subagents,
             SettingsSection::Activity,
+            SettingsSection::AgentConfig,
         ];
 
         for sec in ordered_sections {
@@ -523,11 +521,6 @@ impl<H: SettingsPaneHost> ErasedSettingsSurface for TypedSettingsSurface<H> {
         } else {
             "Search settings"
         };
-        let essential_tip: &'static str = if shell.chinese {
-            "仅展示日常核心设置；所有高级项仍可通过上方搜索框直接命中"
-        } else {
-            "Show core daily settings; all expert options remain 100% searchable"
-        };
 
         let mut navigation = div()
             .v_flex()
@@ -561,66 +554,20 @@ impl<H: SettingsPaneHost> ErasedSettingsSurface for TypedSettingsSurface<H> {
                     )),
             )
             .when(!compact, |nav| {
-                let expert_mode = chrome.expert_mode;
-                let host_ess = self.host.clone();
-                let host_exp = self.host.clone();
                 nav.child(
-                    div()
-                        .px(px(12.))
-                        .pb(px(10.))
-                        .v_flex()
-                        .gap(px(8.))
-                        .child(SettingsField::new(
-                            &chrome.search_input,
-                            settings_input(
-                                Input::new(&chrome.search_input),
-                                px(32.),
-                                shell.ui_text_px(13.),
-                                c,
-                            )
-                            .w_full()
-                            .aria_label(search_aria),
+                    div().px(px(12.)).pb(px(12.)).child(SettingsField::new(
+                        &chrome.search_input,
+                        settings_input(
+                            Input::new(&chrome.search_input),
+                            px(32.),
+                            shell.ui_text_px(13.),
                             c,
-                            chrome.reduced_motion,
-                        ))
-                        .child(
-                            div()
-                                .h_flex()
-                                .items_center()
-                                .p(px(2.))
-                                .gap(px(2.))
-                                .rounded(px(8.))
-                                .border_1()
-                                .border_color(rgba(c.settings_border))
-                                .bg(rgba(c.card_user_bg))
-                                .child(
-                                    Button::new("settings-mode-essential")
-                                        .ghost()
-                                        .xsmall()
-                                        .flex_1()
-                                        .selected(!expert_mode)
-                                        .tooltip(essential_tip)
-                                        .child(shell.tr("精简视图", "Essential").to_string())
-                                        .on_click(move |_, _, cx| {
-                                            host_ess.update(cx, |h, cx| {
-                                                h.set_expert_mode_via_host(false, cx);
-                                            });
-                                        }),
-                                )
-                                .child(
-                                    Button::new("settings-mode-expert")
-                                        .ghost()
-                                        .xsmall()
-                                        .flex_1()
-                                        .selected(expert_mode)
-                                        .child(shell.tr("专家视图", "Expert").to_string())
-                                        .on_click(move |_, _, cx| {
-                                            host_exp.update(cx, |h, cx| {
-                                                h.set_expert_mode_via_host(true, cx);
-                                            });
-                                        }),
-                                ),
-                        ),
+                        )
+                        .w_full()
+                        .aria_label(search_aria),
+                        c,
+                        chrome.reduced_motion,
+                    )),
                 )
             });
 
@@ -660,25 +607,12 @@ impl<H: SettingsPaneHost> ErasedSettingsSurface for TypedSettingsSurface<H> {
             }
             let mut rendered_in_group = 0usize;
             for &section in sections {
-                let currently_active = chrome.active_section == section;
-                if !chrome.expert_mode
-                    && !search_active
-                    && !section.is_essential()
-                    && !currently_active
-                {
-                    continue;
-                }
                 rendered_in_group += 1;
                 let item_index = index;
                 index += 1;
                 let label = section.label(language);
                 let hit_badge = section_hit_counts.get(&section).copied().unwrap_or(0);
-                let selected = !search_active
-                    && (chrome.active_section == section
-                        || (section == SettingsSection::General
-                            && chrome.active_section == SettingsSection::Appearance)
-                        || (section == SettingsSection::Activity
-                            && chrome.active_section == SettingsSection::AgentConfig));
+                let selected = !search_active && chrome.active_section == section;
                 let id = format!("settings-section-{item_index}");
                 let nav_inner = if !compact && hit_badge > 0 {
                     settings_nav_content(label, section.icon(), false, shell.ui_text_px(14.))
@@ -717,30 +651,6 @@ impl<H: SettingsPaneHost> ErasedSettingsSurface for TypedSettingsSurface<H> {
             if rendered_in_group > 0 {
                 nav_items = nav_items.child(group_view);
             }
-        }
-        if !chrome.expert_mode && !search_active && !compact {
-            let host_pill = self.host.clone();
-            nav_items = nav_items.child(
-                div().px(px(4.)).child(
-                    Button::new("settings-expand-expert-pill")
-                        .ghost()
-                        .xsmall()
-                        .w_full()
-                        .child(
-                            shell
-                                .tr(
-                                    "展开专家设置（策略护栏 / 子智能体 / 审计统计）",
-                                    "Show Expert Sections (Guardrails / Subagents / Analytics)",
-                                )
-                                .to_string(),
-                        )
-                        .on_click(move |_, _, cx| {
-                            host_pill.update(cx, |h, cx| {
-                                h.set_expert_mode_via_host(true, cx);
-                            });
-                        }),
-                ),
-            );
         }
         navigation = navigation.child(nav_items);
         if !compact {
@@ -844,7 +754,7 @@ impl<H: SettingsPaneHost> ErasedSettingsSurface for TypedSettingsSurface<H> {
                                             .max_w(px(896.))
                                             .px(px(body_px))
                                             .pb(px(if compact { 32. } else { 40. }))
-                                            .gap(px(28.))
+                                            .gap(px(22.))
                                             .when(compact, |col| {
                                                 col.child(SettingsField::new(
                                                     &chrome.search_input,
@@ -860,11 +770,34 @@ impl<H: SettingsPaneHost> ErasedSettingsSurface for TypedSettingsSurface<H> {
                                                     chrome.reduced_motion,
                                                 ))
                                             })
-                                            .child(settings_title(
-                                                page_title,
-                                                compact,
-                                                shell.ui_text_px(14.),
-                                            ))
+                                            .child(
+                                                div()
+                                                    .v_flex()
+                                                    .w_full()
+                                                    .min_w_0()
+                                                    .gap(px(6.))
+                                                    .pb(px(2.))
+                                                    .child(settings_title(
+                                                        page_title,
+                                                        compact,
+                                                        shell.ui_text_px(14.),
+                                                    ))
+                                                    .when(!search_active, |hdr| {
+                                                        hdr.child(
+                                                            div()
+                                                                .text_size(shell.ui_text_px(13.))
+                                                                .line_height(relative(1.45))
+                                                                .text_color(rgba(
+                                                                    c.muted_foreground,
+                                                                ))
+                                                                .child(
+                                                                    chrome
+                                                                        .active_section
+                                                                        .subtitle(language),
+                                                                ),
+                                                        )
+                                                    }),
+                                            )
                                             .when(!chrome.settings_error.is_empty(), |view| {
                                                 view.child(
                                                     div()

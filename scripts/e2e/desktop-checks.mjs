@@ -224,6 +224,17 @@ export async function runDesktopFeatureChecks({
         "Settings must default to Essential progressive disclosure mode",
       );
 
+      const expectedZcodeSections = [
+        "general",
+        "appearance",
+        "providers",
+        "shortcuts",
+        "agent-capabilities",
+        "skills",
+        "subagents",
+        "activity",
+        "agentconfig",
+      ];
       await driver.call("ui/navigate", {
         settings_section: "general",
         show_settings: true,
@@ -231,8 +242,8 @@ export async function runDesktopFeatureChecks({
       const essentialSnap = await driver.call("ui/snapshot");
       assert.deepEqual(
         essentialSnap.onboarding.visible_settings_sections,
-        ["general", "providers", "shortcuts"],
-        "Essential mode must filter non-essential expert nav sections from the default rail",
+        expectedZcodeSections,
+        "ZCode-aligned settings rail must expose all 9 primary sections directly",
       );
 
       const searchInEssential = await driver.call("ui/onboarding", {
@@ -241,7 +252,7 @@ export async function runDesktopFeatureChecks({
       assert.equal(searchInEssential.onboarding.settings_expert_mode, false);
       assert.ok(
         searchInEssential.onboarding.settings_search_hits_count >= 1,
-        "Settings Search must preserve 100% reachability for expert items while in Essential mode",
+        "Settings Search must preserve 100% reachability across all sections",
       );
 
       const expertSnap = await driver.call("ui/onboarding", {
@@ -249,14 +260,10 @@ export async function runDesktopFeatureChecks({
         settings_expert_mode: true,
       });
       assert.equal(expertSnap.onboarding.settings_expert_mode, true);
-      assert.deepEqual(expertSnap.onboarding.visible_settings_sections, [
-        "general",
-        "providers",
-        "shortcuts",
-        "agent-capabilities",
-        "subagents",
-        "activity",
-      ]);
+      assert.deepEqual(
+        expertSnap.onboarding.visible_settings_sections,
+        expectedZcodeSections,
+      );
 
       await driver.call("ui/onboarding", {
         settings_expert_mode: false,

@@ -37,7 +37,7 @@ impl PiDesktopApp {
                     c,
                     self.preferences.reduced_motion,
                 )
-                .w_full()
+                .w(px(208.))
                 .into_any_element(),
                 // The reference default row retains its 192px column below sm.
                 false,
@@ -536,12 +536,15 @@ impl PiDesktopApp {
                             .gap(px(6.))
                             .w(px(280.))
                             .when_some(self.policy_hooks.inputs.as_ref(), |row, ph_inputs| {
-                                row.child(div().flex_1().child(Input::new(&ph_inputs.sandbox_domains_input)))
+                                row.child(div().flex_1().child(self.settings_field(&ph_inputs.sandbox_domains_input, c)))
                             })
                             .child(
                                 Button::new("apply-sandbox-domains")
-                                    .ghost()
+                                    .secondary()
                                     .small()
+                                    .h(px(32.))
+                                    .px(px(12.))
+                                    .rounded(px(8.))
                                     .child(self.tr("应用", "Apply"))
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.apply_sandbox_allowed_domains(cx);
@@ -863,12 +866,15 @@ impl PiDesktopApp {
                         div()
                             .flex_1()
                             .min_w_0()
-                            .child(Input::new(&self.codex_eco.personality_note_input)),
+                            .child(self.settings_field(&self.codex_eco.personality_note_input, c)),
                     )
                     .child(
                         Button::new("personality-note-save")
                             .outline()
                             .small()
+                            .h(px(32.))
+                            .px(px(12.))
+                            .rounded(px(8.))
                             .child(self.tr("保存补充风格", "Save Note"))
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.save_personality_note(cx);
@@ -919,38 +925,9 @@ impl PiDesktopApp {
                 false,
                 c,
             ));
-        let sub_tabs = div()
-            .h_flex()
-            .items_center()
-            .gap(px(8.))
-            .child(chip_button(
-                "gen-subtab-general",
-                true,
-                self.tr("常规设置", "General"),
-                small_text,
-                primary,
-                c,
-            ))
-            .child(
-                chip_button(
-                    "gen-subtab-appearance",
-                    false,
-                    self.tr("外观与主题", "Appearance & Theme"),
-                    small_text,
-                    primary,
-                    c,
-                )
-                .on_click(cx.listener(|this, _, _, cx| {
-                    this.settings_ui.settings_section = Section::Appearance;
-                    this.preferences.settings_section = Some(Section::Appearance.key().into());
-                    this.persist_active_session();
-                    cx.notify();
-                })),
-            );
         div()
             .v_flex()
             .gap(px(16.))
-            .child(sub_tabs)
             .child(general_card)
             .child(personality_and_worktree_card)
             .child(security_card)
@@ -993,41 +970,9 @@ impl PiDesktopApp {
             .is_some_and(|i| i.has_update);
         let current_ver = env!("CARGO_PKG_VERSION");
 
-        let primary = cx.theme().primary;
         div()
             .v_flex()
-            .gap(px(12.))
-            .child(
-                div()
-                    .h_flex()
-                    .items_center()
-                    .gap(px(8.))
-                    .child(
-                        chip_button(
-                            "sync-subtab-usage",
-                            false,
-                            self.tr("用量统计", "Usage"),
-                            small_size,
-                            primary,
-                            c,
-                        )
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.settings_ui.settings_section = Section::Activity;
-                            this.preferences.settings_section =
-                                Some(Section::Activity.key().into());
-                            this.persist_active_session();
-                            cx.notify();
-                        })),
-                    )
-                    .child(chip_button(
-                        "sync-subtab-advanced",
-                        true,
-                        self.tr("同步与高级", "Sync & Advanced"),
-                        small_size,
-                        primary,
-                        c,
-                    )),
-            )
+            .gap(px(16.))
             .child(
                 div()
                     .text_size(small_size)
@@ -1224,7 +1169,7 @@ impl PiDesktopApp {
                                     c,
                                     self.preferences.reduced_motion,
                                 )
-                                .w_full()
+                                .w(px(208.))
                                 .into_any_element(),
                                 false,
                                 c,
@@ -1426,12 +1371,15 @@ impl PiDesktopApp {
                             .h_flex()
                             .gap(px(8.))
                             .when_some(self.sync_remote.inputs.as_ref(), |row, sr_inputs| {
-                                row.child(div().flex_1().child(Input::new(&sr_inputs.extra_repo_input)))
+                                row.child(div().flex_1().child(self.settings_field(&sr_inputs.extra_repo_input, c)))
                             })
                             .child(
                                 Button::new("mr-add-btn")
                                     .primary()
                                     .small()
+                                    .h(px(32.))
+                                    .px(px(12.))
+                                    .rounded(px(8.))
                                     .child(self.tr("添加关联仓库", "Link Repo"))
                                     .on_click(cx.listener(|this, _, window, cx| {
                                         this.add_additional_workspace_from_input(window, cx);
@@ -2597,68 +2545,70 @@ impl PiDesktopApp {
             );
         }
 
-        panel = panel.child(
-            div()
-                .v_flex()
-                .gap_2()
-                .p_3()
-                .rounded(px(8.))
-                .bg(rgba(c.card_user_bg))
-                .child(
-                    div()
-                        .h_flex()
-                        .items_center()
-                        .justify_between()
-                        .gap_2()
-                        .child(
-                            div()
-                                .text_size(self.ui_text(13.))
-                                .font_semibold()
-                                .text_color(rgb(c.text_primary))
-                                .child(self.tr(
-                                    "会话 JSON 导入恢复与当前线程克隆",
-                                    "Import Exported Session JSON & Clone Active Thread",
-                                )),
-                        )
-                        .child(
-                            Button::new("clone-active-thread-btn")
-                                .ghost()
-                                .xsmall()
-                                .child(self.tr("克隆当前线程", "Clone Active Thread"))
-                                .on_click(cx.listener(|this, _, window, cx| {
-                                    this.duplicate_active_session_action(window, cx);
-                                })),
-                        ),
-                )
-                .child(
-                    div()
-                        .h_flex()
-                        .items_center()
-                        .gap(px(6.))
-                        .child(
-                            div()
-                                .flex_1()
-                                .child(Input::new(&self.aux_ui.session_import_path_input)),
-                        )
-                        .child(
-                            Button::new("import-session-json-btn")
-                                .secondary()
-                                .small()
-                                .child(self.tr("导入 JSON", "Import JSON"))
-                                .on_click(cx.listener(|this, _, window, cx| {
-                                    this.import_session_json_from_path_action(window, cx);
-                                })),
-                        ),
-                )
-                .when(!self.aux_ui.session_import_notice.is_empty(), |box_el| {
-                    box_el.child(
+        panel =
+            panel.child(
+                div()
+                    .v_flex()
+                    .gap_2()
+                    .p_3()
+                    .rounded(px(8.))
+                    .bg(rgba(c.card_user_bg))
+                    .child(
                         div()
-                            .text_size(px(11.))
-                            .text_color(rgb(c.muted_foreground))
-                            .child(self.aux_ui.session_import_notice.clone()),
+                            .h_flex()
+                            .items_center()
+                            .justify_between()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .text_size(self.ui_text(13.))
+                                    .font_semibold()
+                                    .text_color(rgb(c.text_primary))
+                                    .child(self.tr(
+                                        "会话 JSON 导入恢复与当前线程克隆",
+                                        "Import Exported Session JSON & Clone Active Thread",
+                                    )),
+                            )
+                            .child(
+                                Button::new("clone-active-thread-btn")
+                                    .ghost()
+                                    .xsmall()
+                                    .child(self.tr("克隆当前线程", "Clone Active Thread"))
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.duplicate_active_session_action(window, cx);
+                                    })),
+                            ),
                     )
-                }),
-        );
+                    .child(
+                        div()
+                            .h_flex()
+                            .items_center()
+                            .gap(px(6.))
+                            .child(div().flex_1().child(
+                                self.settings_field(&self.aux_ui.session_import_path_input, c),
+                            ))
+                            .child(
+                                Button::new("import-session-json-btn")
+                                    .secondary()
+                                    .small()
+                                    .h(px(32.))
+                                    .px(px(12.))
+                                    .rounded(px(8.))
+                                    .child(self.tr("导入 JSON", "Import JSON"))
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.import_session_json_from_path_action(window, cx);
+                                    })),
+                            ),
+                    )
+                    .when(!self.aux_ui.session_import_notice.is_empty(), |box_el| {
+                        box_el.child(
+                            div()
+                                .text_size(px(11.))
+                                .text_color(rgb(c.muted_foreground))
+                                .child(self.aux_ui.session_import_notice.clone()),
+                        )
+                    }),
+            );
 
         panel = panel.child(
             div()
@@ -2910,11 +2860,14 @@ impl PiDesktopApp {
                         .h_flex()
                         .items_center()
                         .gap(px(6.))
-                        .child(div().flex_1().child(Input::new(&self.aux_ui.settings_bundle_path_input)))
+                        .child(div().flex_1().child(self.settings_field(&self.aux_ui.settings_bundle_path_input, c)))
                         .child(
                             Button::new("export-safe-bundle-btn")
                                 .secondary()
                                 .small()
+                                .h(px(32.))
+                                .px(px(12.))
+                                .rounded(px(8.))
                                 .child(self.tr("导出配置包", "Export Bundle"))
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     this.export_settings_bundle_action(cx);
@@ -2924,6 +2877,9 @@ impl PiDesktopApp {
                             Button::new("import-safe-bundle-btn")
                                 .ghost()
                                 .small()
+                                .h(px(32.))
+                                .px(px(12.))
+                                .rounded(px(8.))
                                 .child(self.tr("导入配置包", "Import Bundle"))
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     this.import_settings_bundle_action(cx);
@@ -2959,11 +2915,14 @@ impl PiDesktopApp {
                                 .h_flex()
                                 .items_center()
                                 .gap(px(6.))
-                                .child(div().flex_1().child(Input::new(&self.aux_ui.session_archive_path_input)))
+                                .child(div().flex_1().child(self.settings_field(&self.aux_ui.session_archive_path_input, c)))
                                 .child(
                                     Button::new("export-all-sessions-archive-btn")
                                         .secondary()
                                         .small()
+                                        .h(px(32.))
+                                        .px(px(12.))
+                                        .rounded(px(8.))
                                         .child(self.tr("导出全部会话", "Export All"))
                                         .on_click(cx.listener(|this, _, _, cx| {
                                             this.export_all_sessions_archive_action(cx);
@@ -2973,6 +2932,9 @@ impl PiDesktopApp {
                                     Button::new("import-all-sessions-archive-btn")
                                         .ghost()
                                         .small()
+                                        .h(px(32.))
+                                        .px(px(12.))
+                                        .rounded(px(8.))
                                         .child(self.tr("增量恢复", "Import Archive"))
                                         .on_click(cx.listener(|this, _, _, cx| {
                                             this.import_sessions_archive_action(cx);
@@ -2998,63 +2960,9 @@ impl PiDesktopApp {
         c: &ThemeColors,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let primary = cx.theme().primary;
-        let small_text = self.ui_text(12.);
         div()
             .v_flex()
-            .gap(px(12.))
-            .child(
-                div()
-                    .h_flex()
-                    .items_center()
-                    .gap(px(8.))
-                    .child(
-                        chip_button(
-                            "app-subtab-general",
-                            false,
-                            self.tr("常规设置", "General"),
-                            small_text,
-                            primary,
-                            c,
-                        )
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.settings_ui.settings_section = Section::General;
-                            this.preferences.settings_section =
-                                Some(Section::General.key().into());
-                            this.persist_active_session();
-                            cx.notify();
-                        })),
-                    )
-                    .child(chip_button(
-                        "app-subtab-appearance",
-                        true,
-                        self.tr("外观与主题", "Appearance & Theme"),
-                        small_text,
-                        primary,
-                        c,
-                    )),
-            )
-            .child(
-                div()
-                    .v_flex()
-                    .gap(px(4.))
-                    .child(
-                        div()
-                            .text_size(self.ui_text(14.) + px(2.))
-                            .font_semibold()
-                            .child(self.tr("界面", "Interface")),
-                    )
-                    .child(
-                        div()
-                            .text_size(self.ui_text(14.))
-                            .line_height(px(24.))
-                            .text_color(rgba(c.foreground_subtle))
-                            .child(self.tr(
-                                "调整主题和界面文字大小。图标、间距和固定的工作流尺寸保持不变。",
-                                "Adjust the theme and interface text size. Icons, spacing, and fixed workflow geometry stay unchanged.",
-                            )),
-                    ),
-            )
+            .gap(px(16.))
             .child(
                 card(c)
                     .child(setting_row(
@@ -3076,7 +2984,7 @@ impl PiDesktopApp {
                             c,
                             self.preferences.reduced_motion,
                         )
-                        .w_full()
+                        .w(px(208.))
                         .into_any_element(),
                         false,
                         c,

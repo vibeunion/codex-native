@@ -133,6 +133,7 @@ impl PiDesktopApp {
 
     pub(super) fn provider_settings_v2(
         &self,
+        stack_master_rail: bool,
         c: &ThemeColors,
         cx: &mut Context<Self>,
     ) -> AnyElement {
@@ -382,7 +383,7 @@ impl PiDesktopApp {
             )
         };
 
-        let left_rail = self.render_provider_master_rail(&selected_node, c, cx);
+        let left_rail = self.render_provider_master_rail(&selected_node, stack_master_rail, c, cx);
         let right_detail = match &selected_node {
             ProviderNavSelection::AddTemplatePicker => self.render_template_picker_pane(c, cx),
             ProviderNavSelection::Channel(cid) => self.render_channel_unified_pane(cid, c, cx),
@@ -396,9 +397,10 @@ impl PiDesktopApp {
         let split_card = card(c).child(
             div()
                 .w_full()
-                .min_h(px(520.))
-                .h_flex()
-                .items_stretch()
+                .when(!stack_master_rail, |d| {
+                    d.min_h(px(520.)).h_flex().items_stretch()
+                })
+                .when(stack_master_rail, |d| d.v_flex())
                 .child(left_rail)
                 .child(
                     div()
@@ -441,6 +443,7 @@ impl PiDesktopApp {
     fn render_provider_master_rail(
         &self,
         selected_node: &ProviderNavSelection,
+        stacked: bool,
         c: &ThemeColors,
         cx: &mut Context<Self>,
     ) -> Div {
@@ -633,9 +636,9 @@ impl PiDesktopApp {
         }
 
         let mut rail = div()
-            .w(px(212.))
             .flex_shrink_0()
-            .border_r_1()
+            .when(!stacked, |d| d.w(px(216.)).border_r_1())
+            .when(stacked, |d| d.w_full().border_b_1())
             .border_color(rgba(c.settings_border))
             .bg(rgba(c.card_user_bg))
             .p(px(10.))
@@ -1648,7 +1651,7 @@ impl PiDesktopApp {
                                 &self.provider_ui.channel_key_input,
                                 settings_input(
                                     Input::new(&self.provider_ui.channel_key_input),
-                                    px(34.),
+                                    px(32.),
                                     font_size,
                                     c,
                                 )
@@ -2113,7 +2116,7 @@ impl PiDesktopApp {
                             &self.provider_ui.custom_model_input,
                             settings_input(
                                 Input::new(&self.provider_ui.custom_model_input),
-                                px(30.),
+                                px(32.),
                                 small_text,
                                 c,
                             )
@@ -2152,7 +2155,7 @@ impl PiDesktopApp {
                                         &self.provider_ui.model_search_input,
                                         settings_input(
                                             Input::new(&self.provider_ui.model_search_input),
-                                            px(28.),
+                                            px(32.),
                                             small_text,
                                             c,
                                         )
@@ -2345,7 +2348,7 @@ impl PiDesktopApp {
         );
 
         let total_rows = rows.len();
-        let list_height = px((total_rows.min(7) as f32) * 58.0);
+        let list_height = px((total_rows.min(7) as f32) * 60.0);
         let colors_copy = *c;
         let app_entity = cx.entity();
         let reduced_motion = self.preferences.reduced_motion;
@@ -2420,8 +2423,9 @@ impl PiDesktopApp {
                                 };
 
                                 div()
-                                    .h(px(58.))
+                                    .h(px(60.))
                                     .w_full()
+                                    .overflow_hidden()
                                     .h_flex()
                                     .items_center()
                                     .justify_between()
@@ -2436,14 +2440,19 @@ impl PiDesktopApp {
                                             .v_flex()
                                             .flex_1()
                                             .min_w_0()
+                                            .overflow_hidden()
                                             .gap(px(2.))
                                             .child(
                                                 h_flex()
-                                                    .flex_wrap()
+                                                    .w_full()
+                                                    .min_w_0()
+                                                    .overflow_hidden()
                                                     .items_center()
                                                     .gap(px(6.))
                                                     .child(
                                                         div()
+                                                            .min_w_0()
+                                                            .flex_shrink(1.)
                                                             .text_size(font_size)
                                                             .font_medium()
                                                             .text_color(
@@ -2883,7 +2892,7 @@ impl PiDesktopApp {
                             &self.provider_ui.discovery_search_input,
                             settings_input(
                                 Input::new(&self.provider_ui.discovery_search_input),
-                                px(30.),
+                                px(32.),
                                 small_text,
                                 c,
                             )
@@ -3302,7 +3311,7 @@ impl PiDesktopApp {
                                 &self.provider_ui.meta_display_name_input,
                                 settings_input(
                                     Input::new(&self.provider_ui.meta_display_name_input),
-                                    px(30.),
+                                    px(32.),
                                     small_text,
                                     c,
                                 )
@@ -3334,7 +3343,7 @@ impl PiDesktopApp {
                                 &self.provider_ui.meta_context_window_input,
                                 settings_input(
                                     Input::new(&self.provider_ui.meta_context_window_input),
-                                    px(30.),
+                                    px(32.),
                                     small_text,
                                     c,
                                 )
@@ -3366,7 +3375,7 @@ impl PiDesktopApp {
                                 &self.provider_ui.meta_max_output_input,
                                 settings_input(
                                     Input::new(&self.provider_ui.meta_max_output_input),
-                                    px(30.),
+                                    px(32.),
                                     small_text,
                                     c,
                                 )

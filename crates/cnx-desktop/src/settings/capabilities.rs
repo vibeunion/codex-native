@@ -823,25 +823,22 @@ impl PiDesktopApp {
                 self.tr("记忆与迁移", "Memory & Migration"),
             ),
         ];
-        let tab_bar =
-            h_flex()
-                .flex_wrap()
-                .items_center()
-                .gap(px(8.))
-                .children(tabs.into_iter().map(|(tab_idx, id, label)| {
-                    chip_button(
-                        id,
-                        self.settings_ui.extensions_tab == tab_idx,
-                        label,
-                        font_size,
-                        primary,
-                        c,
-                    )
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.settings_ui.extensions_tab = tab_idx;
-                        cx.notify();
-                    }))
-                }));
+        let tab_bar = settings_segmented_tabs(c)
+            .self_start()
+            .children(tabs.into_iter().map(|(tab_idx, id, label)| {
+                chip_button(
+                    id,
+                    self.settings_ui.extensions_tab == tab_idx,
+                    label,
+                    font_size,
+                    primary,
+                    c,
+                )
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.settings_ui.extensions_tab = tab_idx;
+                    cx.notify();
+                }))
+            }));
 
         let plugin_count = self
             .codex_eco
@@ -875,7 +872,7 @@ impl PiDesktopApp {
             _ => div()
                 .v_flex()
                 .gap(px(16.))
-                .child(self.mcp_extensions_card(c, cx))
+                .child(self.mcp_extensions_card(narrow, c, cx))
                 .child(self.workspace_mcp_declarations_card(c, cx))
                 .child(self.ide_bridge_card(c, cx))
                 .child(collapsible_card(
@@ -1106,15 +1103,16 @@ impl PiDesktopApp {
                         }),
                     )),
             )
+            .child(div().h(px(1.)).bg(rgba(c.settings_border)))
             .child(
                 div()
-                    .p_3()
-                    .rounded(px(8.))
-                    .bg(rgba(c.card_user_bg))
+                    .px(px(16.))
+                    .py(px(12.))
                     .h_flex()
+                    .flex_wrap()
                     .items_center()
                     .justify_between()
-                    .gap_3()
+                    .gap(px(12.))
                     .child(
                         div()
                             .v_flex()
@@ -1143,6 +1141,7 @@ impl PiDesktopApp {
                     .child(
                         div()
                             .h_flex()
+                            .flex_wrap()
                             .items_center()
                             .gap(px(6.))
                             .children([0usize, 50, 100, 200].into_iter().map(|n| {
@@ -1164,13 +1163,16 @@ impl PiDesktopApp {
                                 row.child(
                                     div()
                                         .w(px(140.))
-                                        .child(Input::new(&ph_inputs.session_budget_input)),
+                                        .child(self.settings_field(&ph_inputs.session_budget_input, c)),
                                 )
                             })
                             .child(
                                 Button::new("apply-session-budget")
                                     .ghost()
-                                    .xsmall()
+                                    .small()
+                                    .h(px(32.))
+                                    .px(px(12.))
+                                    .rounded(px(8.))
                                     .child(self.tr("应用", "Apply"))
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.apply_session_budget(cx);
@@ -1178,15 +1180,16 @@ impl PiDesktopApp {
                             ),
                     ),
             )
+            .child(div().h(px(1.)).bg(rgba(c.settings_border)))
             .child(
                 div()
-                    .p_3()
-                    .rounded(px(8.))
-                    .bg(rgba(c.card_user_bg))
+                    .px(px(16.))
+                    .py(px(12.))
                     .h_flex()
+                    .flex_wrap()
                     .items_center()
                     .justify_between()
-                    .gap_3()
+                    .gap(px(12.))
                     .child(
                         div()
                             .v_flex()
@@ -1237,13 +1240,13 @@ impl PiDesktopApp {
                         }),
                     )),
             )
+            .child(div().h(px(1.)).bg(rgba(c.settings_border)))
             .child(
                 div()
                     .v_flex()
-                    .gap_2()
-                    .p_3()
-                    .rounded(px(8.))
-                    .bg(rgba(c.card_user_bg))
+                    .gap(px(10.))
+                    .px(px(16.))
+                    .py(px(12.))
                     .child(
                         div()
                             .h_flex()
@@ -1279,12 +1282,15 @@ impl PiDesktopApp {
                                 .child(
                                     div()
                                         .flex_1()
-                                        .child(Input::new(&ph_inputs.dlp_pattern_input)),
+                                        .child(self.settings_field(&ph_inputs.dlp_pattern_input, c)),
                                 )
                                 .child(
                                     Button::new("dlp-pattern-add-btn")
                                         .secondary()
                                         .small()
+                                        .h(px(32.))
+                                        .px(px(12.))
+                                        .rounded(px(8.))
                                         .child(self.tr("添加规则", "Add Pattern"))
                                         .on_click(cx.listener(|this, _, window, cx| {
                                             this.add_dlp_custom_pattern_action(window, cx);
@@ -1345,12 +1351,15 @@ impl PiDesktopApp {
                                 .child(
                                     div()
                                         .flex_1()
-                                        .child(Input::new(&ph_inputs.dlp_test_input)),
+                                        .child(self.settings_field(&ph_inputs.dlp_test_input, c)),
                                 )
                                 .child(
                                     Button::new("dlp-test-run-btn")
                                         .ghost()
                                         .small()
+                                        .h(px(32.))
+                                        .px(px(12.))
+                                        .rounded(px(8.))
                                         .child(self.tr("测试脱敏", "Test Redaction"))
                                         .on_click(cx.listener(|this, _, _, cx| {
                                             this.test_dlp_redaction_action(cx);
@@ -1417,10 +1426,9 @@ impl PiDesktopApp {
             .child(
                 div()
                     .v_flex()
-                    .gap_2()
-                    .p_3()
-                    .rounded(px(8.))
-                    .bg(rgba(c.card_user_bg))
+                    .gap(px(10.))
+                    .px(px(16.))
+                    .py(px(14.))
                     .child(
                         div()
                             .h_flex()
@@ -2665,19 +2673,22 @@ impl PiDesktopApp {
                             row.child(
                                 div()
                                     .w(px(160.))
-                                    .child(Input::new(&sr_inputs.memory_title_input)),
+                                    .child(self.settings_field(&sr_inputs.memory_title_input, c)),
                             )
                             .child(
                                 div()
                                     .flex_1()
                                     .min_w(px(180.))
-                                    .child(Input::new(&sr_inputs.memory_content_input)),
+                                    .child(self.settings_field(&sr_inputs.memory_content_input, c)),
                             )
                         })
                         .child(
                             Button::new("mem-add-btn")
                                 .primary()
                                 .small()
+                                .h(px(32.))
+                                .px(px(12.))
+                                .rounded(px(8.))
                                 .child(self.tr("添加记忆", "Add"))
                                 .on_click(cx.listener(|this, _, window, cx| {
                                     this.add_local_memory_from_inputs(window, cx);
@@ -2739,7 +2750,7 @@ impl PiDesktopApp {
                                     .gap(px(8.))
                                     .when_some(sr_inputs_opt, |row, sr_inputs| {
                                         row.child(div().w(px(240.)).child(
-                                            Input::new(&sr_inputs.memory_search_input).h(px(28.)),
+                                            self.settings_field(&sr_inputs.memory_search_input, c),
                                         ))
                                     })
                                     .child(
@@ -2844,19 +2855,24 @@ impl PiDesktopApp {
                                         .items_center()
                                         .gap(px(6.))
                                         .when_some(sr_inputs_opt, |row, sr_inputs| {
-                                            row.child(div().w(px(150.)).child(Input::new(
+                                            row.child(div().w(px(150.)).child(self.settings_field(
                                                 &sr_inputs.memory_edit_title_input,
+                                                c,
                                             )))
                                             .child(
-                                                div().flex_1().child(Input::new(
+                                                div().flex_1().child(self.settings_field(
                                                     &sr_inputs.memory_edit_content_input,
+                                                    c,
                                                 )),
                                             )
                                         })
                                         .child(
                                             Button::new("mem-edit-save-btn")
                                                 .primary()
-                                                .xsmall()
+                                                .small()
+                                                .h(px(32.))
+                                                .px(px(12.))
+                                                .rounded(px(8.))
                                                 .child(self.tr("保存", "Save"))
                                                 .on_click(cx.listener(|this, _, _, cx| {
                                                     this.save_edit_local_memory(cx);
@@ -2865,7 +2881,10 @@ impl PiDesktopApp {
                                         .child(
                                             Button::new("mem-edit-cancel-btn")
                                                 .ghost()
-                                                .xsmall()
+                                                .small()
+                                                .h(px(32.))
+                                                .px(px(12.))
+                                                .rounded(px(8.))
                                                 .child(self.tr("取消", "Cancel"))
                                                 .on_click(cx.listener(|this, _, _, cx| {
                                                     this.cancel_edit_local_memory(cx);
@@ -3166,16 +3185,18 @@ impl PiDesktopApp {
                             .items_center()
                             .gap(px(6.))
                             .child(
-                                div()
-                                    .flex_1()
-                                    .min_w(px(200.))
-                                    .child(Input::new(&self.git_tools.git_hook_cmd_input)),
+                                div().flex_1().min_w(px(200.)).child(
+                                    self.settings_field(&self.git_tools.git_hook_cmd_input, c),
+                                ),
                             )
                             .child(
                                 Button::new("git-hook-secrets-toggle")
                                     .ghost()
                                     .small()
                                     .selected(self.git_tools.git_hook_secrets)
+                                    .h(px(32.))
+                                    .px(px(12.))
+                                    .rounded(px(8.))
                                     .child(self.tr("密钥泄露拦截", "Secret Scan"))
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.toggle_git_hook_secrets(cx);
@@ -3186,6 +3207,9 @@ impl PiDesktopApp {
                                     .primary()
                                     .small()
                                     .disabled(!status.is_git_repo)
+                                    .h(px(32.))
+                                    .px(px(12.))
+                                    .rounded(px(8.))
                                     .child(self.tr("安装 pre-commit", "Install"))
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.install_managed_pre_commit_hook(cx);
