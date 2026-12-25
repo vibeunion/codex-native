@@ -319,18 +319,32 @@ impl PiDesktopApp {
             || self.overlay_ui.crash_sentinel.safe_mode_active
         {
             let active_safe = self.overlay_ui.crash_sentinel.safe_mode_active;
-            let crashes = self.overlay_ui.crash_sentinel.consecutive_unclean_starts;
+            let details_open = self.overlay_ui.crash_details_expanded;
+            let is_zh = self.language == Language::Chinese;
+            let unclean_exits = self.overlay_ui.crash_sentinel.unclean_exit_streak().max(1);
             let msg = if active_safe {
                 self.tr(
-                    "当前处于安全恢复模式：已临时跳过外部重型 MCP 自启与非信任钩子。",
-                    "Safe Mode active: heavy external MCP auto-launch and untrusted hooks are paused.",
+                    "已启用安全恢复模式：仅本次运行临时跳过外部重型 MCP 自启与非信任钩子（不影响现有对话与文件）。",
+                    "Safe Mode active: skipping heavy external MCP auto-launch and untrusted hooks for this run (chats and files unaffected).",
                 )
                 .to_string()
-            } else if self.language == Language::Chinese {
-                format!("检测到连续 {crashes} 次异常退出，建议一键进入安全恢复模式自救。")
+            } else if is_zh {
+                if unclean_exits <= 1 {
+                    "检测到上次运行异常退出，可展开详情排查原因或启用安全恢复模式。".to_string()
+                } else {
+                    format!(
+                        "检测到连续 {unclean_exits} 次异常退出，可展开详情排查原因或启用安全恢复模式。"
+                    )
+                }
+            } else if unclean_exits <= 1 {
+                "Detected an unclean exit from the previous run; inspect details or enter Safe Mode."
+                    .to_string()
             } else {
-                format!("Detected {crashes} consecutive unclean startups; Safe Mode recovery is available.")
+                format!(
+                    "Detected {unclean_exits} consecutive unclean exits; inspect details or enter Safe Mode."
+                )
             };
+            let incidents = self.overlay_ui.crash_sentinel.recent_unclean_exits.clone();
             dock.child(
                 div()
                     .id("safe-mode-recovery-banner")
@@ -343,60 +357,214 @@ impl PiDesktopApp {
                     .border_1()
                     .border_color(rgb(c.workflow_error))
                     .bg(rgb(c.card_bg))
-                    .h_flex()
-                    .items_center()
-                    .justify_between()
+                    .v_flex()
                     .gap(px(8.))
-                    .child(
-                        div()
-                            .min_w_0()
-                            .flex_1()
-                            .text_size(self.ui_text(12.))
-                            .text_color(rgb(c.text_primary))
-                            .child(msg),
-                    )
                     .child(
                         div()
                             .h_flex()
                             .items_center()
-                            .gap(px(6.))
-                            .when(!active_safe, |row| {
-                                row.child(
-                                    Button::new("safe-mode-enter-btn")
-                                        .primary()
-                                        .xsmall()
-                                        .accessibility_label(
-                                            self.tr("启用安全模式", "Enter Safe Mode"),
-                                        )
-                                        .child(self.tr("启用安全模式", "Enter Safe Mode"))
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            this.enter_crash_safe_mode_action(cx);
-                                        })),
-                                )
-                            })
+                            .justify_between()
+                            .gap(px(8.))
                             .child(
-                                Button::new("safe-mode-copy-diag-btn")
-                                    .outline()
-                                    .xsmall()
-                                    .accessibility_label(
-                                        self.tr("复制崩溃诊断", "Copy Crash Report"),
-                                    )
-                                    .child(self.tr("复制崩溃诊断", "Copy Crash Report"))
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        this.copy_local_diagnostic_report_action(window, cx);
-                                    })),
+                                div()
+                                    .min_w_0()
+                                    .flex_1()
+                                    .text_size(self.ui_text(12.))
+                                    .text_color(rgb(c.text_primary))
+                                    .child(msg),
                             )
                             .child(
-                                Button::new("safe-mode-dismiss-btn")
-                                    .ghost()
-                                    .xsmall()
-                                    .accessibility_label(self.tr("退出提示", "Dismiss"))
-                                    .child(self.tr("退出提示", "Dismiss"))
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.dismiss_crash_safe_mode_banner_action(cx);
-                                    })),
+                                div()
+                                    .h_flex()
+                                    .items_center()
+                                    .gap(px(6.))
+                                    .flex_shrink_0()
+                                    .child(
+                                        Button::new("safe-mode-details-btn")
+                                            .ghost()
+                                            .xsmall()
+                                            .accessibility_label(if details_open {
+                                                self.tr("收起退出详情", "Hide Exit Details")
+                                            } else {
+                                                self.tr("查看退出详情", "View Exit Details")
+                                            })
+                                            .child(if details_open {
+                                                self.tr("收起详情", "Hide Details")
+                                            } else {
+                                                self.tr("查看详情", "Details")
+                                            })
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.overlay_ui.crash_details_expanded =
+                                                    !this.overlay_ui.crash_details_expanded;
+                                                this.notify_composer(cx);
+                                                cx.notify();
+                                            })),
+                                    )
+                                    .when(!active_safe, |row| {
+                                        row.child(
+                                            Button::new("safe-mode-enter-btn")
+                                                .primary()
+                                                .xsmall()
+                                                .accessibility_label(
+                                                    self.tr("启用安全模式", "Enter Safe Mode"),
+                                                )
+                                                .child(self.tr("启用安全模式", "Enter Safe Mode"))
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    this.enter_crash_safe_mode_action(cx);
+                                                })),
+                                        )
+                                    })
+                                    .child(
+                                        Button::new("safe-mode-copy-diag-btn")
+                                            .outline()
+                                            .xsmall()
+                                            .accessibility_label(
+                                                self.tr("复制崩溃诊断", "Copy Crash Report"),
+                                            )
+                                            .child(self.tr("复制崩溃诊断", "Copy Crash Report"))
+                                            .on_click(cx.listener(|this, _, window, cx| {
+                                                this.copy_local_diagnostic_report_action(
+                                                    window, cx,
+                                                );
+                                            })),
+                                    )
+                                    .child(
+                                        Button::new("safe-mode-dismiss-btn")
+                                            .ghost()
+                                            .xsmall()
+                                            .accessibility_label(
+                                                self.tr("忽略异常退出提示", "Dismiss"),
+                                            )
+                                            .child(self.tr("忽略", "Dismiss"))
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.overlay_ui.crash_details_expanded = false;
+                                                this.dismiss_crash_safe_mode_banner_action(cx);
+                                            })),
+                                    ),
                             ),
-                    ),
+                    )
+                    .when(details_open, |card| {
+                        let scope_note = self.tr(
+                            "安全恢复模式说明：仅在本次运行临时跳过外部重型 MCP 服务自启与非信任工作区钩子，不会删除、重置或修改任何现有对话、项目配置与本地文件。",
+                            "Safe Mode scope: temporarily skips heavy external MCP auto-launch and untrusted workspace hooks for this run only; existing chats, project configs, and local files are never modified.",
+                        );
+                        card.child(
+                            div()
+                                .id("safe-mode-recovery-details")
+                                .w_full()
+                                .rounded(px(8.))
+                                .border_1()
+                                .border_color(rgba(c.card_border))
+                                .bg(rgba(c.card_user_bg))
+                                .px(px(10.))
+                                .py(px(8.))
+                                .v_flex()
+                                .gap(px(6.))
+                                .text_size(self.ui_text(11.5))
+                                .child(
+                                    div()
+                                        .text_color(rgba(c.foreground_subtle))
+                                        .child(scope_note),
+                                )
+                                .when(incidents.is_empty(), |panel| {
+                                    panel.child(
+                                        div().text_color(rgba(c.foreground_subtle)).child(self.tr(
+                                            "当前异常计数来自升级前的旧版哨兵记录（当时未保存上下文明细）；后续异常退出将自动在此列出时间、工作区、会话与退出原因，并同步写入 logs/last-crash.log。",
+                                            "This counter came from a legacy sentinel file without incident metadata; future unclean exits automatically record timestamp, workspace, session, and cause here and in logs/last-crash.log.",
+                                        )),
+                                    )
+                                })
+                                .children(incidents.into_iter().take(5).enumerate().map(
+                                    |(idx, inc)| {
+                                        let last_seen = cnx_app::crash_sentinel::format_epoch_utc(
+                                            inc.last_seen_at_epoch_secs,
+                                        );
+                                        let ws = inc
+                                            .workspace
+                                            .as_deref()
+                                            .unwrap_or_else(|| self.tr("未记录工作区", "Unknown workspace"));
+                                        let sess = match (
+                                            inc.session_title.as_deref(),
+                                            inc.session_id.as_deref(),
+                                        ) {
+                                            (Some(title), Some(sid)) => {
+                                                let short_id: String = sid.chars().take(8).collect();
+                                                format!("{title} ({short_id})")
+                                            }
+                                            (Some(title), None) => title.to_string(),
+                                            (None, Some(sid)) => sid.to_string(),
+                                            (None, None) => {
+                                                self.tr("未记录会话", "Unknown session").to_string()
+                                            }
+                                        };
+                                        let exec_tag = if inc.was_executing {
+                                            self.tr("对话执行中", "turn running")
+                                        } else {
+                                            self.tr("空闲状态", "idle")
+                                        };
+                                        let reason_text = match (is_zh, inc.reason_code.as_str()) {
+                                            (true, "unlogged_forced_termination") => {
+                                                "进程未经过正常退出或崩溃捕获即终止（可能为外部结束进程、系统休眠断电或宿主强制关闭）".to_string()
+                                            }
+                                            (true, "windows_console_signal" | "system_or_console_signal") => {
+                                                format!("收到系统或控制台关闭信号：{}", inc.reason_summary)
+                                            }
+                                            (true, "windows_seh_exception") => {
+                                                format!("原生 Windows SEH 异常：{}", inc.reason_summary)
+                                            }
+                                            (true, "rust_panic") => {
+                                                format!("未捕获运行期 Panic：{}", inc.reason_summary)
+                                            }
+                                            (true, "os_crash_dump") => {
+                                                format!("检测到系统崩溃转储：{}", inc.reason_summary)
+                                            }
+                                            _ => inc.reason_summary.clone(),
+                                        };
+                                        let header_line = if is_zh {
+                                            format!(
+                                                "#{} · 最后活动 {} · 工作区：{} · 会话：{}（{}）",
+                                                idx + 1,
+                                                last_seen,
+                                                ws,
+                                                sess,
+                                                exec_tag
+                                            )
+                                        } else {
+                                            format!(
+                                                "#{} · Last active {} · Workspace: {} · Session: {} ({})",
+                                                idx + 1,
+                                                last_seen,
+                                                ws,
+                                                sess,
+                                                exec_tag
+                                            )
+                                        };
+                                        let reason_line = if is_zh {
+                                            format!("原因：{reason_text}")
+                                        } else {
+                                            format!("Cause: {reason_text}")
+                                        };
+                                        div()
+                                            .v_flex()
+                                            .gap(px(2.))
+                                            .pt(px(4.))
+                                            .border_t_1()
+                                            .border_color(rgba(c.card_border))
+                                            .child(
+                                                div()
+                                                    .font_medium()
+                                                    .text_color(rgb(c.text_primary))
+                                                    .child(header_line),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_color(rgba(c.foreground_subtle))
+                                                    .child(reason_line),
+                                            )
+                                    },
+                                )),
+                        )
+                    }),
             )
         } else {
             dock

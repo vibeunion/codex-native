@@ -660,6 +660,7 @@ pub(crate) struct OverlayUiState {
     pub(crate) local_env_test_input: Entity<InputState>,
     pub(crate) handoff_preflight_notice: Option<String>,
     pub(crate) crash_sentinel: cnx_app::crash_sentinel::CrashSentinelState,
+    pub(crate) crash_details_expanded: bool,
     pub(crate) last_design_audit: Option<cnx_runtime::design_audit::DesignAuditReport>,
     pub(crate) background_close_banner_visible: bool,
     pub(crate) active_side_chat: Option<cnx_app::companion_routing::EphemeralSideChatSession>,
@@ -740,4 +741,5 @@ pub(crate) struct PersistenceState {
     pub(crate) storage_error_details_open: bool,
     pub(crate) pending_failed_save: Option<PendingFailedSave>,
     pub(crate) save_task: Option<Task<()>>,
+    pub(crate) delta_save_task: Option<Task<()>>,
 }

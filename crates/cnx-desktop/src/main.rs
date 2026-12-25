@@ -308,12 +308,13 @@ fn main() {
     diagnostics::init_logging();
     diagnostics::install_panic_hook();
     diagnostics::install_native_crash_handler();
-    diagnostics::apply_windows_compat_rendering_env();
     let cli_payload = single_instance::parse_cli_launch_args(std::env::args().skip(1));
     let ipc_sock = single_instance::default_ipc_socket_path();
     if single_instance::try_forward_to_running_instance(&ipc_sock, &cli_payload) {
         return;
     }
+    let _ = diagnostics::init_process_crash_sentinel();
+    diagnostics::apply_windows_compat_rendering_env();
 
     let identity = AppIdentity::from_environment();
     let (url_sender, mut url_receiver) = tokio::sync::mpsc::channel(16);
@@ -424,4 +425,5 @@ fn main() {
         })
         .detach();
     });
+    diagnostics::finalize_process_clean_shutdown();
 }

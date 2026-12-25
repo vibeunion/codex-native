@@ -316,6 +316,7 @@ struct LoadedDesktopDoc {
 #[serde(default)]
 struct SummariesDoc {
     session_summaries: HashMap<String, SessionSummary>,
+    session_files: HashMap<String, String>,
     sessions: HashMap<String, Session>,
 }
 
@@ -979,6 +980,10 @@ impl Store {
                     None => None,
                 };
                 let externalized: HashSet<String> = doc.session_files.keys().cloned().collect();
+                self.reconcile_summaries_with_external_sessions(
+                    &mut doc.session_summaries,
+                    &doc.session_files,
+                );
                 let meta = SavedDesktopMeta {
                     preferences: doc.preferences,
                     session_summaries: doc.session_summaries,
@@ -1022,11 +1027,51 @@ impl Store {
         }
     }
 
+    fn reconcile_summaries_with_external_sessions(
+        &self,
+        summaries: &mut HashMap<String, SessionSummary>,
+        session_files: &HashMap<String, String>,
+    ) {
+        let sessions_dir = self.sessions_dir();
+        if !sessions_dir.is_dir() {
+            return;
+        }
+        for (id, filename) in session_files {
+            let is_safe_name = Path::new(filename)
+                .file_name()
+                .is_some_and(|name| name == OsStr::new(filename.as_str()));
+            if !is_safe_name {
+                continue;
+            }
+            let has_journal = sessions_dir
+                .join(Self::session_journal_filename(id))
+                .is_file();
+            let stale_zero_summary = summaries.get(id).is_none_or(|s| s.message_count == 0)
+                && fs::metadata(sessions_dir.join(filename))
+                    .map(|m| m.len() > 340)
+                    .unwrap_or(false);
+            if !has_journal && !stale_zero_summary {
+                continue;
+            }
+            if let Ok(Some(replayed)) =
+                Self::load_external_session_by_name(&sessions_dir, id, filename)
+            {
+                if !replayed.messages.is_empty() || !summaries.contains_key(id) {
+                    summaries.insert(id.clone(), SessionSummary::from_session(&replayed));
+                }
+            }
+        }
+    }
+
     pub fn load_session_summaries(&self) -> anyhow::Result<Vec<SessionSummary>> {
         match fs::read(&self.path) {
             Ok(bytes) => {
-                let doc: SummariesDoc = serde_json::from_slice(&bytes)?;
-                if !doc.session_summaries.is_empty() {
+                let mut doc: SummariesDoc = serde_json::from_slice(&bytes)?;
+                if !doc.session_summaries.is_empty() || !doc.session_files.is_empty() {
+                    self.reconcile_summaries_with_external_sessions(
+                        &mut doc.session_summaries,
+                        &doc.session_files,
+                    );
                     Ok(doc.session_summaries.into_values().collect())
                 } else {
                     Ok(doc
@@ -1130,7 +1175,7 @@ impl Store {
         let _lock = self.lock_state()?;
         let disk_revision = self.disk_revision()?;
         let observed = *lock_unpoisoned(&self.observed_revision);
-        if disk_revision != observed {
+        if meta.is_some() && disk_revision != observed {
             anyhow::bail!("本地状态已被其他实例更新，请重新打开 / State changed in another instance; reopen before saving");
         }
         let revision = disk_revision
@@ -1943,5 +1988,66 @@ mod lock_recovery_tests {
         );
         let loaded = reopened.load().unwrap();
         assert_eq!(loaded.active_id, "latest-locallow");
+    }
+
+    #[test]
+    fn incremental_session_ops_survive_unclean_exit_and_reconcile_sidebar_summaries() {
+        use super::SessionSaveOp;
+        use cnx_runtime::{Message, Session};
+        use std::collections::{HashMap, HashSet};
+
+        let dir = tempdir().unwrap();
+        let ws = dir.path().join("failure-analysis");
+        let store = Store::for_workspace_in_root(dir.path(), &ws);
+
+        // Initial workspace creation writes an empty 0-message active session shell.
+        let empty_sess = Session::new("sess-438", "New Conversation");
+        let mut initial = SavedDesktop {
+            active_id: empty_sess.id.clone(),
+            ..Default::default()
+        };
+        initial
+            .sessions
+            .insert(empty_sess.id.clone(), empty_sess.clone());
+        store.save(&initial).unwrap();
+
+        // Mid-turn incremental flushes write TailDelta journal entries without rewriting desktop.json,
+        // even if observed_revision on an independent handle is uninitialized.
+        let streaming_handle = Store::for_workspace_in_root(dir.path(), &ws);
+        let mut ops = HashMap::new();
+        ops.insert(
+            "sess-438".to_string(),
+            SessionSaveOp::TailDelta {
+                title: "Analyze failure report".to_string(),
+                updated_at: 1_798_103_309_000,
+                tail_messages: vec![
+                    (0, Message::user("Inspect failure root cause")),
+                    (
+                        1,
+                        Message::assistant("Partial streaming response before power cut"),
+                    ),
+                ],
+            },
+        );
+        streaming_handle
+            .save_session_ops_only(&ops, &HashSet::new())
+            .unwrap();
+
+        // Next startup must recover both the active messages and non-zero sidebar SessionSummary.
+        let reopened = Store::for_workspace_in_root(dir.path(), &ws);
+        let summaries = reopened.load_session_summaries().unwrap();
+        assert_eq!(summaries.len(), 1);
+        assert_eq!(summaries[0].id, "sess-438");
+        assert_eq!(summaries[0].title, "Analyze failure report");
+        assert_eq!(summaries[0].message_count, 2);
+
+        let (meta, active_opt, _, _) = reopened.load_metadata_and_active().unwrap();
+        assert_eq!(meta.session_summaries["sess-438"].message_count, 2);
+        let active = active_opt.expect("active session recovered");
+        assert_eq!(active.messages.len(), 2);
+        assert_eq!(
+            active.messages[1].content,
+            "Partial streaming response before power cut"
+        );
     }
 }

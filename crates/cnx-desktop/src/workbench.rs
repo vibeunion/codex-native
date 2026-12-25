@@ -1457,6 +1457,7 @@ impl Render for PiDesktopApp {
         };
         div()
             .id("pi-workbench")
+            .role(gpui::Role::Application)
             .key_context("Desktop")
             .track_focus(&self.scroll_ui.root_focus)
             .on_action(

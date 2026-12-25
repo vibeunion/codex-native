@@ -1,5 +1,5 @@
 //! Debug/performance diagnostics: optional frame-time HUD, rotating log file,
-//! panic crash capture (`logs/last-crash.log`), Windows `%LOCALAPPDATA%\CrashDumps`
+//! panic/SEH/unlogged-exit capture (`logs/last-crash.log`), Windows `%LOCALAPPDATA%\CrashDumps`
 //! inspection, and a redacted report that can be copied from the UI or printed via
 //! `codex-native --debug-info`.
 
@@ -13,9 +13,11 @@ use tracing_subscriber::EnvFilter;
 const LOG_DIR_NAME: &str = "logs";
 const LOG_FILE_NAME: &str = "codex-native.log";
 const LAST_CRASH_FILE_NAME: &str = "last-crash.log";
+const LAST_SIGNAL_BREADCRUMB_FILE: &str = "last_signal_exit.txt";
 const MAX_LOG_BYTES: u64 = 5 * 1024 * 1024;
 const LOG_TAIL_LINES: usize = 80;
-const CRASH_LOG_TAIL_LINES: usize = 45;
+const CRASH_LOG_TAIL_LINES: usize = 55;
+const BACKFILL_PRIOR_LOG_LINES: usize = 25;
 pub(crate) const WINDOWS_DISABLE_DCOMP_FLAG_FILE: &str = "windows-disable-dcomp";
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -39,7 +41,7 @@ pub(crate) fn should_fallback_dcomp_from_sentinel(
 ) -> bool {
     sentinel.safe_mode_recommended
         || sentinel.safe_mode_active
-        || (sentinel.in_progress && sentinel.consecutive_unclean_starts >= 1)
+        || (sentinel.in_progress && sentinel.consecutive_unclean_starts >= 2)
 }
 
 #[cfg(any(target_os = "windows", test))]
@@ -80,13 +82,17 @@ pub(crate) fn record_startup_failure(context: &str, detail: &str) {
     let identity = cnx_runtime::AppIdentity::from_environment();
     let report = format!(
         "timestamp_unix={unix_secs}\n\
+         timestamp_utc={}\n\
          app={} v{}\n\
+         pid={}\n\
          os_arch={}/{}\n\
          kind=startup_failure\n\
          context={context}\n\
          message={detail}\n",
+        cnx_app::crash_sentinel::format_epoch_utc(unix_secs),
         identity.brand_name,
         env!("CARGO_PKG_VERSION"),
+        std::process::id(),
         std::env::consts::OS,
         std::env::consts::ARCH,
     );
@@ -96,6 +102,268 @@ pub(crate) fn record_startup_failure(context: &str, detail: &str) {
             let _ = std::fs::create_dir_all(parent);
         }
         let _ = cnx_protocol::paths::write_atomic_file_secure(&crash_path, report.as_bytes(), true);
+    }
+}
+
+fn signal_breadcrumb_path_in_root(state_root: &Path) -> PathBuf {
+    state_root.join(LAST_SIGNAL_BREADCRUMB_FILE)
+}
+
+fn parse_key_value_field<'a>(text: &'a str, key: &str) -> Option<&'a str> {
+    let prefix = format!("{key}=");
+    text.lines()
+        .find_map(|line| line.trim().strip_prefix(&prefix))
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+}
+
+pub(crate) fn inspect_unclean_exit_hint_in_paths(
+    state_root: &Path,
+    prev_started_at: u64,
+    crash_log_path: Option<&Path>,
+    crash_dumps: &[(String, u64, u64)],
+) -> cnx_app::crash_sentinel::UncleanExitHint {
+    let mut hint = cnx_app::crash_sentinel::UncleanExitHint::default();
+
+    if let Some(crash_path) = crash_log_path {
+        if let Ok(bytes) = std::fs::read(crash_path) {
+            let text = String::from_utf8_lossy(&bytes);
+            let trimmed = text.trim();
+            if !trimmed.is_empty() {
+                let kind = parse_key_value_field(trimmed, "kind").unwrap_or("rust_panic");
+                let embedded_ts = parse_key_value_field(trimmed, "timestamp_unix")
+                    .and_then(|v| v.parse::<u64>().ok());
+                let file_mtime = std::fs::metadata(crash_path)
+                    .ok()
+                    .and_then(|m| m.modified().ok())
+                    .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                    .map(|d| d.as_secs())
+                    .unwrap_or(0);
+                let effective_ts = embedded_ts.unwrap_or(file_mtime);
+                let is_fresh_trap = kind != "unclean_exit_detected_on_startup"
+                    && (prev_started_at == 0 || effective_ts >= prev_started_at);
+                if is_fresh_trap {
+                    hint.has_fresh_crash_log = true;
+                    hint.reason_code = Some(kind.to_string());
+                    let summary = match kind {
+                        "windows_seh_exception" => {
+                            let code = parse_key_value_field(trimmed, "exception_code")
+                                .unwrap_or("unknown");
+                            let module = parse_key_value_field(trimmed, "faulting_module")
+                                .unwrap_or("unknown_module");
+                            format!("Native Windows SEH exception {code} in {module}")
+                        }
+                        "startup_failure" => {
+                            let ctx =
+                                parse_key_value_field(trimmed, "context").unwrap_or("startup");
+                            let msg = parse_key_value_field(trimmed, "message")
+                                .unwrap_or("fatal startup error");
+                            format!("Startup failure ({ctx}): {msg}")
+                        }
+                        _ => {
+                            let loc =
+                                parse_key_value_field(trimmed, "location").unwrap_or("unknown");
+                            let msg = parse_key_value_field(trimmed, "message")
+                                .unwrap_or("unhandled Rust panic");
+                            format!("Unhandled panic at {loc}: {msg}")
+                        }
+                    };
+                    hint.reason_summary = Some(summary);
+                }
+            }
+        }
+    }
+
+    let sig_path = signal_breadcrumb_path_in_root(state_root);
+    if sig_path.is_file() {
+        if let Ok(sig_raw) = std::fs::read_to_string(&sig_path) {
+            if !hint.has_fresh_crash_log {
+                let ctrl_name =
+                    parse_key_value_field(&sig_raw, "ctrl_name").unwrap_or("OS_CLOSE_SIGNAL");
+                hint.reason_code = Some("windows_console_signal".to_string());
+                hint.reason_summary = Some(format!(
+                    "Windows console/system close signal ({ctrl_name}) interrupted process before clean shutdown completed"
+                ));
+            }
+        }
+        let _ = std::fs::remove_file(&sig_path);
+    }
+
+    if !hint.has_fresh_crash_log && hint.reason_code.is_none() {
+        if let Some((dump_name, dump_bytes, dump_mtime)) = crash_dumps
+            .iter()
+            .find(|(_, _, mtime)| prev_started_at == 0 || *mtime >= prev_started_at)
+        {
+            hint.reason_code = Some("os_crash_dump".to_string());
+            hint.reason_summary = Some(format!(
+                "OS crash minidump detected: {dump_name} ({dump_bytes} B, {})",
+                cnx_app::crash_sentinel::format_epoch_utc(*dump_mtime)
+            ));
+        }
+    }
+
+    hint
+}
+
+fn build_unlogged_unclean_exit_report(
+    identity_brand: &str,
+    incident: &cnx_app::crash_sentinel::UncleanExitRecord,
+    prior_log_tail: &str,
+) -> String {
+    let mut out = format!(
+        "timestamp_unix={}\n\
+         timestamp_utc={}\n\
+         app={} v{}\n\
+         os_arch={}/{}\n\
+         kind=unclean_exit_detected_on_startup\n\
+         previous_pid={}\n\
+         previous_version={}\n\
+         previous_started_at_unix={}\n\
+         previous_started_at_utc={}\n\
+         previous_last_seen_unix={}\n\
+         previous_last_seen_utc={}\n\
+         previous_workspace={}\n\
+         previous_session_id={}\n\
+         previous_session_title={}\n\
+         previous_turn_was_executing={}\n\
+         reason_code={}\n\
+         message={}\n",
+        incident.detected_at_epoch_secs,
+        cnx_app::crash_sentinel::format_epoch_utc(incident.detected_at_epoch_secs),
+        identity_brand,
+        env!("CARGO_PKG_VERSION"),
+        std::env::consts::OS,
+        std::env::consts::ARCH,
+        incident
+            .pid
+            .map(|p| p.to_string())
+            .unwrap_or_else(|| "unknown".into()),
+        incident.app_version.as_deref().unwrap_or("unknown"),
+        incident.started_at_epoch_secs,
+        cnx_app::crash_sentinel::format_epoch_utc(incident.started_at_epoch_secs),
+        incident.last_seen_at_epoch_secs,
+        cnx_app::crash_sentinel::format_epoch_utc(incident.last_seen_at_epoch_secs),
+        incident.workspace.as_deref().unwrap_or("(none)"),
+        incident.session_id.as_deref().unwrap_or("(none)"),
+        incident.session_title.as_deref().unwrap_or("(none)"),
+        incident.was_executing,
+        incident.reason_code,
+        incident.reason_summary,
+    );
+    let trimmed_tail = prior_log_tail.trim();
+    if !trimmed_tail.is_empty() {
+        out.push_str("prior_log_tail:\n");
+        out.push_str(trimmed_tail);
+        out.push('\n');
+    }
+    out
+}
+
+fn read_prior_log_tail(max_lines: usize) -> String {
+    let Some(path) = log_file_path() else {
+        return String::new();
+    };
+    let Ok(bytes) = std::fs::read(&path) else {
+        return String::new();
+    };
+    let text = String::from_utf8_lossy(&bytes);
+    let lines: Vec<&str> = text.lines().filter(|l| !l.trim().is_empty()).collect();
+    let start = lines.len().saturating_sub(max_lines);
+    lines[start..].join("\n")
+}
+
+/// Marks primary desktop process startup once per OS process, inspects any prior
+/// abnormal exit, backfills `logs/last-crash.log` when the previous process disappeared
+/// without hitting a Rust panic or SEH trap, and emits a structured startup log entry.
+pub(crate) fn init_process_crash_sentinel() -> cnx_app::crash_sentinel::CrashSentinelState {
+    let state_root = desktop_state::state_root();
+    let now_secs = desktop_state::now();
+    let pid = std::process::id();
+    let prev = cnx_app::crash_sentinel::load_crash_sentinel_in_root(&state_root);
+    let crash_path = last_crash_log_path();
+    let dumps = windows_crash_dumps_dir()
+        .map(|dir| scan_crash_dumps_in_dir(&dir, &current_exe_stem()))
+        .unwrap_or_default();
+    let prior_log_tail = if prev.in_progress {
+        read_prior_log_tail(BACKFILL_PRIOR_LOG_LINES)
+    } else {
+        let _ = std::fs::remove_file(signal_breadcrumb_path_in_root(&state_root));
+        String::new()
+    };
+    let hint = if prev.in_progress {
+        inspect_unclean_exit_hint_in_paths(
+            &state_root,
+            prev.last_started_at_epoch_secs,
+            crash_path.as_deref(),
+            &dumps,
+        )
+    } else {
+        cnx_app::crash_sentinel::UncleanExitHint::default()
+    };
+    let (sentinel, recorded_incident) =
+        cnx_app::crash_sentinel::ensure_process_startup_marked_in_root(
+            &state_root,
+            now_secs,
+            pid,
+            env!("CARGO_PKG_VERSION"),
+            &hint,
+        );
+
+    if let Some(ref incident) = recorded_incident {
+        tracing::warn!(
+            previous_pid = ?incident.pid,
+            previous_version = ?incident.app_version,
+            previous_started_utc = %cnx_app::crash_sentinel::format_epoch_utc(incident.started_at_epoch_secs),
+            previous_last_seen_utc = %cnx_app::crash_sentinel::format_epoch_utc(incident.last_seen_at_epoch_secs),
+            previous_workspace = ?incident.workspace,
+            previous_session_id = ?incident.session_id,
+            was_executing = incident.was_executing,
+            reason_code = %incident.reason_code,
+            reason = %incident.reason_summary,
+            "Detected unclean exit from previous desktop session"
+        );
+        if !hint.has_fresh_crash_log {
+            if let Some(ref target_crash_path) = crash_path {
+                if let Some(parent) = target_crash_path.parent() {
+                    let _ = std::fs::create_dir_all(parent);
+                }
+                let identity = cnx_runtime::AppIdentity::from_environment();
+                let report = build_unlogged_unclean_exit_report(
+                    &identity.brand_name,
+                    incident,
+                    &prior_log_tail,
+                );
+                let _ = cnx_protocol::paths::write_atomic_file_secure(
+                    target_crash_path,
+                    report.as_bytes(),
+                    true,
+                );
+            }
+        }
+    }
+
+    tracing::info!(
+        pid,
+        version = env!("CARGO_PKG_VERSION"),
+        consecutive_unclean_starts = sentinel.consecutive_unclean_starts,
+        safe_mode_recommended = sentinel.safe_mode_recommended,
+        safe_mode_active = sentinel.safe_mode_active,
+        "Desktop process startup sentinel initialized"
+    );
+    sentinel
+}
+
+/// Marks the desktop process as cleanly exited and removes any transient signal breadcrumb.
+pub(crate) fn finalize_process_clean_shutdown() {
+    let state_root = desktop_state::state_root();
+    let _ = std::fs::remove_file(signal_breadcrumb_path_in_root(&state_root));
+    let state =
+        cnx_app::crash_sentinel::mark_clean_shutdown_in_root(&state_root, desktop_state::now());
+    if !state.in_progress {
+        tracing::info!(
+            pid = std::process::id(),
+            "Desktop process clean shutdown recorded"
+        );
     }
 }
 
@@ -194,14 +462,19 @@ pub(crate) fn install_panic_hook() {
             let backtrace = std::backtrace::Backtrace::force_capture();
             let report = format!(
                 "timestamp_unix={unix_secs}\n\
+                 timestamp_utc={}\n\
+                 kind=rust_panic\n\
                  app={} v{}\n\
+                 pid={}\n\
                  os_arch={}/{}\n\
                  thread={thread_name}\n\
                  location={location}\n\
                  message={message}\n\
                  backtrace:\n{backtrace}\n",
+                cnx_app::crash_sentinel::format_epoch_utc(unix_secs),
                 identity.brand_name,
                 env!("CARGO_PKG_VERSION"),
+                std::process::id(),
                 std::env::consts::OS,
                 std::env::consts::ARCH,
             );
@@ -319,10 +592,39 @@ fn format_native_exception_report_into<const N: usize>(
     out.push_str("\n");
 }
 
-/// Installs a native Windows SEH unhandled-exception filter so non-panic native
-/// crashes (Access Violation, D3D11/DXGI driver exceptions, stack overflow) write
-/// exception code, thread ID, and faulting module + RVA to `logs/last-crash.log`
-/// using stack-only buffers before WER handles the crash.
+#[cfg(any(target_os = "windows", test))]
+fn console_ctrl_event_name(ctrl_type: u32) -> &'static str {
+    match ctrl_type {
+        0 => "CTRL_C_EVENT",
+        1 => "CTRL_BREAK_EVENT",
+        2 => "CTRL_CLOSE_EVENT",
+        5 => "CTRL_LOGOFF_EVENT",
+        6 => "CTRL_SHUTDOWN_EVENT",
+        _ => "CTRL_UNKNOWN_EVENT",
+    }
+}
+
+#[cfg(any(target_os = "windows", test))]
+fn format_console_ctrl_breadcrumb_into<const N: usize>(
+    out: &mut StackAsciiBuf<N>,
+    version: &str,
+    ctrl_type: u32,
+    thread_id: u32,
+) {
+    out.push_str("kind=windows_console_ctrl_signal\nversion=");
+    out.push_str(version);
+    out.push_str("\nctrl_type=");
+    out.push_dec_u32(ctrl_type);
+    out.push_str("\nctrl_name=");
+    out.push_str(console_ctrl_event_name(ctrl_type));
+    out.push_str("\nthread_id=");
+    out.push_dec_u32(thread_id);
+    out.push_str("\n");
+}
+
+/// Installs a native Windows SEH unhandled-exception filter and console/system
+/// shutdown control handler so non-panic native crashes and forced console/OS
+/// shutdown signals leave stack-safe diagnostic evidence on disk.
 pub(crate) fn install_native_crash_handler() {
     #[cfg(target_os = "windows")]
     {
@@ -340,6 +642,7 @@ mod windows_seh {
 
     static CRASH_LOG_PATH_W: OnceLock<Vec<u16>> = OnceLock::new();
     static DCOMP_FLAG_PATH_W: OnceLock<Vec<u16>> = OnceLock::new();
+    static SIGNAL_BREADCRUMB_PATH_W: OnceLock<Vec<u16>> = OnceLock::new();
 
     const EXCEPTION_CONTINUE_SEARCH: i32 = 0;
     const GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT: u32 = 0x0000_0002;
@@ -367,12 +670,14 @@ mod windows_seh {
     }
 
     type UnhandledExceptionFilter = unsafe extern "system" fn(*const ExceptionPointers) -> i32;
+    type HandlerRoutine = unsafe extern "system" fn(u32) -> i32;
 
     #[link(name = "kernel32")]
     extern "system" {
         fn SetUnhandledExceptionFilter(
             lp_top_level_exception_filter: Option<UnhandledExceptionFilter>,
         ) -> *const c_void;
+        fn SetConsoleCtrlHandler(handler_routine: Option<HandlerRoutine>, add: i32) -> i32;
         fn GetCurrentThreadId() -> u32;
         fn GetModuleHandleExW(
             dw_flags: u32,
@@ -428,6 +733,16 @@ mod windows_seh {
             null_mut(),
         );
         let _ = CloseHandle(handle);
+    }
+
+    unsafe extern "system" fn console_ctrl_handler(ctrl_type: u32) -> i32 {
+        let tid = GetCurrentThreadId();
+        let mut buf = StackAsciiBuf::<256>::new();
+        format_console_ctrl_breadcrumb_into(&mut buf, env!("CARGO_PKG_VERSION"), ctrl_type, tid);
+        if let Some(sig_path_w) = SIGNAL_BREADCRUMB_PATH_W.get() {
+            write_bytes_wide(sig_path_w, buf.as_bytes());
+        }
+        0
     }
 
     unsafe extern "system" fn unhandled_exception_filter(info: *const ExceptionPointers) -> i32 {
@@ -513,8 +828,13 @@ mod windows_seh {
                 let _ = DCOMP_FLAG_PATH_W
                     .set(to_wide_nul(&data_dir.join(WINDOWS_DISABLE_DCOMP_FLAG_FILE)));
             }
+            let state_root = desktop_state::state_root();
+            let _ = std::fs::create_dir_all(&state_root);
+            let _ = SIGNAL_BREADCRUMB_PATH_W
+                .set(to_wide_nul(&signal_breadcrumb_path_in_root(&state_root)));
             unsafe {
                 let _ = SetUnhandledExceptionFilter(Some(unhandled_exception_filter));
+                let _ = SetConsoleCtrlHandler(Some(console_ctrl_handler), 1);
             }
         });
     }
@@ -657,13 +977,13 @@ fn open_log_file(path: &Path) -> Option<std::fs::File> {
 }
 
 /// Install structured logging to stderr and a rotating file under the managed
-/// data directory. GUI-subsystem Windows builds have no visible stderr, so the
-/// file is what makes startup/GPU/driver logs retrievable.
+/// data directory. Suppresses per-frame `gpui::window::a11y` focus-node `INFO`
+/// spam by default so lifecycle and error logs are never drowned out.
 pub(crate) fn init_logging() {
     let default_filter = if debug_mode_enabled() {
-        "debug"
+        "debug,gpui::window::a11y=warn,gpui_fast::window::a11y=warn"
     } else {
-        "info"
+        "info,gpui::window::a11y=warn,gpui_fast::window::a11y=warn"
     };
     let filter =
         EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new(default_filter));
@@ -741,8 +1061,57 @@ impl RuntimeDebugSnapshot {
 }
 
 fn append_crash_diagnostics(out: &mut String) {
+    let sentinel =
+        cnx_app::crash_sentinel::load_crash_sentinel_in_root(&desktop_state::state_root());
     let artifacts = inspect_recent_crash_artifacts();
-    out.push_str("\n### Crash & Dump Diagnostics\n");
+    out.push_str("\n### Startup Sentinel & Crash Diagnostics\n");
+    out.push_str(&format!(
+        "- **Startup Sentinel**: unclean_starts={} unclean_exit_streak={} in_progress={} safe_mode_recommended={} safe_mode_active={}\n",
+        sentinel.consecutive_unclean_starts,
+        sentinel.unclean_exit_streak(),
+        sentinel.in_progress,
+        sentinel.safe_mode_recommended,
+        sentinel.safe_mode_active,
+    ));
+    out.push_str(&format!(
+        "- **Current Process / Last Clean Exit**: pid={} started={} last_clean_exit={}\n",
+        sentinel
+            .last_pid
+            .map(|p| p.to_string())
+            .unwrap_or_else(|| std::process::id().to_string()),
+        cnx_app::crash_sentinel::format_epoch_utc(sentinel.last_started_at_epoch_secs),
+        sentinel
+            .last_clean_exit_at_epoch_secs
+            .map(cnx_app::crash_sentinel::format_epoch_utc)
+            .unwrap_or_else(|| "none".into()),
+    ));
+    if sentinel.recent_unclean_exits.is_empty() {
+        out.push_str("- **Recorded Unclean Exits**: none\n");
+    } else {
+        out.push_str(&format!(
+            "- **Recorded Unclean Exits ({} recent)**:\n",
+            sentinel.recent_unclean_exits.len()
+        ));
+        for (idx, inc) in sentinel.recent_unclean_exits.iter().take(5).enumerate() {
+            out.push_str(&format!(
+                "  {}. last_seen=`{}` (started=`{}`, detected=`{}`) pid={} v={} executing={} workspace=`{}` session=`{}` (`{}`) reason=`{}` — {}\n",
+                idx + 1,
+                cnx_app::crash_sentinel::format_epoch_utc(inc.last_seen_at_epoch_secs),
+                cnx_app::crash_sentinel::format_epoch_utc(inc.started_at_epoch_secs),
+                cnx_app::crash_sentinel::format_epoch_utc(inc.detected_at_epoch_secs),
+                inc.pid
+                    .map(|p| p.to_string())
+                    .unwrap_or_else(|| "n/a".into()),
+                inc.app_version.as_deref().unwrap_or("n/a"),
+                inc.was_executing,
+                inc.workspace.as_deref().unwrap_or("n/a"),
+                inc.session_title.as_deref().unwrap_or("n/a"),
+                inc.session_id.as_deref().unwrap_or("n/a"),
+                inc.reason_code,
+                inc.reason_summary,
+            ));
+        }
+    }
     let crash_log_display = last_crash_log_path()
         .map(|p| p.display().to_string())
         .unwrap_or_else(|| "(unavailable)".into());
@@ -768,7 +1137,7 @@ fn append_crash_diagnostics(out: &mut String) {
                 let lines: Vec<&str> = text.lines().collect();
                 let end = lines.len().min(CRASH_LOG_TAIL_LINES);
                 out.push_str(&format!(
-                    "\n#### Last Panic Excerpt (first {end} lines)\n```\n{}\n```\n",
+                    "\n#### Last Crash / Unclean Exit Excerpt (first {end} lines)\n```\n{}\n```\n",
                     lines[..end].join("\n")
                 ));
             }
@@ -895,8 +1264,10 @@ pub(crate) fn collect_debug_info(
 #[cfg(test)]
 mod tests {
     use super::{
-        format_native_exception_report_into, resolve_disable_direct_composition,
-        scan_crash_dumps_in_dir, should_fallback_dcomp_from_sentinel, StackAsciiBuf,
+        build_unlogged_unclean_exit_report, format_console_ctrl_breadcrumb_into,
+        format_native_exception_report_into, inspect_unclean_exit_hint_in_paths,
+        resolve_disable_direct_composition, scan_crash_dumps_in_dir,
+        should_fallback_dcomp_from_sentinel, signal_breadcrumb_path_in_root, StackAsciiBuf,
     };
 
     #[test]
@@ -933,8 +1304,14 @@ mod tests {
 
         let clean = cnx_app::crash_sentinel::CrashSentinelState::default();
         assert!(!should_fallback_dcomp_from_sentinel(&clean));
-        let unclean = cnx_app::crash_sentinel::CrashSentinelState {
+        let first_normal_start = cnx_app::crash_sentinel::CrashSentinelState {
             consecutive_unclean_starts: 1,
+            in_progress: true,
+            ..Default::default()
+        };
+        assert!(!should_fallback_dcomp_from_sentinel(&first_normal_start));
+        let unclean = cnx_app::crash_sentinel::CrashSentinelState {
+            consecutive_unclean_starts: 2,
             in_progress: true,
             ..Default::default()
         };
@@ -942,7 +1319,7 @@ mod tests {
     }
 
     #[test]
-    fn format_native_exception_report_writes_stack_only_ascii() {
+    fn format_native_exception_and_console_ctrl_reports_write_stack_only_ascii() {
         let mut buf = StackAsciiBuf::<512>::new();
         format_native_exception_report_into(
             &mut buf,
@@ -958,6 +1335,49 @@ mod tests {
         assert!(text.contains("exception_code=0xC0000005"));
         assert!(text.contains("thread_id=4242"));
         assert!(text.contains("faulting_module=C:\\Windows\\System32\\d3d11.dll"));
+
+        let mut sig_buf = StackAsciiBuf::<256>::new();
+        format_console_ctrl_breadcrumb_into(&mut sig_buf, "0.40.17", 6, 77);
+        let sig_text = std::str::from_utf8(sig_buf.as_bytes()).unwrap();
+        assert!(sig_text.contains("kind=windows_console_ctrl_signal"));
+        assert!(sig_text.contains("ctrl_name=CTRL_SHUTDOWN_EVENT"));
+    }
+
+    #[test]
+    fn inspect_unclean_exit_hint_and_backfill_report_cover_signal_and_forced_kill() {
+        let dir = tempfile::tempdir().unwrap();
+        let sig_path = signal_breadcrumb_path_in_root(dir.path());
+        std::fs::write(
+            &sig_path,
+            "kind=windows_console_ctrl_signal\nctrl_name=CTRL_CLOSE_EVENT\n",
+        )
+        .unwrap();
+        let hint = inspect_unclean_exit_hint_in_paths(dir.path(), 100, None, &[]);
+        assert!(!hint.has_fresh_crash_log);
+        assert_eq!(hint.reason_code.as_deref(), Some("windows_console_signal"));
+        assert!(!sig_path.exists());
+
+        let (_, inc) = cnx_app::crash_sentinel::mark_startup_begin_with_hint_in_root(
+            dir.path(),
+            100,
+            Some(8888),
+            Some("0.40.17"),
+            &cnx_app::crash_sentinel::UncleanExitHint::default(),
+        );
+        assert!(inc.is_none());
+        let (_, inc2) = cnx_app::crash_sentinel::mark_startup_begin_with_hint_in_root(
+            dir.path(),
+            200,
+            Some(9999),
+            Some("0.40.17"),
+            &hint,
+        );
+        let report =
+            build_unlogged_unclean_exit_report("Anyong", &inc2.unwrap(), "2026-12-24 INFO turn");
+        assert!(report.contains("kind=unclean_exit_detected_on_startup"));
+        assert!(report.contains("previous_pid=8888"));
+        assert!(report.contains("reason_code=windows_console_signal"));
+        assert!(report.contains("CTRL_CLOSE_EVENT"));
     }
 
     #[test]

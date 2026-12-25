@@ -771,13 +771,14 @@ impl PiDesktopApp {
             self.sidebar.selected_nav = "chat";
         }
         self.sync_active_run_view();
+        self.record_turn_started_diagnostics(&session_id, needs_async_mentions);
+        self.persist_active_session();
+        cx.emit(projects::ProjectEvent::RefreshTree);
+        if self.persistence.storage_read_failed {
+            self.fail_unsaved_run_for_session(&session_id, cx);
+            return;
+        }
         if !needs_async_mentions {
-            self.persist_active_session();
-            cx.emit(projects::ProjectEvent::RefreshTree);
-            if self.persistence.storage_read_failed {
-                self.fail_unsaved_run_for_session(&session_id, cx);
-                return;
-            }
             if is_active {
                 self.scroll_ui.scroll_pinned = true;
                 self.scroll_ui
@@ -828,7 +829,6 @@ impl PiDesktopApp {
                 .set_follow_mode(gpui::FollowMode::Tail);
             self.scroll_ui.transcript_list.scroll_to_end();
         }
-        cx.emit(projects::ProjectEvent::RefreshTree);
         cx.notify();
         let mention_input = self.prepare_mention_expansion_input(&session_id, cx);
         let worker = self.runtime.spawn(expand_virtual_mentions_async(
