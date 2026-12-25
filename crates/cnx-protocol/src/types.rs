@@ -148,6 +148,25 @@ impl Default for SessionSource {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
+pub enum SessionInitiator {
+    #[default]
+    User,
+    Automation,
+    AgentDelegated,
+    Imported,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+pub enum SidebarSourceFilter {
+    #[default]
+    All,
+    UserOnly,
+    AgentAndAuto,
+    DraftsOnly,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum ReasoningEffort {
     #[default]
     Default,

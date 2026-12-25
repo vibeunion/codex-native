@@ -786,6 +786,8 @@ impl PiDesktopApp {
         if !session.engine.is_compiled() {
             session.set_engine(cnx_runtime::EngineKind::default());
         }
+        session.initiator = cnx_protocol::SessionInitiator::Imported;
+        session.initiator_label = None;
         self.persist_active_session();
         self.remember_scroll();
         let id = session.id.clone();

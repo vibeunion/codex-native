@@ -262,7 +262,19 @@ enum StreamCallbackDisposition {
     FatalStop,
 }
 
-fn classify_stream_callback_error(kind: ErrorKind) -> StreamCallbackDisposition {
+fn classify_stream_callback_error(kind: ErrorKind, message: &str) -> StreamCallbackDisposition {
+    let lower = message.to_ascii_lowercase();
+    if lower.contains("stream invalidated") || lower.contains("audclnt_e_device_invalidated") {
+        return StreamCallbackDisposition::RebuildStream;
+    }
+    if lower.contains("buffer underrun or overrun")
+        || lower.contains("underrun")
+        || lower.contains("overrun")
+        || lower.contains("data discontinuity")
+        || lower.contains("audclnt_s_buffer_empty")
+    {
+        return StreamCallbackDisposition::TransientContinue;
+    }
     match kind {
         ErrorKind::Xrun | ErrorKind::DeviceChanged | ErrorKind::RealtimeDenied => {
             StreamCallbackDisposition::TransientContinue
@@ -291,18 +303,25 @@ fn preferred_wasapi_buffer_frames(sample_rate: u32, supported_buffer: &Supported
 fn preferred_input_stream_configs_for_platform(
     supported: &SupportedStreamConfig,
     is_windows: bool,
+    prefer_default_buffer: bool,
 ) -> Vec<StreamConfig> {
     let default_cfg: StreamConfig = (*supported).into();
     if !is_windows {
         return vec![default_cfg];
     }
     let mut out = Vec::with_capacity(3);
+    if prefer_default_buffer {
+        out.push(default_cfg);
+    }
     let frames = preferred_wasapi_buffer_frames(supported.sample_rate(), supported.buffer_size());
     if frames > 0 {
-        out.push(StreamConfig {
+        let cfg = StreamConfig {
             buffer_size: BufferSize::Fixed(frames),
             ..default_cfg
-        });
+        };
+        if !out.contains(&cfg) {
+            out.push(cfg);
+        }
     }
     if let SupportedBufferSize::Range { min, max } = *supported.buffer_size() {
         let clamped = max.max(min).max(1);
@@ -326,6 +345,7 @@ struct StreamMonitorState {
     fatal_stop: AtomicBool,
     fatal_emitted: AtomicBool,
     transient_notices: AtomicUsize,
+    received_samples: AtomicBool,
 }
 
 struct OpenedInputStream {
@@ -338,6 +358,7 @@ struct OpenedInputStream {
 fn open_active_input_stream(
     host: &cpal::Host,
     events: &Arc<Mutex<VecDeque<VoiceEvent>>>,
+    prefer_default_buffer: bool,
 ) -> anyhow::Result<OpenedInputStream> {
     let device = host
         .default_input_device()
@@ -348,7 +369,11 @@ fn open_active_input_stream(
     let source_rate = supported.sample_rate();
     let channels = supported.channels() as usize;
     let sample_format = supported.sample_format();
-    let candidates = preferred_input_stream_configs_for_platform(&supported, cfg!(windows));
+    let candidates = preferred_input_stream_configs_for_platform(
+        &supported,
+        cfg!(windows),
+        prefer_default_buffer,
+    );
 
     let mut last_err: Option<anyhow::Error> = None;
     for candidate in candidates {
@@ -363,17 +388,27 @@ fn open_active_input_stream(
             events.clone(),
             monitor.clone(),
         ) {
-            Ok(stream) => {
-                stream.play().map_err(|error| {
-                    anyhow::anyhow!("microphone permission or stream start failed: {error}")
-                })?;
-                return Ok(OpenedInputStream {
-                    stream,
-                    samples_rx,
-                    monitor,
-                    source_rate,
-                });
-            }
+            Ok(stream) => match stream.play() {
+                Ok(()) => {
+                    return Ok(OpenedInputStream {
+                        stream,
+                        samples_rx,
+                        monitor,
+                        source_rate,
+                    });
+                }
+                Err(error) => {
+                    tracing::debug!(
+                        buffer_size = ?candidate.buffer_size,
+                        sample_rate = source_rate,
+                        error = %error,
+                        "Microphone stream playback failed; retrying with fallback buffer config"
+                    );
+                    last_err = Some(anyhow::anyhow!(
+                        "microphone permission or stream start failed: {error}"
+                    ));
+                }
+            },
             Err(err) => {
                 tracing::debug!(
                     buffer_size = ?candidate.buffer_size,
@@ -394,7 +429,8 @@ fn run_session(
     events: &Arc<Mutex<VecDeque<VoiceEvent>>>,
 ) -> anyhow::Result<()> {
     let host = cpal::default_host();
-    let opened = open_active_input_stream(&host, events)?;
+    let mut prefer_default_buffer = false;
+    let opened = open_active_input_stream(&host, events, prefer_default_buffer)?;
     let mut stream = Some(opened.stream);
     let mut samples_rx = opened.samples_rx;
     let mut monitor = opened.monitor;
@@ -414,6 +450,8 @@ fn run_session(
     let (segments_tx, segments_rx) = mpsc::channel::<Vec<f32>>();
     let stt_failed = Arc::new(AtomicBool::new(false));
     let stt_error: Arc<Mutex<Option<anyhow::Error>>> = Arc::new(Mutex::new(None));
+    let abort_stt = Arc::new(AtomicBool::new(false));
+    let abort_stt_worker = abort_stt.clone();
     let stt_config = config.clone();
     let stt_events = events.clone();
     let stt_failed_worker = stt_failed.clone();
@@ -422,7 +460,9 @@ fn run_session(
         .name("codex-native-voice-stt".into())
         .spawn(move || {
             while let Ok(segment) = segments_rx.recv() {
-                if stt_failed_worker.load(Ordering::Acquire) {
+                if stt_failed_worker.load(Ordering::Acquire)
+                    || abort_stt_worker.load(Ordering::Acquire)
+                {
                     break;
                 }
                 if let Err(err) = transcribe_segment(&stt_config, &stt_events, &segment) {
@@ -442,10 +482,17 @@ fn run_session(
     let mut loop_error: Option<anyhow::Error> = None;
 
     while !stop.load(Ordering::Acquire) {
-        if stt_failed.load(Ordering::Acquire) || monitor.fatal_stop.load(Ordering::Acquire) {
+        if monitor.fatal_stop.load(Ordering::Acquire) {
+            abort_stt.store(true, Ordering::Release);
+            break;
+        }
+        if stt_failed.load(Ordering::Acquire) {
             break;
         }
         if monitor.needs_rebuild.swap(false, Ordering::AcqRel) {
+            if !monitor.received_samples.load(Ordering::Acquire) {
+                prefer_default_buffer = true;
+            }
             drop(stream.take());
             if rebuild_attempts >= MAX_STREAM_REBUILDS {
                 loop_error = Some(anyhow::anyhow!(
@@ -455,7 +502,7 @@ fn run_session(
             }
             rebuild_attempts += 1;
             thread::sleep(Duration::from_millis(120));
-            match open_active_input_stream(&host, events) {
+            match open_active_input_stream(&host, events, prefer_default_buffer) {
                 Ok(reopened) => {
                     stream = Some(reopened.stream);
                     samples_rx = reopened.samples_rx;
@@ -498,8 +545,15 @@ fn run_session(
     }
 
     let fatal_aborted = monitor.fatal_stop.load(Ordering::Acquire);
+    if fatal_aborted || loop_error.is_some() {
+        abort_stt.store(true, Ordering::Release);
+    }
     drop(stream.take());
-    if !fatal_aborted && loop_error.is_none() && !stt_failed.load(Ordering::Acquire) {
+    if !fatal_aborted
+        && loop_error.is_none()
+        && !stt_failed.load(Ordering::Acquire)
+        && !abort_stt.load(Ordering::Acquire)
+    {
         for segment in segmenter.finish() {
             if segments_tx.send(segment).is_err() {
                 break;
@@ -582,13 +636,17 @@ where
     f32: FromSample<T>,
 {
     let error_events = events;
+    let data_monitor = monitor.clone();
     Ok(device.build_input_stream(
         *config,
         move |data: &[T], _| {
+            if !data.is_empty() {
+                data_monitor.received_samples.store(true, Ordering::Release);
+            }
             let mono = downmix(data, channels);
             let _ = samples_tx.try_send(mono);
         },
-        move |error| match classify_stream_callback_error(error.kind()) {
+        move |error| match classify_stream_callback_error(error.kind(), &error.to_string()) {
             StreamCallbackDisposition::TransientContinue => {
                 if monitor.transient_notices.fetch_add(1, Ordering::Relaxed) == 0 {
                     tracing::debug!(
@@ -799,12 +857,26 @@ fn transcribe_segment(
     Ok(())
 }
 
+fn has_transcribable_pcm_samples(samples: &[f32], sample_rate: u32) -> bool {
+    if samples.is_empty() || sample_rate == 0 {
+        return false;
+    }
+    let min_samples = ((sample_rate as u64 * 200) / 1_000).max(1) as usize;
+    if samples.len() < min_samples {
+        return false;
+    }
+    samples
+        .iter()
+        .filter(|sample| sample.is_finite())
+        .fold(0.0f32, |peak, sample| peak.max(sample.abs()))
+        >= 1e-4
+}
+
 fn transcribe_with_whisper(config: &VoiceInputConfig, samples: &[f32]) -> anyhow::Result<String> {
+    if !has_transcribable_pcm_samples(samples, config.sample_rate) {
+        return Ok(String::new());
+    }
     let model = config.validate_model()?;
-    anyhow::ensure!(
-        !samples.is_empty(),
-        "cannot transcribe an empty audio segment"
-    );
     let stamp = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
@@ -835,6 +907,7 @@ fn transcribe_with_whisper(config: &VoiceInputConfig, samples: &[f32]) -> anyhow
         if !config.initial_prompt.trim().is_empty() {
             cmd.arg("--prompt").arg(config.initial_prompt.trim());
         }
+        configure_whisper_command(&mut cmd, &whisper_bin);
         let output = crate::file_browser::run_std_command_bounded(
             &mut cmd,
             "whisper-cli",
@@ -891,6 +964,69 @@ fn command_in_path(bin: &str) -> Option<PathBuf> {
     None
 }
 
+fn absolute_command_path(path: &Path) -> PathBuf {
+    if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .map(|cwd| cwd.join(path))
+            .unwrap_or_else(|_| path.to_path_buf())
+    }
+}
+
+fn configure_whisper_command(cmd: &mut Command, whisper_bin: &Path) {
+    let program = cmd.get_program().to_os_string();
+    let args: Vec<std::ffi::OsString> = cmd.get_args().map(|a| a.to_os_string()).collect();
+    let mut rewritten: Vec<std::ffi::OsString> = Vec::with_capacity(args.len());
+    let mut i = 0usize;
+    while i < args.len() {
+        let arg = &args[i];
+        let text = arg.to_str();
+        if matches!(text, Some("--model" | "--file" | "-m" | "-f")) && i + 1 < args.len() {
+            rewritten.push(arg.clone());
+            rewritten.push(absolute_command_path(Path::new(&args[i + 1])).into_os_string());
+            i += 2;
+            continue;
+        }
+        if let Some(text) = text {
+            if let Some(rest) = text.strip_prefix("--model=") {
+                let mut combined = std::ffi::OsString::from("--model=");
+                combined.push(absolute_command_path(Path::new(rest)));
+                rewritten.push(combined);
+                i += 1;
+                continue;
+            }
+            if let Some(rest) = text.strip_prefix("--file=") {
+                let mut combined = std::ffi::OsString::from("--file=");
+                combined.push(absolute_command_path(Path::new(rest)));
+                rewritten.push(combined);
+                i += 1;
+                continue;
+            }
+        }
+        rewritten.push(arg.clone());
+        i += 1;
+    }
+
+    let mut rebuilt = Command::new(program);
+    rebuilt.args(rewritten);
+    if let Some(bin_dir) = whisper_bin
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+    {
+        let bin_dir = absolute_command_path(bin_dir);
+        rebuilt.current_dir(&bin_dir);
+        let mut path_entries = vec![bin_dir];
+        if let Some(existing) = std::env::var_os("PATH") {
+            path_entries.extend(std::env::split_paths(&existing));
+        }
+        if let Ok(joined) = std::env::join_paths(path_entries) {
+            rebuilt.env("PATH", joined);
+        }
+    }
+    *cmd = rebuilt;
+}
+
 pub fn detect_whisper_cli(configured: &Path) -> WhisperBinaryStatus {
     let brew_available = command_in_path("brew").is_some();
     let cfg_str = configured.to_string_lossy().trim().to_string();
@@ -916,10 +1052,16 @@ pub fn detect_whisper_cli(configured: &Path) -> WhisperBinaryStatus {
     // macOS `.app/Contents/Resources` sibling.
     if let Ok(executable) = std::env::current_exe() {
         if let Some(dir) = executable.parent() {
-            let mut dirs = vec![dir.to_path_buf(), dir.join("bin"), dir.join("whisper-cli")];
+            let mut dirs = vec![
+                dir.to_path_buf(),
+                dir.join("bin"),
+                dir.join("whisper"),
+                dir.join("whisper-cli"),
+            ];
             if let Some(parent) = dir.parent() {
                 dirs.push(parent.join("Resources/bin"));
                 dirs.push(parent.join("Resources"));
+                dirs.push(parent.join("Resources/whisper"));
             }
             for search_dir in dirs {
                 for name in binary_name_candidates("whisper-cli") {
@@ -938,6 +1080,7 @@ pub fn detect_whisper_cli(configured: &Path) -> WhisperBinaryStatus {
         for name in binary_name_candidates("whisper-cli") {
             candidates.push(managed_dir.join("bin").join(&name));
             candidates.push(managed_dir.join(&name));
+            candidates.push(managed_dir.join("whisper").join(&name));
         }
     }
     if let Some(local_appdata) = std::env::var_os("LOCALAPPDATA").filter(|v| !v.is_empty()) {
@@ -948,7 +1091,8 @@ pub fn detect_whisper_cli(configured: &Path) -> WhisperBinaryStatus {
     }
     if let Some(home) = user_home_dir() {
         for name in binary_name_candidates("whisper-cli") {
-            candidates.push(home.join(".codex-native/bin").join(name));
+            candidates.push(home.join(".codex-native/bin").join(&name));
+            candidates.push(home.join(".codex-native/whisper").join(name));
         }
     }
     let resolved = candidates.into_iter().find(|p| p.is_file());
@@ -957,7 +1101,7 @@ pub fn detect_whisper_cli(configured: &Path) -> WhisperBinaryStatus {
     } else if cfg!(target_os = "macos") {
         "Install Homebrew then run: brew install whisper-cpp".to_string()
     } else if cfg!(windows) {
-        "Install whisper.cpp and put whisper-cli.exe in PATH or next to the app".to_string()
+        "Open Settings -> Integrations -> Local Whisper Voice to install whisper-cli automatically, or put whisper-cli.exe in PATH".to_string()
     } else {
         "Build whisper.cpp and place `whisper-cli` in PATH".to_string()
     };
@@ -1206,6 +1350,11 @@ pub fn transcribe_audio_file(
             "Unsupported audio format '.{ext}'; expected .wav, .m4a, .mp3, .ogg, .flac, or .webm"
         );
     }
+    let original_size = fs::metadata(audio_path)?.len();
+    let min_original_bytes = if ext == "wav" { 44 + 640 } else { 45 };
+    if original_size < min_original_bytes {
+        return Ok(String::new());
+    }
     let Some(model) = config.model_path.clone().or_else(discover_model_path) else {
         anyhow::bail!("whisper model not configured; download a GGML model in Voice Settings");
     };
@@ -1270,6 +1419,18 @@ pub fn transcribe_audio_file(
                 "Could not convert '.{ext}' to 16kHz PCM WAV (requires `afconvert` on macOS or `ffmpeg` in PATH)"
             );
         };
+        let input_size = fs::metadata(&input_for_whisper)
+            .map(|m| m.len())
+            .unwrap_or(0);
+        let input_ext = input_for_whisper
+            .extension()
+            .and_then(|e| e.to_str())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        let min_input_bytes = if input_ext == "wav" { 44 + 640 } else { 45 };
+        if input_size < min_input_bytes {
+            return Ok(String::new());
+        }
 
         let mut whisper_cmd = Command::new(&whisper_bin);
         whisper_cmd
@@ -1289,6 +1450,7 @@ pub fn transcribe_audio_file(
                 .arg("--prompt")
                 .arg(config.initial_prompt.trim());
         }
+        configure_whisper_command(&mut whisper_cmd, &whisper_bin);
         let output = crate::file_browser::run_std_command_bounded(
             &mut whisper_cmd,
             "whisper-cli",
@@ -1344,7 +1506,8 @@ fn write_wav(path: &Path, sample_rate: u32, samples: &[f32]) -> io::Result<()> {
     writer.write_all(b"data")?;
     writer.write_all(&data_bytes.to_le_bytes())?;
     for sample in samples {
-        let pcm = (sample.clamp(-1., 1.) * i16::MAX as f32).round() as i16;
+        let clean = if sample.is_finite() { *sample } else { 0.0 };
+        let pcm = (clean.clamp(-1., 1.) * i16::MAX as f32).round() as i16;
         writer.write_all(&pcm.to_le_bytes())?;
     }
     writer.flush()
@@ -1572,33 +1735,117 @@ mod tests {
     #[test]
     fn classify_stream_callback_error_ignores_xrun_route_and_realtime_notices() {
         assert_eq!(
-            classify_stream_callback_error(ErrorKind::Xrun),
+            classify_stream_callback_error(ErrorKind::Xrun, ""),
             StreamCallbackDisposition::TransientContinue
         );
         assert_eq!(
-            classify_stream_callback_error(ErrorKind::DeviceChanged),
+            classify_stream_callback_error(ErrorKind::DeviceChanged, ""),
             StreamCallbackDisposition::TransientContinue
         );
         assert_eq!(
-            classify_stream_callback_error(ErrorKind::RealtimeDenied),
+            classify_stream_callback_error(ErrorKind::RealtimeDenied, ""),
             StreamCallbackDisposition::TransientContinue
         );
         assert_eq!(
-            classify_stream_callback_error(ErrorKind::StreamInvalidated),
+            classify_stream_callback_error(ErrorKind::StreamInvalidated, ""),
             StreamCallbackDisposition::RebuildStream
         );
         assert_eq!(
-            classify_stream_callback_error(ErrorKind::PermissionDenied),
+            classify_stream_callback_error(ErrorKind::PermissionDenied, ""),
             StreamCallbackDisposition::FatalStop
         );
         assert_eq!(
-            classify_stream_callback_error(ErrorKind::DeviceBusy),
+            classify_stream_callback_error(ErrorKind::DeviceBusy, ""),
             StreamCallbackDisposition::FatalStop
         );
         assert_eq!(
-            classify_stream_callback_error(ErrorKind::DeviceNotAvailable),
+            classify_stream_callback_error(ErrorKind::DeviceNotAvailable, ""),
             StreamCallbackDisposition::FatalStop
         );
+    }
+
+    #[test]
+    fn classify_stream_callback_error_uses_wasapi_message_fallbacks() {
+        for message in [
+            "A buffer underrun or overrun occurred",
+            "AUDCLNT_S_BUFFER_EMPTY",
+            "Data discontinuity in USB audio",
+            "underrun detected",
+            "overrun detected",
+        ] {
+            assert_eq!(
+                classify_stream_callback_error(ErrorKind::Other, message),
+                StreamCallbackDisposition::TransientContinue,
+                "message: {message}"
+            );
+        }
+        for message in [
+            "Stream invalidated by endpoint change",
+            "AUDCLNT_E_DEVICE_INVALIDATED",
+        ] {
+            assert_eq!(
+                classify_stream_callback_error(ErrorKind::Other, message),
+                StreamCallbackDisposition::RebuildStream,
+                "message: {message}"
+            );
+        }
+    }
+
+    #[test]
+    fn preferred_wasapi_configs_put_default_buffer_first_when_requested() {
+        let supported = SupportedStreamConfig::new(
+            2,
+            48_000,
+            SupportedBufferSize::Range { min: 480, max: 480 },
+            SampleFormat::F32,
+        );
+        let cfgs = preferred_input_stream_configs_for_platform(&supported, true, true);
+        assert_eq!(cfgs[0].buffer_size, BufferSize::Default);
+        assert!(cfgs
+            .iter()
+            .skip(1)
+            .all(|cfg| matches!(cfg.buffer_size, BufferSize::Fixed(_))));
+    }
+
+    #[test]
+    fn empty_silent_short_and_nan_audio_never_launch_whisper() {
+        assert!(!has_transcribable_pcm_samples(&[], 16_000));
+        assert!(!has_transcribable_pcm_samples(&vec![0.0; 16_000], 16_000));
+        assert!(!has_transcribable_pcm_samples(&vec![0.2; 100], 16_000));
+        assert!(!has_transcribable_pcm_samples(
+            &vec![f32::NAN; 16_000],
+            16_000
+        ));
+        let config = VoiceInputConfig {
+            binary_path: PathBuf::from("/nonexistent/should-not-run-whisper-cli"),
+            model_path: Some(PathBuf::from("/nonexistent/should-not-run-model.bin")),
+            ..VoiceInputConfig::default()
+        };
+        assert_eq!(transcribe_with_whisper(&config, &[]).unwrap(), "");
+        assert_eq!(
+            transcribe_with_whisper(&config, &vec![0.0; 16_000]).unwrap(),
+            ""
+        );
+        assert_eq!(
+            transcribe_with_whisper(&config, &vec![0.2; 100]).unwrap(),
+            ""
+        );
+    }
+
+    #[test]
+    fn wav_header_only_and_tiny_audio_files_never_launch_whisper() {
+        let dir = tempfile::tempdir().unwrap();
+        let wav_path = dir.path().join("header-only.wav");
+        fs::write(&wav_path, vec![0u8; 44]).unwrap();
+        let mp3_path = dir.path().join("tiny.mp3");
+        fs::write(&mp3_path, vec![0u8; 44]).unwrap();
+        let config = VoiceInputConfig {
+            binary_path: PathBuf::from("/nonexistent/should-not-run-whisper-cli"),
+            model_path: Some(PathBuf::from("/nonexistent/should-not-run-model.bin")),
+            ..VoiceInputConfig::default()
+        };
+        assert_eq!(transcribe_audio_file(&config, &wav_path).unwrap(), "");
+        assert_eq!(transcribe_audio_file(&config, &mp3_path).unwrap(), "");
     }
 
     #[test]
@@ -1613,7 +1860,7 @@ mod tests {
             preferred_wasapi_buffer_frames(48_000, sw_supported.buffer_size()),
             12_000
         );
-        let win_cfgs = preferred_input_stream_configs_for_platform(&sw_supported, true);
+        let win_cfgs = preferred_input_stream_configs_for_platform(&sw_supported, true, false);
         assert_eq!(win_cfgs[0].buffer_size, BufferSize::Fixed(12_000));
         assert_eq!(win_cfgs.last().unwrap().buffer_size, BufferSize::Default);
 
@@ -1631,7 +1878,7 @@ mod tests {
             2_048
         );
 
-        let unix_cfgs = preferred_input_stream_configs_for_platform(&sw_supported, false);
+        let unix_cfgs = preferred_input_stream_configs_for_platform(&sw_supported, false, false);
         assert_eq!(unix_cfgs.len(), 1);
         assert_eq!(unix_cfgs[0].buffer_size, BufferSize::Default);
     }

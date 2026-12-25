@@ -613,6 +613,8 @@ impl PiDesktopApp {
                         };
                         let mut fresh = Session::new(new_id.clone(), title.clone());
                         fresh.set_engine(self.preferences.engine);
+                        fresh.initiator = cnx_protocol::SessionInitiator::AgentDelegated;
+                        fresh.initiator_label = Some("Remote".into());
                         self.session_summaries.insert(
                             new_id.clone(),
                             desktop_state::SessionSummary::from_session(&fresh),
@@ -1379,6 +1381,10 @@ impl PiDesktopApp {
                 }
             }
             cnx_app::im_bot_router::ImBotRouteEffect::StartTurn { prompt, .. } => {
+                if self.session.messages.is_empty() {
+                    self.session.initiator = cnx_protocol::SessionInitiator::AgentDelegated;
+                    self.session.initiator_label = Some("IM Bot".into());
+                }
                 self.submit_prompt_for_session(sid, prompt, Vec::new(), Vec::new(), Vec::new(), cx);
             }
         }

@@ -4,7 +4,7 @@ use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::path::Path;
 
-use crate::types::{EngineKind, Message, Role, SessionSource};
+use crate::types::{EngineKind, Message, Role, SessionInitiator, SessionSource};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct MessageBranchPoint {
@@ -23,6 +23,10 @@ pub struct Session {
     pub messages: Vec<Message>,
     pub engine: EngineKind,
     pub source: SessionSource,
+    #[serde(default)]
+    pub initiator: SessionInitiator,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub initiator_label: Option<String>,
     pub codex_thread_id: Option<String>,
     pub parent_session_id: Option<String>,
     pub schema_version: u32,
@@ -105,6 +109,8 @@ impl Session {
             messages: Vec::new(),
             engine: EngineKind::default(),
             source: SessionSource::default(),
+            initiator: SessionInitiator::User,
+            initiator_label: None,
             codex_thread_id: None,
             parent_session_id: None,
             schema_version: 1,
@@ -441,6 +447,7 @@ impl Session {
         let mut session = Self::new(id.clone(), title);
         session.engine = EngineKind::CodexCompatible;
         session.source = SessionSource::CodexDesktop;
+        session.initiator = SessionInitiator::Imported;
         session.codex_thread_id = Some(id);
         session.raw_events = raw_events;
         session.messages = messages;
@@ -451,6 +458,15 @@ impl Session {
             session.updated_at = ts;
         }
         Ok(session)
+    }
+
+    pub fn is_ephemeral_blank_skeleton(&self) -> bool {
+        self.messages.is_empty()
+            && !self.pinned
+            && self.worktree_branch.is_none()
+            && self.worktree_path.is_none()
+            && self.remote_sandbox_id.is_none()
+            && is_default_new_task_title(&self.title)
     }
 
     pub fn export_codex_value(&self) -> Value {
@@ -478,6 +494,53 @@ impl Session {
         let session = serde_json::from_str(&content)?;
         Ok(session)
     }
+}
+
+pub fn is_default_new_task_title(title: &str) -> bool {
+    matches!(
+        title.trim().to_lowercase().as_str(),
+        "" | "新建任务"
+            | "新对话"
+            | "新会话"
+            | "new task"
+            | "new conversation"
+            | "new thread"
+            | "new chat"
+    )
+}
+
+pub fn effective_session_initiator(
+    initiator: SessionInitiator,
+    initiator_label: Option<&str>,
+    source: SessionSource,
+    title: &str,
+) -> (SessionInitiator, Option<String>) {
+    let label = initiator_label
+        .filter(|label| !label.trim().is_empty())
+        .map(str::to_string);
+    if initiator != SessionInitiator::User || label.is_some() {
+        return (initiator, label);
+    }
+    let trimmed_title = title.trim_start();
+    if let Some(name) = trimmed_title.strip_prefix("[Auto] ") {
+        return (SessionInitiator::Automation, Some(name.trim().to_string()));
+    }
+    if let Some(name) = trimmed_title.strip_prefix("[Dry-Run] ") {
+        return (
+            SessionInitiator::Automation,
+            Some(format!("{} (Dry-Run)", name.trim())),
+        );
+    }
+    if trimmed_title.starts_with("[Arena #") {
+        return (SessionInitiator::AgentDelegated, Some("Arena".into()));
+    }
+    if matches!(
+        source,
+        SessionSource::CodexDesktop | SessionSource::Imported
+    ) {
+        return (SessionInitiator::Imported, None);
+    }
+    (SessionInitiator::User, None)
 }
 
 fn now_ms() -> i64 {
@@ -1162,6 +1225,105 @@ mod tests {
         let back = s.switch_branch_at(0, 1).unwrap();
         assert_eq!(back, (2, 2));
         assert_eq!(s.messages[1].content, "edited reply");
+    }
+
+    #[test]
+    fn default_new_task_titles_and_blank_skeletons_are_recognized() {
+        for title in [
+            "",
+            "   ",
+            "新建任务",
+            "新对话",
+            "新会话",
+            "new task",
+            "New Conversation",
+            " new thread ",
+            "NEW CHAT",
+        ] {
+            assert!(super::is_default_new_task_title(title), "{title:?}");
+        }
+        assert!(!super::is_default_new_task_title("Fix sidebar"));
+        let blank = Session::new("blank", " 新建任务 ");
+        assert!(blank.is_ephemeral_blank_skeleton());
+        let mut with_message = blank.clone();
+        with_message.messages.push(Message::user("hi"));
+        assert!(!with_message.is_ephemeral_blank_skeleton());
+        let mut pinned = blank.clone();
+        pinned.pinned = true;
+        assert!(!pinned.is_ephemeral_blank_skeleton());
+        let mut worktree = blank.clone();
+        worktree.worktree_branch = Some("feat".into());
+        assert!(!worktree.is_ephemeral_blank_skeleton());
+        let mut remote = blank.clone();
+        remote.remote_sandbox_id = Some("sbx".into());
+        assert!(!remote.is_ephemeral_blank_skeleton());
+    }
+
+    #[test]
+    fn legacy_title_and_source_initiator_inference_is_stable() {
+        assert_eq!(
+            super::effective_session_initiator(
+                SessionInitiator::User,
+                None,
+                SessionSource::Pi,
+                "[Auto] Nightly Audit",
+            ),
+            (SessionInitiator::Automation, Some("Nightly Audit".into()))
+        );
+        assert_eq!(
+            super::effective_session_initiator(
+                SessionInitiator::User,
+                None,
+                SessionSource::Pi,
+                "[Dry-Run] Nightly Audit",
+            ),
+            (
+                SessionInitiator::Automation,
+                Some("Nightly Audit (Dry-Run)".into())
+            )
+        );
+        assert_eq!(
+            super::effective_session_initiator(
+                SessionInitiator::User,
+                None,
+                SessionSource::Pi,
+                "[Arena #1/2] compare",
+            ),
+            (SessionInitiator::AgentDelegated, Some("Arena".into()))
+        );
+        assert_eq!(
+            super::effective_session_initiator(
+                SessionInitiator::User,
+                None,
+                SessionSource::CodexDesktop,
+                "Imported thread",
+            ),
+            (SessionInitiator::Imported, None)
+        );
+        assert_eq!(
+            super::effective_session_initiator(
+                SessionInitiator::Automation,
+                Some("Explicit"),
+                SessionSource::Pi,
+                "[Auto] Ignored",
+            ),
+            (SessionInitiator::Automation, Some("Explicit".into()))
+        );
+        assert_eq!(
+            super::effective_session_initiator(
+                SessionInitiator::User,
+                None,
+                SessionSource::Pi,
+                "Normal chat",
+            ),
+            (SessionInitiator::User, None)
+        );
+        let imported = Session::from_codex_value(&serde_json::json!({
+            "thread_id": "t-import",
+            "items": [{"type": "user_message", "content": "hello"}]
+        }))
+        .unwrap();
+        assert_eq!(imported.initiator, SessionInitiator::Imported);
     }
 
     #[test]

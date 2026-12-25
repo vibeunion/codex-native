@@ -2623,6 +2623,24 @@ impl PiDesktopApp {
                                             })),
                                     )
                                     .when(
+                                        !self.native_ui.whisper_status.found && cfg!(windows),
+                                        |row| {
+                                            row.child(
+                                                Button::new("whisper-prebuilt-install-btn")
+                                                    .primary()
+                                                    .xsmall()
+                                                    .disabled(downloading)
+                                                    .child(self.tr(
+                                                        "一键下载安装 whisper-cli",
+                                                        "Install whisper-cli",
+                                                    ))
+                                                    .on_click(cx.listener(|this, _, _, cx| {
+                                                        this.install_whisper_cli_prebuilt_action(cx);
+                                                    })),
+                                            )
+                                        },
+                                    )
+                                    .when(
                                         !self.native_ui.whisper_status.found
                                             && self.native_ui.whisper_status.brew_available,
                                         |row| {

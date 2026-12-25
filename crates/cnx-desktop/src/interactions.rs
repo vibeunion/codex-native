@@ -55,7 +55,6 @@ pub(super) fn read_text_file_bounded(
     }
     Ok(raw)
 }
-
 async fn read_tokio_stream_bounded(
     mut stream: impl tokio::io::AsyncRead + Unpin,
     max_bytes: usize,
@@ -75,7 +74,6 @@ async fn read_tokio_stream_bounded(
     }
     Ok(out)
 }
-
 pub(super) async fn run_tokio_command_bounded(
     cmd: &mut tokio::process::Command,
     label: &str,
@@ -107,13 +105,11 @@ pub(super) async fn run_tokio_command_bounded(
     .await
     .map_err(|_| anyhow::anyhow!("{label} timed out after {:.0}s", timeout.as_secs_f32()))?
 }
-
 impl PiDesktopApp {
     pub(super) fn touch_session_lru(&mut self, id: &str) {
         self.session_lru.retain(|existing| existing != id);
         self.session_lru.push_back(id.to_string());
     }
-
     pub(super) fn insert_loaded_session(&mut self, id: &str, mut session: Session) {
         if !session.engine.is_compiled() {
             session.set_engine(cnx_runtime::EngineKind::default());
@@ -158,7 +154,6 @@ impl PiDesktopApp {
         self.touch_session_lru(id);
         self.evict_cold_sessions();
     }
-
     pub(crate) fn ensure_session_loaded(&mut self, id: &str) -> bool {
         if self.session.id == id || self.session_history.contains_key(id) {
             self.touch_session_lru(id);
@@ -180,7 +175,6 @@ impl PiDesktopApp {
             }
         }
     }
-
     pub(super) fn evict_cold_sessions(&mut self) {
         const MAX_LOADED_INACTIVE_SESSIONS: usize = 6;
         while self.session_history.len() > MAX_LOADED_INACTIVE_SESSIONS + 1 {
@@ -213,16 +207,19 @@ impl PiDesktopApp {
             self.session_lru.retain(|id| id != &evict_id);
         }
     }
-
     pub(crate) fn desktop_meta_snapshot(&self) -> desktop_state::SavedDesktopMeta {
         let mut session_summaries = self.session_summaries.clone();
+        let blank_ids = self.ephemeral_blank_ids();
+        for id in &blank_ids {
+            session_summaries.remove(id);
+        }
         let mut session_files: HashMap<String, String> =
             HashMap::with_capacity(session_summaries.len() + self.session_history.len() + 1);
         for id in session_summaries.keys() {
             session_files.insert(id.clone(), desktop_state::Store::session_filename(id));
         }
         for (id, session) in &self.session_history {
-            if id == &self.session.id {
+            if id == &self.session.id || blank_ids.contains(id) {
                 continue;
             }
             session_summaries
@@ -232,13 +229,20 @@ impl PiDesktopApp {
                 .entry(id.clone())
                 .or_insert_with(|| desktop_state::Store::session_filename(id));
         }
-        session_summaries
-            .entry(self.session.id.clone())
-            .or_insert_with(|| desktop_state::SessionSummary::from_session(&self.session));
-        session_files.insert(
-            self.session.id.clone(),
-            desktop_state::Store::session_filename(&self.session.id),
-        );
+        if !blank_ids.contains(&self.session.id) {
+            session_summaries
+                .entry(self.session.id.clone())
+                .or_insert_with(|| desktop_state::SessionSummary::from_session(&self.session));
+            session_files.insert(
+                self.session.id.clone(),
+                desktop_state::Store::session_filename(&self.session.id),
+            );
+        }
+        let active_id = if blank_ids.contains(&self.session.id) {
+            String::new()
+        } else {
+            self.session.id.clone()
+        };
         let mut task_states = self.task_states.clone();
         for state in task_states.values_mut() {
             state.queued_prompts.clear();
@@ -253,7 +257,7 @@ impl PiDesktopApp {
             session_summaries,
             session_files,
             task_states,
-            active_id: self.session.id.clone(),
+            active_id,
             drafts: self.draft_state.drafts.clone(),
             draft_skills: self.draft_state.draft_skills.clone(),
             draft_files: self.draft_state.draft_files.clone(),
@@ -272,7 +276,6 @@ impl PiDesktopApp {
             agentconfig_configurations: self.agentconfig.agentconfig_configurations.clone(),
         }
     }
-
     pub(crate) fn collect_dirty_session_ops(
         &mut self,
     ) -> (
@@ -280,10 +283,12 @@ impl PiDesktopApp {
         HashSet<String>,
     ) {
         const MAX_JOURNAL_ENTRIES_BEFORE_COMPACT: usize = 64;
-
         self.capture_task_state();
         let mut dirty_ops = HashMap::new();
-
+        let blank_ids = self.ephemeral_blank_ids();
+        for id in &blank_ids {
+            self.session_summaries.remove(id);
+        }
         let classify = |id: &str,
                         session: &Session,
                         sigs: &mut HashMap<String, u64>,
@@ -339,29 +344,29 @@ impl PiDesktopApp {
             externalized.insert(id.to_string());
             Some(op)
         };
-
         let active_id = self.session.id.clone();
-        if let Some(op) = classify(
-            &active_id,
-            &self.session,
-            &mut self.persistence.last_saved_session_sigs,
-            &mut self.persistence.last_saved_watermarks,
-            &mut self.persistence.externalized_session_ids,
-        ) {
-            self.session_summaries.insert(
-                active_id.clone(),
-                desktop_state::SessionSummary::from_session(&self.session),
-            );
-            dirty_ops.insert(active_id.clone(), op);
-        } else if !self.session_summaries.contains_key(&active_id) {
-            self.session_summaries.insert(
-                active_id.clone(),
-                desktop_state::SessionSummary::from_session(&self.session),
-            );
+        if !blank_ids.contains(&active_id) {
+            if let Some(op) = classify(
+                &active_id,
+                &self.session,
+                &mut self.persistence.last_saved_session_sigs,
+                &mut self.persistence.last_saved_watermarks,
+                &mut self.persistence.externalized_session_ids,
+            ) {
+                self.session_summaries.insert(
+                    active_id.clone(),
+                    desktop_state::SessionSummary::from_session(&self.session),
+                );
+                dirty_ops.insert(active_id.clone(), op);
+            } else if !self.session_summaries.contains_key(&active_id) {
+                self.session_summaries.insert(
+                    active_id.clone(),
+                    desktop_state::SessionSummary::from_session(&self.session),
+                );
+            }
         }
-
         for (id, session) in &self.session_history {
-            if id == &active_id {
+            if id == &active_id || blank_ids.contains(id) {
                 continue;
             }
             if let Some(op) = classify(
@@ -383,7 +388,6 @@ impl PiDesktopApp {
                 );
             }
         }
-
         let removed_sessions = std::mem::take(&mut self.persistence.removed_session_ids);
         for id in &removed_sessions {
             if !self.session_history.contains_key(id) && id != &active_id {
@@ -394,7 +398,6 @@ impl PiDesktopApp {
         }
         (dirty_ops, removed_sessions)
     }
-
     pub(crate) fn build_save_delta_ops(
         &mut self,
     ) -> (
@@ -553,11 +556,18 @@ impl PiDesktopApp {
         let mut fresh = Session::new(desktop_state::new_id(), self.t().new_conversation);
         fresh.set_engine(self.preferences.engine);
         let prev = std::mem::replace(&mut self.session, fresh);
-        self.session_summaries.insert(
-            prev.id.clone(),
-            desktop_state::SessionSummary::from_session(&prev),
-        );
-        self.session_history.insert(prev.id.clone(), prev);
+        if prev.is_ephemeral_blank_skeleton()
+            && !self.session_has_unsent_draft_payload(&prev.id)
+            && !self.is_session_executing(&prev.id)
+        {
+            self.discard_session_from_sidebar(&prev.id);
+        } else {
+            self.session_summaries.insert(
+                prev.id.clone(),
+                desktop_state::SessionSummary::from_session(&prev),
+            );
+            self.session_history.insert(prev.id.clone(), prev);
+        }
         self.session_summaries.insert(
             self.session.id.clone(),
             desktop_state::SessionSummary::from_session(&self.session),
@@ -1128,6 +1138,7 @@ fn session_header_sig(s: &Session) -> u64 {
     s.created_at.hash(&mut h);
     std::mem::discriminant(&s.engine).hash(&mut h);
     std::mem::discriminant(&s.source).hash(&mut h);
+    (s.initiator, &s.initiator_label).hash(&mut h);
     s.codex_thread_id.hash(&mut h);
     s.parent_session_id.hash(&mut h);
     s.schema_version.hash(&mut h);

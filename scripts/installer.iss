@@ -107,6 +107,7 @@ Source: "{#SourceDir}\codex-harness.zst"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#SourceDir}\README.md"; DestDir: "{app}"; Flags: ignoreversion skipifsourcedoesntexist
 Source: "{#SourceDir}\models\*"; DestDir: "{app}\models"; Flags: ignoreversion recursesubdirs createallsubdirs skipifsourcedoesntexist
 Source: "{#SourceDir}\coreutils\*"; DestDir: "{app}\coreutils"; Flags: ignoreversion recursesubdirs createallsubdirs skipifsourcedoesntexist
+Source: "{#SourceDir}\whisper\*"; DestDir: "{app}\whisper"; Flags: ignoreversion recursesubdirs createallsubdirs skipifsourcedoesntexist
 Source: "windows\AppIcon.ico"; DestDir: "{app}"; Flags: ignoreversion
 
 [Icons]
@@ -128,6 +129,7 @@ Type: files; Name: "{app}\office-cli.exe"
 Type: files; Name: "{app}\calc-cli.exe"
 Type: filesandordirs; Name: "{app}\coreutils\bin"
 Type: filesandordirs; Name: "{app}\coreutils"
+Type: filesandordirs; Name: "{app}\whisper"
 
 [Code]
 function CreateHardLinkW(lpFileName, lpExistingFileName: string; lpSecurityAttributes: Integer): BOOL;

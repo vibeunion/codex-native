@@ -1922,11 +1922,18 @@ impl PiDesktopApp {
         fresh.set_engine(self.preferences.engine);
         fresh.cwd = Some(self.active_workspace_dir().display().to_string());
         let prev = std::mem::replace(&mut self.session, fresh);
-        self.session_summaries.insert(
-            prev.id.clone(),
-            desktop_state::SessionSummary::from_session(&prev),
-        );
-        self.session_history.insert(prev.id.clone(), prev);
+        let discard_prev = prev.is_ephemeral_blank_skeleton()
+            && !self.session_has_unsent_draft_payload(&prev.id)
+            && !self.is_session_executing(&prev.id);
+        if discard_prev {
+            self.discard_session_from_sidebar(&prev.id);
+        } else {
+            self.session_summaries.insert(
+                prev.id.clone(),
+                desktop_state::SessionSummary::from_session(&prev),
+            );
+            self.session_history.insert(prev.id.clone(), prev);
+        }
         self.session_summaries.insert(
             self.session.id.clone(),
             desktop_state::SessionSummary::from_session(&self.session),
@@ -2329,7 +2336,9 @@ impl PiDesktopApp {
             return;
         }
         let diff = combined_diffs.join("\n\n");
-        if self.preferences.review_delivery_detached && !self.session.messages.is_empty() {
+        let spawned_detached =
+            self.preferences.review_delivery_detached && !self.session.messages.is_empty();
+        if spawned_detached {
             let ws_label = primary_ws
                 .file_name()
                 .and_then(|s| s.to_str())
@@ -2340,6 +2349,12 @@ impl PiDesktopApp {
                 format!("[Review] {ws_label}")
             };
             self.spawn_fresh_thread_headless(Some(rev_title), cx);
+            self.session.initiator = cnx_protocol::SessionInitiator::AgentDelegated;
+            self.session.initiator_label = Some("AI Review".into());
+            self.session_summaries.insert(
+                self.session.id.clone(),
+                desktop_state::SessionSummary::from_session(&self.session),
+            );
         }
         let review_model = self
             .preferences
@@ -2932,8 +2947,10 @@ impl PiDesktopApp {
                     let mut imported_sessions = 0usize;
                     let mut imported_mcp = 0usize;
                     let mut imported_cmds = 0usize;
-                    for s in summary.claude_sessions {
+                    for mut s in summary.claude_sessions {
                         if !this.session_history.contains_key(&s.id) && s.id != this.session.id {
+                            s.initiator = cnx_protocol::SessionInitiator::Imported;
+                            s.initiator_label = None;
                             let id = s.id.clone();
                             let title = s.title.clone();
                             this.session_summaries.insert(

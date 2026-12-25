@@ -6,6 +6,7 @@ mod windows;
 pub mod windows_tools;
 
 const WHISPER_MODEL_NAME: &str = "ggml-base-q5_1.bin";
+pub const WHISPER_DIR_NAME: &str = "whisper";
 
 /// Return `"AI Coding Assistant"` when `app_name` already contains `"Native"`,
 /// preventing duplicated phrasing like `"Codex Native Native AI Coding Assistant"`.
@@ -236,6 +237,23 @@ fn detect_companion_files(source_exe: &Path) -> Vec<CompanionFile> {
         });
     }
 
+    let whisper_cli_name = if cfg!(windows) {
+        "whisper-cli.exe"
+    } else {
+        "whisper-cli"
+    };
+    let whisper_cli_candidates = [
+        parent.join(WHISPER_DIR_NAME).join(whisper_cli_name),
+        parent.join(whisper_cli_name),
+    ];
+    if let Some(whisper_cli_path) = whisper_cli_candidates.into_iter().find(|p| p.is_file()) {
+        found.push(CompanionFile {
+            label: "Whisper CLI",
+            relative_dest: PathBuf::from(WHISPER_DIR_NAME).join(whisper_cli_name),
+            source: whisper_cli_path,
+        });
+    }
+
     let coreutils_candidates = [
         parent
             .join(windows_tools::COREUTILS_DIR_NAME)
@@ -280,7 +298,25 @@ pub(crate) fn installed_size_kb(install_dir: &Path, executable_path: &Path) -> u
     if coreutils_exe.is_file() {
         total = total.saturating_add(coreutils_exe.metadata().map(|m| m.len()).unwrap_or(0));
     }
+    total = total.saturating_add(directory_size_bytes(&install_dir.join(WHISPER_DIR_NAME)));
     total.div_ceil(1024)
+}
+
+fn directory_size_bytes(path: &Path) -> u64 {
+    let Ok(entries) = std::fs::read_dir(path) else {
+        return 0;
+    };
+    entries
+        .flatten()
+        .map(|entry| {
+            let path = entry.path();
+            if path.is_dir() {
+                directory_size_bytes(&path)
+            } else {
+                path.metadata().map(|m| m.len()).unwrap_or(0)
+            }
+        })
+        .sum()
 }
 
 #[cfg(windows)]
@@ -580,6 +616,29 @@ fn copy_install_payload_to_dir(
                 }
             }
         }
+        if companion.label == "Whisper CLI" {
+            if let (Some(src_dir), Some(dst_dir)) = (companion.source.parent(), dest.parent()) {
+                if let Ok(entries) = std::fs::read_dir(src_dir) {
+                    for entry in entries.flatten() {
+                        let src_path = entry.path();
+                        if !src_path.is_file() {
+                            continue;
+                        }
+                        let file_name = entry.file_name();
+                        let lower = file_name.to_string_lossy().to_ascii_lowercase();
+                        if lower.ends_with(".dll")
+                            || lower.starts_with("license")
+                            || lower.starts_with("notice")
+                        {
+                            let dst_path = dst_dir.join(&file_name);
+                            if !paths_equal(&src_path, &dst_path) {
+                                copy_file_with_lock_hint(&src_path, &dst_path)?;
+                            }
+                        }
+                    }
+                }
+            }
+        }
         copied_companions.push(companion.label.to_string());
     }
 
@@ -664,7 +723,8 @@ pub fn uninstall() -> Result<()> {
 mod tests {
     use super::{
         app_display_subtitle, app_tagline, copy_install_payload_to_dir, handle_cli_args_with,
-        install_from_exe_to_dir, safe_install_app_name, InstallInfo, WHISPER_MODEL_NAME,
+        install_from_exe_to_dir, safe_install_app_name, InstallInfo, WHISPER_DIR_NAME,
+        WHISPER_MODEL_NAME,
     };
 
     #[test]
@@ -795,6 +855,59 @@ mod tests {
             std::fs::read(target_dir.join(cnx_runtime::BUNDLED_HARNESS_ARCHIVE_NAME)).unwrap(),
             b"zstd-harness"
         );
+    }
+
+    #[test]
+    fn install_from_exe_detects_and_copies_bundled_whisper_cli_and_dlls() {
+        let temp = tempfile::tempdir().unwrap();
+        let source_dir = temp.path().join("bundle");
+        let target_dir = temp.path().join("installed");
+        let source_whisper = source_dir.join(WHISPER_DIR_NAME);
+        std::fs::create_dir_all(&source_whisper).unwrap();
+
+        let exe_name = if cfg!(windows) {
+            "codex-native.exe"
+        } else {
+            "codex-native"
+        };
+        let whisper_cli_name = if cfg!(windows) {
+            "whisper-cli.exe"
+        } else {
+            "whisper-cli"
+        };
+        let source_exe = source_dir.join(exe_name);
+        std::fs::write(&source_exe, b"main-binary").unwrap();
+        std::fs::write(source_whisper.join(whisper_cli_name), b"whisper-cli-bin").unwrap();
+        std::fs::write(source_whisper.join("whisper.dll"), b"whisper-dll").unwrap();
+        std::fs::write(source_whisper.join("ggml-cpu.dll"), b"ggml-cpu-dll").unwrap();
+        std::fs::write(source_whisper.join("LICENSE"), b"whisper-license").unwrap();
+        std::fs::write(source_whisper.join("NOTICE.md"), b"whisper-notice").unwrap();
+        std::fs::write(source_whisper.join("unrelated.txt"), b"ignored").unwrap();
+
+        let (_, copied) = copy_install_payload_to_dir(&source_exe, &target_dir).unwrap();
+        assert!(copied.contains(&"Whisper CLI".to_string()));
+        let installed_whisper = target_dir.join(WHISPER_DIR_NAME);
+        assert_eq!(
+            std::fs::read(installed_whisper.join(whisper_cli_name)).unwrap(),
+            b"whisper-cli-bin"
+        );
+        assert_eq!(
+            std::fs::read(installed_whisper.join("whisper.dll")).unwrap(),
+            b"whisper-dll"
+        );
+        assert_eq!(
+            std::fs::read(installed_whisper.join("ggml-cpu.dll")).unwrap(),
+            b"ggml-cpu-dll"
+        );
+        assert_eq!(
+            std::fs::read(installed_whisper.join("LICENSE")).unwrap(),
+            b"whisper-license"
+        );
+        assert_eq!(
+            std::fs::read(installed_whisper.join("NOTICE.md")).unwrap(),
+            b"whisper-notice"
+        );
+        assert!(!installed_whisper.join("unrelated.txt").exists());
     }
 
     #[test]

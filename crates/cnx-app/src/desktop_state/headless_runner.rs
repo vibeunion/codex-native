@@ -149,6 +149,8 @@ pub async fn run_due_scheduled_automations_for_store_at_hour(
 
             let mut persisted_session =
                 Session::new(session_id.clone(), format!("[Auto] {}", job.name));
+            persisted_session.initiator = cnx_runtime::SessionInitiator::Automation;
+            persisted_session.initiator_label = Some(job.name.clone());
             persisted_session.messages = updated_msgs;
             persisted_session.cwd = Some(exec_cwd.to_string_lossy().into_owned());
             if let Some(ref wt) = wt_info {

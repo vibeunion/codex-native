@@ -4057,6 +4057,8 @@ impl PiDesktopApp {
         let mut session = Session::new(dry_id.clone(), format!("[Dry-Run] {}", job.name));
         session.dry_run = true;
         session.set_engine(self.preferences.engine);
+        session.initiator = cnx_protocol::SessionInitiator::Automation;
+        session.initiator_label = Some(format!("{} (Dry-Run)", job.name));
         session.cwd = Some(target_ws.to_string_lossy().into_owned());
         session.model = job.model.clone();
         self.plan_mode_sessions.insert(dry_id.clone());

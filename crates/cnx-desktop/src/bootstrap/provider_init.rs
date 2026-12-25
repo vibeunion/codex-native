@@ -435,17 +435,21 @@ mod tests {
             Some("ch:ch-oem::deepseek-v4.1-flash")
         );
 
-        let mut prefs = desktop_state::Preferences::default();
-        prefs.model = "sensenova-6.8-flash-lite".into();
-        prefs.api_base = Some("https://token.sensenova.cn/v1".into());
+        let mut prefs = desktop_state::Preferences {
+            model: "sensenova-6.8-flash-lite".into(),
+            api_base: Some("https://token.sensenova.cn/v1".into()),
+            ..Default::default()
+        };
         prefs.model_routing.subagent_model = "sensenova-6.8-flash-lite".into();
         prefs.model_routing.compact_model = "ch:old::sensenova-6.8-flash".into();
         prefs.model_routing.fallback_models = vec![
             "sensenova-6.8-flash-lite".into(),
             "deepseek-v4.1-flash".into(),
         ];
-        let mut proj = desktop_state::ProjectOverrides::default();
-        proj.model = Some("sensenova-6.8-flash-lite".into());
+        let mut proj = desktop_state::ProjectOverrides {
+            model: Some("sensenova-6.8-flash-lite".into()),
+            ..Default::default()
+        };
 
         assert!(sanitize_foreign_sensenova_preferences_and_overrides(
             &mut prefs,

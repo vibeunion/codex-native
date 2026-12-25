@@ -1,6 +1,44 @@
 use super::*;
 
 impl PiDesktopApp {
+    pub(crate) fn session_has_unsent_draft_payload(&self, session_id: &str) -> bool {
+        let d = &self.draft_state;
+        d.drafts
+            .get(session_id)
+            .is_some_and(|v| !v.trim().is_empty())
+            || d.draft_files.get(session_id).is_some_and(|v| !v.is_empty())
+            || d.draft_images
+                .get(session_id)
+                .is_some_and(|v| !v.is_empty())
+            || d.draft_pasted_snippets
+                .get(session_id)
+                .is_some_and(|v| !v.is_empty())
+            || d.draft_skills
+                .get(session_id)
+                .is_some_and(|v| !v.is_empty())
+    }
+
+    pub(crate) fn ephemeral_blank_ids(&self) -> HashSet<String> {
+        std::iter::once(&self.session)
+            .chain(self.session_history.values())
+            .filter(|s| {
+                s.is_ephemeral_blank_skeleton()
+                    && !self.session_has_unsent_draft_payload(&s.id)
+                    && !self.is_session_executing(&s.id)
+            })
+            .map(|s| s.id.clone())
+            .collect()
+    }
+
+    pub(crate) fn discard_session_from_sidebar(&mut self, id: &str) {
+        self.session_history.remove(id);
+        self.session_summaries.remove(id);
+        self.conversations.retain(|entry| entry.id != id);
+        if self.persistence.externalized_session_ids.contains(id) {
+            self.persistence.removed_session_ids.insert(id.to_string());
+        }
+    }
+
     pub fn cycle_thread_view_filter_action(&mut self, cx: &mut Context<Self>) {
         self.transcript_ui.thread_view_filter = match self.transcript_ui.thread_view_filter {
             ThreadViewFilter::All => ThreadViewFilter::PinnedOnly,

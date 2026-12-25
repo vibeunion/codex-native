@@ -43,6 +43,9 @@ fn recover_session_from_meta(
         session.created_at = summary.created_at;
         session.archived = summary.archived;
         session.pinned = summary.pinned;
+        let (initiator, initiator_label) = summary.effective_initiator();
+        session.initiator = initiator;
+        session.initiator_label = initiator_label;
         session.worktree_branch = summary.worktree_branch.clone();
         session.git_branch = summary.git_branch.clone();
         session.model = summary.model.clone();
@@ -131,6 +134,14 @@ pub struct SessionSummary {
     pub package_scope: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub approvals_reviewer_override: Option<String>,
+    #[serde(default)]
+    pub source: cnx_runtime::SessionSource,
+    #[serde(default)]
+    pub initiator: cnx_runtime::SessionInitiator,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub initiator_label: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub has_draft: bool,
 }
 
 impl SessionSummary {
@@ -145,6 +156,12 @@ impl SessionSummary {
             .messages
             .iter()
             .any(|m| m.tool_result.as_ref().is_some_and(|r| r.is_error));
+        let (initiator, initiator_label) = cnx_runtime::effective_session_initiator(
+            s.initiator,
+            s.initiator_label.as_deref(),
+            s.source,
+            &s.title,
+        );
         Self {
             id: s.id.clone(),
             title: s.title.clone(),
@@ -166,8 +183,65 @@ impl SessionSummary {
             policy_profile_override: s.policy_profile_override.clone(),
             package_scope: s.package_scope.clone(),
             approvals_reviewer_override: s.approvals_reviewer_override.clone(),
+            source: s.source,
+            initiator,
+            initiator_label,
+            has_draft: false,
         }
     }
+
+    pub fn effective_initiator(&self) -> (cnx_runtime::SessionInitiator, Option<String>) {
+        cnx_runtime::effective_session_initiator(
+            self.initiator,
+            self.initiator_label.as_deref(),
+            self.source,
+            &self.title,
+        )
+    }
+}
+
+fn drafts_contain_payload(
+    drafts: &HashMap<String, String>,
+    draft_skills: &HashMap<String, Vec<String>>,
+    draft_files: &HashMap<String, Vec<String>>,
+    draft_images: &HashMap<String, Vec<cnx_runtime::ImageAttachment>>,
+    session_id: &str,
+) -> bool {
+    drafts
+        .get(session_id)
+        .is_some_and(|draft| !draft.trim().is_empty())
+        || draft_files
+            .get(session_id)
+            .is_some_and(|files| !files.is_empty())
+        || draft_images
+            .get(session_id)
+            .is_some_and(|images| !images.is_empty())
+        || draft_skills
+            .get(session_id)
+            .is_some_and(|skills| !skills.is_empty())
+}
+
+fn is_blank_skeleton_summary(summary: &SessionSummary, has_draft: bool) -> bool {
+    summary.message_count == 0
+        && !summary.pinned
+        && !summary.has_worktree
+        && summary.worktree_branch.is_none()
+        && !has_draft
+        && cnx_runtime::is_default_new_task_title(&summary.title)
+}
+
+fn filter_blank_skeleton_summaries(
+    summaries: &mut HashMap<String, SessionSummary>,
+    drafts: &HashMap<String, String>,
+    draft_skills: &HashMap<String, Vec<String>>,
+    draft_files: &HashMap<String, Vec<String>>,
+    draft_images: &HashMap<String, Vec<cnx_runtime::ImageAttachment>>,
+) {
+    for (id, summary) in summaries.iter_mut() {
+        summary.has_draft = summary.has_draft
+            || drafts_contain_payload(drafts, draft_skills, draft_files, draft_images, id);
+    }
+    summaries.retain(|_, summary| !is_blank_skeleton_summary(summary, summary.has_draft));
 }
 
 #[derive(Default, Clone, Serialize, Deserialize)]
@@ -208,6 +282,18 @@ pub struct SavedDesktopMeta {
     #[serde(default)]
     pub usage_ledger: Vec<UsageLedgerEntry>,
     pub agentconfig_configurations: Vec<crate::agentconfig_sources::Configuration>,
+}
+
+impl SavedDesktopMeta {
+    pub fn session_has_draft_payload(&self, session_id: &str) -> bool {
+        drafts_contain_payload(
+            &self.drafts,
+            &self.draft_skills,
+            &self.draft_files,
+            &self.draft_images,
+            session_id,
+        )
+    }
 }
 
 #[derive(Default, Clone, Serialize, Deserialize)]
@@ -318,6 +404,11 @@ struct SummariesDoc {
     session_summaries: HashMap<String, SessionSummary>,
     session_files: HashMap<String, String>,
     sessions: HashMap<String, Session>,
+    active_id: String,
+    drafts: HashMap<String, String>,
+    draft_skills: HashMap<String, Vec<String>>,
+    draft_files: HashMap<String, Vec<String>>,
+    draft_images: HashMap<String, Vec<cnx_runtime::ImageAttachment>>,
 }
 
 pub(super) enum StateLock {
@@ -376,6 +467,9 @@ struct CompactSessionRef<'a> {
     messages: Vec<CompactMessageRef<'a>>,
     engine: EngineKind,
     source: cnx_runtime::SessionSource,
+    initiator: cnx_runtime::SessionInitiator,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    initiator_label: &'a Option<String>,
     codex_thread_id: &'a Option<String>,
     parent_session_id: &'a Option<String>,
     schema_version: u32,
@@ -522,6 +616,8 @@ pub fn serialize_session_compact(session: &Session) -> anyhow::Result<Vec<u8>> {
         messages,
         engine: session.engine,
         source: session.source,
+        initiator: session.initiator,
+        initiator_label: &session.initiator_label,
         codex_thread_id: &session.codex_thread_id,
         parent_session_id: &session.parent_session_id,
         schema_version: session.schema_version,
@@ -915,7 +1011,7 @@ impl Store {
                             .entry(id.clone())
                             .or_insert_with(|| Self::session_filename(id));
                     }
-                    let meta = SavedDesktopMeta {
+                    let mut meta = SavedDesktopMeta {
                         preferences: doc.preferences,
                         session_summaries: summaries,
                         session_files: files,
@@ -938,6 +1034,13 @@ impl Store {
                         usage_ledger: doc.usage_ledger,
                         agentconfig_configurations: doc.agentconfig_configurations,
                     };
+                    filter_blank_skeleton_summaries(
+                        &mut meta.session_summaries,
+                        &meta.drafts,
+                        &meta.draft_skills,
+                        &meta.draft_files,
+                        &meta.draft_images,
+                    );
                     return Ok((meta, None, doc.sessions, HashSet::new()));
                 }
 
@@ -983,6 +1086,13 @@ impl Store {
                 self.reconcile_summaries_with_external_sessions(
                     &mut doc.session_summaries,
                     &doc.session_files,
+                );
+                filter_blank_skeleton_summaries(
+                    &mut doc.session_summaries,
+                    &doc.drafts,
+                    &doc.draft_skills,
+                    &doc.draft_files,
+                    &doc.draft_images,
                 );
                 let meta = SavedDesktopMeta {
                     preferences: doc.preferences,
@@ -1072,13 +1182,33 @@ impl Store {
                         &mut doc.session_summaries,
                         &doc.session_files,
                     );
+                    filter_blank_skeleton_summaries(
+                        &mut doc.session_summaries,
+                        &doc.drafts,
+                        &doc.draft_skills,
+                        &doc.draft_files,
+                        &doc.draft_images,
+                    );
                     Ok(doc.session_summaries.into_values().collect())
                 } else {
-                    Ok(doc
+                    let summaries: Vec<SessionSummary> = doc
                         .sessions
                         .values()
                         .map(SessionSummary::from_session)
-                        .collect())
+                        .filter(|summary| {
+                            !is_blank_skeleton_summary(
+                                summary,
+                                drafts_contain_payload(
+                                    &doc.drafts,
+                                    &doc.draft_skills,
+                                    &doc.draft_files,
+                                    &doc.draft_images,
+                                    &summary.id,
+                                ),
+                            )
+                        })
+                        .collect();
+                    Ok(summaries)
                 }
             }
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
@@ -2049,5 +2179,102 @@ mod lock_recovery_tests {
             active.messages[1].content,
             "Partial streaming response before power cut"
         );
+    }
+
+    #[test]
+    fn legacy_initiator_inference_and_blank_skeleton_cleanup_survives_reload() {
+        use super::SessionSummary;
+        use cnx_runtime::{Message, Session, SessionInitiator};
+
+        let legacy_auto: SessionSummary = serde_json::from_str(
+            r#"{"id":"legacy-auto","title":"[Auto] Nightly Audit","message_count":2}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            legacy_auto.effective_initiator(),
+            (
+                SessionInitiator::Automation,
+                Some("Nightly Audit".to_string())
+            )
+        );
+        let legacy_arena: SessionSummary = serde_json::from_str(
+            r#"{"id":"legacy-arena","title":"[Arena #1/2] compare","message_count":1}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            legacy_arena.effective_initiator(),
+            (SessionInitiator::AgentDelegated, Some("Arena".to_string()))
+        );
+        let legacy_imported: SessionSummary = serde_json::from_str(
+            r#"{"id":"legacy-import","title":"Codex chat","message_count":1,"source":"codex_desktop"}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            legacy_imported.effective_initiator(),
+            (SessionInitiator::Imported, None)
+        );
+
+        let dir = tempdir().unwrap();
+        let ws = dir.path().join("skeleton-ws");
+        let store = Store::for_workspace_in_root(dir.path(), &ws);
+        let mut state = SavedDesktop::default();
+        let blank = Session::new("blank-skel", "New Task");
+        state.active_id = blank.id.clone();
+        state.sessions.insert(blank.id.clone(), blank);
+        let draft = Session::new("draft-only", "新建任务");
+        state.sessions.insert(draft.id.clone(), draft);
+        state
+            .drafts
+            .insert("draft-only".into(), "half written prompt".into());
+        let mut auto = Session::new("auto-old", "[Auto] Legacy Job");
+        auto.messages.push(Message::user("run"));
+        state.sessions.insert(auto.id.clone(), auto);
+        let mut arena = Session::new("arena-old", "[Arena #1/2] task");
+        arena.messages.push(Message::user("compare"));
+        state.sessions.insert(arena.id.clone(), arena);
+        store.save(&state).unwrap();
+
+        let reopened = Store::for_workspace_in_root(dir.path(), &ws);
+        let summaries = reopened.load_session_summaries().unwrap();
+        let ids: Vec<&str> = summaries.iter().map(|s| s.id.as_str()).collect();
+        assert!(
+            !ids.contains(&"blank-skel"),
+            "blank skeleton leaked: {ids:?}"
+        );
+        assert!(ids.contains(&"draft-only"));
+        let draft_sum = summaries.iter().find(|s| s.id == "draft-only").unwrap();
+        assert!(draft_sum.has_draft);
+        assert_eq!(
+            summaries
+                .iter()
+                .find(|s| s.id == "auto-old")
+                .unwrap()
+                .effective_initiator(),
+            (SessionInitiator::Automation, Some("Legacy Job".to_string()))
+        );
+        assert_eq!(
+            summaries
+                .iter()
+                .find(|s| s.id == "arena-old")
+                .unwrap()
+                .effective_initiator(),
+            (SessionInitiator::AgentDelegated, Some("Arena".to_string()))
+        );
+
+        let (meta, active_opt, _, _) = reopened.load_metadata_and_active().unwrap();
+        assert!(!meta.session_summaries.contains_key("blank-skel"));
+        assert!(meta.session_summaries.contains_key("draft-only"));
+        assert!(meta.session_summaries["draft-only"].has_draft);
+        let active = active_opt.expect("active skeleton remains loadable for startup");
+        assert!(active.is_ephemeral_blank_skeleton());
+        assert_eq!(active.initiator, SessionInitiator::User);
+
+        state.active_id = "auto-old".to_string();
+        store.save(&state).unwrap();
+        let (meta2, active_opt2, _, _) = Store::for_workspace_in_root(dir.path(), &ws)
+            .load_metadata_and_active()
+            .unwrap();
+        assert!(!meta2.session_summaries.contains_key("blank-skel"));
+        assert_eq!(active_opt2.unwrap().id, "auto-old");
     }
 }

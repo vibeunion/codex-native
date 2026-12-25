@@ -1198,6 +1198,8 @@ impl PiDesktopApp {
                 ),
             );
             session.set_engine(self.preferences.engine);
+            session.initiator = cnx_protocol::SessionInitiator::AgentDelegated;
+            session.initiator_label = Some(format!("Arena #{}/{}", i + 1, count));
             let mut wt_path = None;
             let mut wt_branch = None;
             let mut base_branch = None;

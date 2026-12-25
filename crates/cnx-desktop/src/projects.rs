@@ -23,6 +23,9 @@ pub(crate) struct ProjectThreadItem {
     pub has_goal: bool,
     pub unread: bool,
     pub tags: Vec<String>,
+    pub initiator: cnx_protocol::SessionInitiator,
+    pub initiator_label: Option<String>,
+    pub is_draft_only: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -811,21 +814,32 @@ fn build_threads_from_sessions(sessions: Vec<(&Session, bool, bool)>) -> Vec<Pro
     let mut items: Vec<ProjectThreadItem> = sessions
         .into_iter()
         .filter(|(s, running, _)| *running || !s.messages.is_empty())
-        .map(|(s, running, needs_approval)| ProjectThreadItem {
-            id: s.id.clone(),
-            title: s.title.clone(),
-            created_at: s.created_at,
-            updated_at: s.updated_at,
-            pinned: s.pinned,
-            archived: s.archived,
-            running,
-            needs_approval,
-            has_worktree: s.worktree_branch.is_some(),
-            has_changes: false,
-            has_errors: false,
-            has_goal: false,
-            unread: false,
-            tags: s.tags.clone(),
+        .map(|(s, running, needs_approval)| {
+            let (initiator, initiator_label) = cnx_protocol::effective_session_initiator(
+                s.initiator,
+                s.initiator_label.as_deref(),
+                s.source,
+                &s.title,
+            );
+            ProjectThreadItem {
+                id: s.id.clone(),
+                title: s.title.clone(),
+                created_at: s.created_at,
+                updated_at: s.updated_at,
+                pinned: s.pinned,
+                archived: s.archived,
+                running,
+                needs_approval,
+                has_worktree: s.worktree_branch.is_some(),
+                has_changes: false,
+                has_errors: false,
+                has_goal: false,
+                unread: false,
+                tags: s.tags.clone(),
+                initiator,
+                initiator_label,
+                is_draft_only: false,
+            }
         })
         .collect();
     items.sort_by(|a, b| {
@@ -841,22 +855,29 @@ fn build_threads_from_summaries(
 ) -> Vec<ProjectThreadItem> {
     let mut items: Vec<ProjectThreadItem> = summaries
         .into_iter()
-        .filter(|s| s.message_count > 0)
-        .map(|s| ProjectThreadItem {
-            id: s.id,
-            title: s.title,
-            created_at: s.created_at,
-            updated_at: s.updated_at,
-            pinned: s.pinned,
-            archived: s.archived,
-            running: false,
-            needs_approval: false,
-            has_worktree: s.has_worktree,
-            has_changes: s.has_changes,
-            has_errors: s.has_errors,
-            has_goal: false,
-            unread: false,
-            tags: Vec::new(),
+        .filter(|s| s.message_count > 0 || s.has_draft)
+        .map(|s| {
+            let is_draft_only = s.message_count == 0 && s.has_draft;
+            let (initiator, initiator_label) = s.effective_initiator();
+            ProjectThreadItem {
+                id: s.id,
+                title: s.title,
+                created_at: s.created_at,
+                updated_at: s.updated_at,
+                pinned: s.pinned,
+                archived: s.archived,
+                running: false,
+                needs_approval: false,
+                has_worktree: s.has_worktree,
+                has_changes: s.has_changes,
+                has_errors: s.has_errors,
+                has_goal: false,
+                unread: false,
+                tags: Vec::new(),
+                initiator,
+                initiator_label,
+                is_draft_only,
+            }
         })
         .collect();
     items.sort_by(|a, b| {
@@ -950,14 +971,19 @@ impl DesktopShell {
                 .filter(|s| {
                     app.is_session_executing(&s.id)
                         || s.message_count > 0
-                        || app
-                            .draft_state
-                            .drafts
-                            .get(&s.id)
-                            .is_some_and(|d| !d.trim().is_empty())
+                        || s.has_draft
+                        || app.session_has_unsent_draft_payload(&s.id)
                 })
                 .map(|s| {
                     let state = app.task_states.get(&s.id);
+                    let has_draft = s.has_draft || app.session_has_unsent_draft_payload(&s.id);
+                    let (initiator, initiator_label) = app.sidebar_effective_initiator(
+                        &s.id,
+                        s.initiator,
+                        s.initiator_label.as_deref(),
+                        s.source,
+                        &s.title,
+                    );
                     ProjectThreadItem {
                         id: s.id.clone(),
                         title: s.title.clone(),
@@ -984,18 +1010,24 @@ impl DesktopShell {
                             .get(&s.id)
                             .cloned()
                             .unwrap_or_default(),
+                        initiator,
+                        initiator_label,
+                        is_draft_only: s.message_count == 0 && has_draft,
                     }
                 })
                 .collect();
             let active = &app.session;
             let active_running = app.is_session_executing(&active.id);
-            let active_has_draft = app
-                .draft_state
-                .drafts
-                .get(&active.id)
-                .is_some_and(|d| !d.trim().is_empty());
+            let active_has_draft = app.session_has_unsent_draft_payload(&active.id);
             if active_running || !active.messages.is_empty() || active_has_draft {
                 let state = app.task_states.get(&active.id);
+                let (initiator, initiator_label) = app.sidebar_effective_initiator(
+                    &active.id,
+                    active.initiator,
+                    active.initiator_label.as_deref(),
+                    active.source,
+                    &active.title,
+                );
                 items.push(ProjectThreadItem {
                     id: active.id.clone(),
                     title: active.title.clone(),
@@ -1021,6 +1053,9 @@ impl DesktopShell {
                         .get(&active.id)
                         .cloned()
                         .unwrap_or_default(),
+                    initiator,
+                    initiator_label,
+                    is_draft_only: active.messages.is_empty() && active_has_draft,
                 });
             }
             items.sort_by(|a, b| {
@@ -1496,6 +1531,12 @@ impl DesktopShell {
         if let Some(prompt) = payload.prompt.filter(|p| !p.trim().is_empty()) {
             self.current.update(cx, |app, cx| {
                 app.new_conversation(window, cx);
+                app.session.initiator = cnx_protocol::SessionInitiator::AgentDelegated;
+                app.session.initiator_label = Some("CLI".into());
+                app.session_summaries.insert(
+                    app.session.id.clone(),
+                    desktop_state::SessionSummary::from_session(&app.session),
+                );
                 app.submit_prompt(prompt, cx);
             });
         }

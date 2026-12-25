@@ -495,6 +495,8 @@ pub(crate) fn session_change_sig(s: &Session) -> u64 {
     s.messages.len().hash(&mut h);
     std::mem::discriminant(&s.engine).hash(&mut h);
     std::mem::discriminant(&s.source).hash(&mut h);
+    s.initiator.hash(&mut h);
+    s.initiator_label.hash(&mut h);
     s.codex_thread_id.hash(&mut h);
     s.parent_session_id.hash(&mut h);
     s.schema_version.hash(&mut h);

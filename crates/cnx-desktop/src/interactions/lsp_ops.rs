@@ -1223,6 +1223,52 @@ impl PiDesktopApp {
         cx.notify();
     }
 
+    pub fn install_whisper_cli_prebuilt_action(&mut self, cx: &mut Context<Self>) {
+        if self.aux_ui.voice_download_busy {
+            return;
+        }
+        self.aux_ui.voice_download_busy = true;
+        self.aux_ui.voice_notice = self
+            .tr(
+                "正在下载并安装 whisper-cli...",
+                "Downloading and installing whisper-cli...",
+            )
+            .into();
+        let proxy = self.preferences.proxy.clone();
+        let task = self.runtime.spawn(async move {
+            let dir = cnx_runtime::voice_models::default_whisper_cli_bin_dir();
+            cnx_runtime::voice_models::download_and_install_whisper_cli_windows(&dir, &proxy).await
+        });
+        cx.spawn(async move |this, cx| {
+            let res = task.await;
+            let _ = this.update(cx, |this, cx| {
+                this.aux_ui.voice_download_busy = false;
+                match res {
+                    Ok(Ok(path)) => {
+                        let cfg = this.effective_voice_config();
+                        this.native_ui.whisper_status =
+                            crate::voice_input::detect_whisper_cli(&cfg.binary_path);
+                        this.caches.cached_voice_ready.set(None);
+                        this.aux_ui.voice_notice = if this.language == Language::Chinese {
+                            format!("whisper-cli 已安装：{}", path.display())
+                        } else {
+                            format!("whisper-cli installed: {}", path.display())
+                        };
+                    }
+                    Ok(Err(err)) => {
+                        this.aux_ui.voice_notice = err.to_string();
+                    }
+                    Err(err) => {
+                        this.aux_ui.voice_notice = err.to_string();
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
     pub fn install_whisper_cli_brew_action(&mut self, cx: &mut Context<Self>) {
         let cfg = self.effective_voice_config();
         self.aux_ui.voice_notice = self

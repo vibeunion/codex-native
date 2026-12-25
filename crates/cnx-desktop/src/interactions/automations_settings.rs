@@ -110,6 +110,8 @@ impl PiDesktopApp {
         let new_id = desktop_state::new_id();
         let mut session = Session::new(new_id.clone(), format!("[Auto] {}", job.name));
         session.set_engine(self.preferences.engine);
+        session.initiator = cnx_protocol::SessionInitiator::Automation;
+        session.initiator_label = Some(job.name.clone());
         session.cwd = Some(target_ws.to_string_lossy().into_owned());
         session.model = job.model.clone();
         session.sandbox_mode_override = job

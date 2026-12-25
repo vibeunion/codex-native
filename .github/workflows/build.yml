@@ -37,6 +37,11 @@ env:
   WHISPER_MODEL_CANONICAL_URL: https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-base-q5_1.bin
   WHISPER_MODEL_CUSTOM_URL: ${{ vars.WHISPER_MODEL_URL }}
   WHISPER_MODEL_SHA256: 422f1ae452ade6f30a004d7e5c6a43195e4433bc370bf23fac9cc591f01a8898
+  # Keep in sync with crates/cnx-integrations/src/voice_models.rs constants.
+  WHISPER_CPP_VERSION: b5907
+  WHISPER_BIN_CANONICAL_ZIP_URL: https://github.com/ggml-org/whisper.cpp/releases/download/b5907/whisper-bin-x64.zip
+  WHISPER_BIN_CUSTOM_ZIP_URL: ${{ vars.WHISPER_BIN_ZIP_URL }}
+  WHISPER_BIN_ZIP_SHA256: ecca07b277d943e9b9f4712856a144b857271a6b333104e511e1988e80db582b
   COREUTILS_VERSION: 2026.9.3
   COREUTILS_CANONICAL_ZIP_URL: https://github.com/microsoft/coreutils/releases/download/v2026.9.3/coreutils-2026.9.3-x64.zip
   COREUTILS_CUSTOM_ZIP_URL: ${{ vars.COREUTILS_ZIP_URL }}
@@ -1044,6 +1049,90 @@ jobs:
             throw "Coreutils NOTICE.md missing: $noticePath"
           }
 
+      - name: Cache whisper-cli Binary
+        id: whisper-bin-cache
+        uses: actions/cache@v6
+        with:
+          path: ${{ runner.temp }}/whisper-bin
+          key: whisper-cpp-${{ env.WHISPER_CPP_VERSION }}-${{ env.WHISPER_BIN_ZIP_SHA256 }}
+
+      - name: Download whisper-cli Binary
+        if: steps.whisper-bin-cache.outputs.cache-hit != 'true'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $zipCandidates = New-Object System.Collections.Generic.List[string]
+          if (-not [string]::IsNullOrWhiteSpace($env:WHISPER_BIN_CUSTOM_ZIP_URL)) {
+            $zipCandidates.Add($env:WHISPER_BIN_CUSTOM_ZIP_URL.Trim())
+          }
+          if (-not $zipCandidates.Contains($env:WHISPER_BIN_CANONICAL_ZIP_URL)) {
+            $zipCandidates.Add($env:WHISPER_BIN_CANONICAL_ZIP_URL)
+          }
+          $tempZip = Join-Path $env:RUNNER_TEMP "whisper-bin-$env:WHISPER_CPP_VERSION.zip"
+          $extractDir = Join-Path $env:RUNNER_TEMP "whisper-bin-extract-$([guid]::NewGuid().ToString('N'))"
+          $stagingDir = Join-Path $env:RUNNER_TEMP "whisper-bin-staging-$([guid]::NewGuid().ToString('N'))"
+          $binDir = Join-Path $env:RUNNER_TEMP "whisper-bin"
+          $expectedHash = $env:WHISPER_BIN_ZIP_SHA256.ToLowerInvariant()
+          $downloaded = $false
+          try {
+            foreach ($url in $zipCandidates) {
+              if (Test-Path -LiteralPath $tempZip) { Remove-Item -LiteralPath $tempZip -Force }
+              Write-Host "Attempting whisper-cli archive download via curl.exe: $url"
+              & curl.exe --fail --location --retry 4 --retry-delay 2 --retry-all-errors --connect-timeout 20 --output $tempZip $url
+              if ($LASTEXITCODE -ne 0 -or -not (Test-Path -LiteralPath $tempZip -PathType Leaf) -or (Get-Item -LiteralPath $tempZip).Length -le 0) {
+                Write-Warning "whisper-cli archive download failed from $url (exit=$LASTEXITCODE); trying next candidate."
+                continue
+              }
+              $actualHash = (Get-FileHash -LiteralPath $tempZip -Algorithm SHA256).Hash.ToLowerInvariant()
+              if ($actualHash -ne $expectedHash) {
+                Write-Warning "whisper-cli archive SHA-256 mismatch from $url ($actualHash != $expectedHash); trying next candidate."
+                continue
+              }
+              if (Test-Path -LiteralPath $extractDir) { Remove-Item -LiteralPath $extractDir -Recurse -Force }
+              Expand-Archive -LiteralPath $tempZip -DestinationPath $extractDir -Force
+              $extractedCli = Get-ChildItem -LiteralPath $extractDir -Filter "whisper-cli.exe" -Recurse -File | Select-Object -First 1
+              if (-not $extractedCli) {
+                Write-Warning "whisper-cli.exe not found inside archive from $url; trying next candidate."
+                continue
+              }
+              if (Test-Path -LiteralPath $stagingDir) { Remove-Item -LiteralPath $stagingDir -Recurse -Force }
+              New-Item -ItemType Directory -Path $stagingDir -Force | Out-Null
+              Copy-Item -LiteralPath $extractedCli.FullName -Destination (Join-Path $stagingDir "whisper-cli.exe") -Force
+              $dlls = Get-ChildItem -LiteralPath $extractDir -Filter "*.dll" -Recurse -File
+              foreach ($dll in $dlls) {
+                Copy-Item -LiteralPath $dll.FullName -Destination (Join-Path $stagingDir $dll.Name) -Force
+              }
+              $extras = Get-ChildItem -LiteralPath $extractDir -Recurse -File | Where-Object { $_.Name -match '^(LICENSE|NOTICE)' }
+              foreach ($extra in $extras) {
+                Copy-Item -LiteralPath $extra.FullName -Destination (Join-Path $stagingDir $extra.Name) -Force
+              }
+              if (Test-Path -LiteralPath $binDir) { Remove-Item -LiteralPath $binDir -Recurse -Force }
+              Move-Item -LiteralPath $stagingDir -Destination $binDir
+              $downloaded = $true
+              break
+            }
+            if (-not $downloaded) {
+              throw "Failed to download and verify whisper-cli archive from all candidate sources: $($zipCandidates -join ', ')"
+            }
+          } finally {
+            if (Test-Path -LiteralPath $tempZip) { Remove-Item -LiteralPath $tempZip -Force }
+            if (Test-Path -LiteralPath $extractDir) { Remove-Item -LiteralPath $extractDir -Recurse -Force }
+            if (Test-Path -LiteralPath $stagingDir) { Remove-Item -LiteralPath $stagingDir -Recurse -Force }
+          }
+
+      - name: Verify whisper-cli Binary
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $cliPath = Join-Path (Join-Path $env:RUNNER_TEMP "whisper-bin") "whisper-cli.exe"
+          if (-not (Test-Path -LiteralPath $cliPath -PathType Leaf)) {
+            throw "whisper-cli.exe was not downloaded: $cliPath"
+          }
+          $dlls = Get-ChildItem -LiteralPath (Split-Path -Parent $cliPath) -Filter "*.dll" -File
+          if (-not $dlls) {
+            throw "whisper-cli runtime DLLs were not downloaded next to $cliPath"
+          }
+
       - name: Prepare Windows Package
         shell: pwsh
         run: |
@@ -1077,6 +1166,18 @@ jobs:
           Copy-Item "$env:RUNNER_TEMP/coreutils/coreutils.exe" dist/windows/coreutils/ -Force
           Copy-Item "$env:RUNNER_TEMP/coreutils/LICENSE" dist/windows/coreutils/ -Force
           Copy-Item "$env:RUNNER_TEMP/coreutils/NOTICE.md" dist/windows/coreutils/ -Force
+          $whisperBinDir = Join-Path $env:RUNNER_TEMP "whisper-bin"
+          $whisperDest = "dist/windows/whisper"
+          New-Item -ItemType Directory -Path $whisperDest -Force | Out-Null
+          Copy-Item -LiteralPath (Join-Path $whisperBinDir "whisper-cli.exe") -Destination $whisperDest -Force
+          $whisperDlls = Get-ChildItem -LiteralPath $whisperBinDir -Filter "*.dll" -File
+          if (-not $whisperDlls) { throw "No whisper-cli runtime DLLs found in $whisperBinDir" }
+          foreach ($dll in $whisperDlls) {
+            Copy-Item -LiteralPath $dll.FullName -Destination $whisperDest -Force
+          }
+          Get-ChildItem -LiteralPath $whisperBinDir -File | Where-Object { $_.Name -match '^(LICENSE|NOTICE)' } | ForEach-Object {
+            Copy-Item -LiteralPath $_.FullName -Destination $whisperDest -Force
+          }
           Compress-Archive -Path dist/windows/* -DestinationPath "dist/$slug-windows-x64.zip" -Force
 
       - name: Validate Windows Native Self-Installer, Brush & Sandbox Runtime
@@ -1117,7 +1218,8 @@ jobs:
             $desktopLnk = Join-Path $fakeDesktop "CodexNativeCiSmoke.lnk"
             $startLnk = Join-Path $fakeStartMenu "CodexNativeCiSmoke.lnk"
             $coreutilsLs = Join-Path $installedDir "coreutils\bin\ls.exe"
-            foreach ($expected in @($installedExe, $desktopLnk, $startLnk, $coreutilsLs)) {
+            $installedWhisperCli = Join-Path $installedDir "whisper\whisper-cli.exe"
+            foreach ($expected in @($installedExe, $desktopLnk, $startLnk, $coreutilsLs, $installedWhisperCli)) {
               if (-not (Test-Path -LiteralPath $expected -PathType Leaf)) {
                 throw "Expected installed file missing after --install: $expected"
               }

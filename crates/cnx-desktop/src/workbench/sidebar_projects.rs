@@ -4,6 +4,289 @@ const DEFAULT_PROJECT_THREAD_VISIBLE_CAP: usize = 60;
 const SIDEBAR_VIRTUALIZE_THRESHOLD: usize = 32;
 
 impl PiDesktopApp {
+    pub(super) fn compute_sidebar_visible_indices(
+        &self,
+        query: &str,
+    ) -> (usize, std::sync::Arc<Vec<usize>>) {
+        let sidebar_sig = {
+            use std::hash::{Hash, Hasher};
+            let mut hasher = std::collections::hash_map::DefaultHasher::new();
+            query.hash(&mut hasher);
+            self.sidebar.task_filter.hash(&mut hasher);
+            self.sidebar.show_archived_sessions.hash(&mut hasher);
+            self.sidebar.sidebar_status_filter.hash(&mut hasher);
+            (
+                self.sidebar.sidebar_source_filter,
+                self.sidebar.drafts_folder_expanded,
+            )
+                .hash(&mut hasher);
+            self.preferences.sidebar_sort_mode.hash(&mut hasher);
+            self.sidebar.sidebar_tag_filter.hash(&mut hasher);
+            self.conversations.len().hash(&mut hasher);
+            self.session.id.hash(&mut hasher);
+            self.session.archived.hash(&mut hasher);
+            self.session.pinned.hash(&mut hasher);
+            self.session.messages.len().hash(&mut hasher);
+            if self.sidebar.task_filter != TaskFilter::All {
+                self.session
+                    .messages
+                    .last()
+                    .map(|m| m.content.len())
+                    .hash(&mut hasher);
+            }
+            for entry in &self.conversations {
+                entry.id.hash(&mut hasher);
+                entry.title.hash(&mut hasher);
+                let (initiator, _, is_draft_only) = self.sidebar_session_source_meta(&entry.id);
+                (initiator, is_draft_only).hash(&mut hasher);
+                if entry.id != self.session.id {
+                    if let Some(s) = self.session_history.get(&entry.id) {
+                        true.hash(&mut hasher);
+                        s.archived.hash(&mut hasher);
+                        s.pinned.hash(&mut hasher);
+                        s.messages.len().hash(&mut hasher);
+                        if self.sidebar.task_filter != TaskFilter::All {
+                            s.messages.last().map(|m| m.content.len()).hash(&mut hasher);
+                        }
+                    } else if let Some(sum) = self.session_summaries.get(&entry.id) {
+                        false.hash(&mut hasher);
+                        sum.archived.hash(&mut hasher);
+                        sum.pinned.hash(&mut hasher);
+                        sum.message_count.hash(&mut hasher);
+                        sum.has_changes.hash(&mut hasher);
+                        sum.has_errors.hash(&mut hasher);
+                    }
+                }
+                if let Some(run) = self.active_runs.get(&entry.id) {
+                    true.hash(&mut hasher);
+                    run.pending_approval.is_some().hash(&mut hasher);
+                } else {
+                    false.hash(&mut hasher);
+                }
+                if let Some(state) = self.task_states.get(&entry.id) {
+                    true.hash(&mut hasher);
+                    state.file_changes.len().hash(&mut hasher);
+                    state.error.is_some().hash(&mut hasher);
+                } else {
+                    false.hash(&mut hasher);
+                }
+                let is_unread = self.unread_completed_sessions.contains(&entry.id)
+                    || self
+                        .auto_state
+                        .automation_inbox
+                        .iter()
+                        .any(|i| !i.archived && i.unread && i.session_id == entry.id);
+                is_unread.hash(&mut hasher);
+                if let Some(tag) = &self.sidebar.sidebar_tag_filter {
+                    let has_tag = self
+                        .preferences
+                        .session_tags
+                        .get(&entry.id)
+                        .is_some_and(|tags| tags.iter().any(|t| t == tag))
+                        || session_tags_contain(
+                            if entry.id == self.session.id {
+                                Some(&self.session)
+                            } else {
+                                self.session_history.get(&entry.id)
+                            },
+                            self.session_summaries.get(&entry.id),
+                            tag,
+                        );
+                    has_tag.hash(&mut hasher);
+                }
+            }
+            hasher.finish()
+        };
+        if let Some(hit) = self.caches.sidebar_list_cache.borrow().as_ref().and_then(
+            |(sig, cached_archived, cached_indices)| {
+                (*sig == sidebar_sig)
+                    .then(|| (*cached_archived, std::sync::Arc::clone(cached_indices)))
+            },
+        ) {
+            return hit;
+        }
+
+        let mut archived = 0usize;
+        let mut indices = Vec::with_capacity(self.conversations.len());
+        for (idx, entry) in self.conversations.iter().enumerate() {
+            let session = if entry.id == self.session.id {
+                Some(&self.session)
+            } else {
+                self.session_history.get(&entry.id)
+            };
+            let summary = self.session_summaries.get(&entry.id);
+            let (has_history, messages, is_archived) = match session {
+                Some(s) => (!s.messages.is_empty(), s.messages.as_slice(), s.archived),
+                None => match summary {
+                    Some(sum) => (sum.message_count > 0, &[][..], sum.archived),
+                    None => (false, &[][..], false),
+                },
+            };
+            if is_archived && has_history {
+                archived += 1;
+            }
+            let running = self.is_session_executing(&entry.id);
+            let has_draft = self.session_has_unsent_draft_payload(&entry.id)
+                || summary.is_some_and(|sum| sum.has_draft);
+            let (initiator, _, is_draft_only) = self.sidebar_session_source_meta(&entry.id);
+            let state = self.task_states.get(&entry.id);
+            let filter_match = match self.sidebar.task_filter {
+                TaskFilter::WithChanges if session.is_none() => {
+                    state.is_some_and(|s| !s.file_changes.is_empty())
+                        || summary.is_some_and(|sum| sum.has_changes)
+                }
+                TaskFilter::WithErrors if session.is_none() => {
+                    state.is_some_and(|s| s.error.is_some())
+                        || summary.is_some_and(|sum| sum.has_errors)
+                }
+                _ => task_matches_filter(self.sidebar.task_filter, state, messages),
+            };
+            if (has_history || running || has_draft)
+                && source_filter_matches(
+                    self.sidebar.sidebar_source_filter,
+                    initiator,
+                    is_draft_only,
+                )
+                && (!is_archived || self.sidebar.show_archived_sessions)
+                && (query.is_empty() || contains_ignore_case(&entry.title, query))
+                && filter_match
+                && match self.sidebar.sidebar_status_filter {
+                    SidebarStatusFilter::All => true,
+                    SidebarStatusFilter::Running => running,
+                    SidebarStatusFilter::NeedsApproval => self.session_needs_approval(&entry.id),
+                    SidebarStatusFilter::Pending => self.session_matches_pending_filter(&entry.id),
+                    SidebarStatusFilter::Unread => {
+                        self.unread_completed_sessions.contains(&entry.id)
+                            || self
+                                .auto_state
+                                .automation_inbox
+                                .iter()
+                                .any(|i| !i.archived && i.unread && i.session_id == entry.id)
+                    }
+                    SidebarStatusFilter::Pinned => {
+                        session.map_or_else(|| summary.is_some_and(|sum| sum.pinned), |s| s.pinned)
+                    }
+                }
+                && self.sidebar.sidebar_tag_filter.as_ref().is_none_or(|tag| {
+                    self.preferences
+                        .session_tags
+                        .get(&entry.id)
+                        .is_some_and(|tags| tags.iter().any(|t| t == tag))
+                        || session_tags_contain(session, summary, tag)
+                })
+            {
+                indices.push(idx);
+            }
+        }
+        let sort_mode = self.preferences.sidebar_sort_mode;
+        let need_title = matches!(sort_mode, desktop_state::SidebarSortMode::Title);
+        let mut keyed: Vec<(usize, bool, i64, i64, Option<String>)> = indices
+            .into_iter()
+            .map(|idx| {
+                let entry = &self.conversations[idx];
+                let (pinned, updated_at, created_at) = if entry.id == self.session.id {
+                    (
+                        self.session.pinned,
+                        self.session.updated_at,
+                        self.session.created_at,
+                    )
+                } else if let Some(s) = self.session_history.get(&entry.id) {
+                    (s.pinned, s.updated_at, s.created_at)
+                } else if let Some(sum) = self.session_summaries.get(&entry.id) {
+                    (sum.pinned, sum.updated_at, sum.created_at)
+                } else {
+                    (false, 0, 0)
+                };
+                let title_key = need_title.then(|| entry.title.to_lowercase());
+                (idx, pinned, updated_at, created_at, title_key)
+            })
+            .collect();
+        keyed.sort_by(|a, b| {
+            b.1.cmp(&a.1)
+                .then_with(|| match sort_mode {
+                    desktop_state::SidebarSortMode::Recent => b.2.cmp(&a.2),
+                    desktop_state::SidebarSortMode::Created => b.3.cmp(&a.3),
+                    desktop_state::SidebarSortMode::Title => a.4.cmp(&b.4),
+                })
+                .then_with(|| a.0.cmp(&b.0))
+        });
+        let indices: Vec<usize> = keyed.into_iter().map(|k| k.0).collect();
+        let arc_indices = std::sync::Arc::new(indices);
+        *self.caches.sidebar_list_cache.borrow_mut() =
+            Some((sidebar_sig, archived, std::sync::Arc::clone(&arc_indices)));
+        (archived, arc_indices)
+    }
+}
+
+pub(super) fn source_filter_matches(
+    filter: cnx_protocol::SidebarSourceFilter,
+    initiator: cnx_protocol::SessionInitiator,
+    is_draft_only: bool,
+) -> bool {
+    match filter {
+        cnx_protocol::SidebarSourceFilter::All => true,
+        cnx_protocol::SidebarSourceFilter::UserOnly => {
+            initiator == cnx_protocol::SessionInitiator::User
+        }
+        cnx_protocol::SidebarSourceFilter::AgentAndAuto => matches!(
+            initiator,
+            cnx_protocol::SessionInitiator::Automation
+                | cnx_protocol::SessionInitiator::AgentDelegated
+        ),
+        cnx_protocol::SidebarSourceFilter::DraftsOnly => is_draft_only,
+    }
+}
+
+pub(super) fn is_active_draft_fold_entry(
+    messages_empty: bool,
+    has_draft: bool,
+    running: bool,
+    pinned: bool,
+) -> bool {
+    messages_empty && has_draft && !running && !pinned
+}
+
+pub(super) fn sidebar_source_badge(
+    initiator: cnx_protocol::SessionInitiator,
+    is_zh: bool,
+) -> Option<&'static str> {
+    match initiator {
+        cnx_protocol::SessionInitiator::User => None,
+        cnx_protocol::SessionInitiator::Automation => Some(if is_zh { "自动" } else { "Auto" }),
+        cnx_protocol::SessionInitiator::AgentDelegated => {
+            Some(if is_zh { "代办" } else { "Agent" })
+        }
+        cnx_protocol::SessionInitiator::Imported => Some(if is_zh { "导入" } else { "Import" }),
+    }
+}
+
+pub(super) fn sidebar_initiator_tooltip_line(
+    initiator: cnx_protocol::SessionInitiator,
+    label: Option<&str>,
+    is_zh: bool,
+) -> String {
+    let label = label.map(str::trim).filter(|label| !label.is_empty());
+    match (initiator, is_zh) {
+        (cnx_protocol::SessionInitiator::User, true) => "创建方式：用户手动发起".into(),
+        (cnx_protocol::SessionInitiator::User, false) => "Created by: User".into(),
+        (cnx_protocol::SessionInitiator::Automation, true) => label
+            .map(|label| format!("创建方式：定时自动化（{label}）"))
+            .unwrap_or_else(|| "创建方式：定时自动化".into()),
+        (cnx_protocol::SessionInitiator::Automation, false) => label
+            .map(|label| format!("Created by: Scheduled automation ({label})"))
+            .unwrap_or_else(|| "Created by: Scheduled automation".into()),
+        (cnx_protocol::SessionInitiator::AgentDelegated, true) => label
+            .map(|label| format!("创建方式：Agent 代办（{label}）"))
+            .unwrap_or_else(|| "创建方式：Agent 代办".into()),
+        (cnx_protocol::SessionInitiator::AgentDelegated, false) => label
+            .map(|label| format!("Created by: Agent delegation ({label})"))
+            .unwrap_or_else(|| "Created by: Agent delegation".into()),
+        (cnx_protocol::SessionInitiator::Imported, true) => "创建方式：外部导入".into(),
+        (cnx_protocol::SessionInitiator::Imported, false) => "Created by: External import".into(),
+    }
+}
+
+impl PiDesktopApp {
     pub(crate) fn open_zero_git_scratchpad_action(
         &mut self,
         window: &mut Window,
@@ -65,7 +348,11 @@ pub(super) fn external_thread_matches_sidebar_filters(
     status_filter: SidebarStatusFilter,
     task_filter: TaskFilter,
     tag_filter: Option<&str>,
+    source_filter: cnx_protocol::SidebarSourceFilter,
 ) -> bool {
+    if !source_filter_matches(source_filter, thread.initiator, thread.is_draft_only) {
+        return false;
+    }
     if let Some(tag) = tag_filter.map(str::trim).filter(|t| !t.is_empty()) {
         if !thread
             .tags
@@ -130,12 +417,40 @@ pub(super) fn sort_external_project_threads(
 pub(super) fn summarize_active_sidebar_filters(
     status_filter: SidebarStatusFilter,
     task_filter: TaskFilter,
+    source_filter: cnx_protocol::SidebarSourceFilter,
     tag_filter: Option<&str>,
     show_archived: bool,
     archived_count: usize,
     is_zh: bool,
 ) -> Option<String> {
     let mut parts: Vec<String> = Vec::new();
+    match source_filter {
+        cnx_protocol::SidebarSourceFilter::All => {}
+        cnx_protocol::SidebarSourceFilter::UserOnly => parts.push(
+            if is_zh {
+                "仅用户发起"
+            } else {
+                "Only user"
+            }
+            .into(),
+        ),
+        cnx_protocol::SidebarSourceFilter::AgentAndAuto => parts.push(
+            if is_zh {
+                "Agent 代办与自动"
+            } else {
+                "Agent & auto"
+            }
+            .into(),
+        ),
+        cnx_protocol::SidebarSourceFilter::DraftsOnly => parts.push(
+            if is_zh {
+                "未发送草稿"
+            } else {
+                "Unsent drafts"
+            }
+            .into(),
+        ),
+    }
     match status_filter {
         SidebarStatusFilter::All => {}
         SidebarStatusFilter::Running => parts.push(if is_zh { "运行中" } else { "Running" }.into()),
@@ -198,6 +513,72 @@ pub(super) fn disambiguated_project_label(
 }
 
 impl PiDesktopApp {
+    pub(crate) fn sidebar_effective_initiator(
+        &self,
+        session_id: &str,
+        initiator: cnx_protocol::SessionInitiator,
+        label: Option<&str>,
+        source: cnx_runtime::SessionSource,
+        title: &str,
+    ) -> (cnx_protocol::SessionInitiator, Option<String>) {
+        let (resolved, resolved_label) =
+            cnx_protocol::effective_session_initiator(initiator, label, source, title);
+        if resolved == cnx_protocol::SessionInitiator::User {
+            if let Some(item) = self
+                .auto_state
+                .automation_inbox
+                .iter()
+                .find(|item| item.session_id == session_id)
+            {
+                return (
+                    cnx_protocol::SessionInitiator::Automation,
+                    Some(item.automation_name.clone()),
+                );
+            }
+        }
+        (resolved, resolved_label)
+    }
+
+    pub(crate) fn sidebar_session_source_meta(
+        &self,
+        session_id: &str,
+    ) -> (cnx_protocol::SessionInitiator, Option<String>, bool) {
+        let has_draft = self.session_has_unsent_draft_payload(session_id);
+        if session_id == self.session.id {
+            let s = &self.session;
+            let (initiator, label) = self.sidebar_effective_initiator(
+                session_id,
+                s.initiator,
+                s.initiator_label.as_deref(),
+                s.source,
+                &s.title,
+            );
+            return (initiator, label, s.messages.is_empty() && has_draft);
+        }
+        if let Some(s) = self.session_history.get(session_id) {
+            let (initiator, label) = self.sidebar_effective_initiator(
+                session_id,
+                s.initiator,
+                s.initiator_label.as_deref(),
+                s.source,
+                &s.title,
+            );
+            return (initiator, label, s.messages.is_empty() && has_draft);
+        }
+        if let Some(sum) = self.session_summaries.get(session_id) {
+            let (initiator, label) = self.sidebar_effective_initiator(
+                session_id,
+                sum.initiator,
+                sum.initiator_label.as_deref(),
+                sum.source,
+                &sum.title,
+            );
+            let has_draft = has_draft || sum.has_draft;
+            return (initiator, label, sum.message_count == 0 && has_draft);
+        }
+        (cnx_protocol::SessionInitiator::User, None, false)
+    }
+
     pub(super) fn session_matches_pending_filter(&self, session_id: &str) -> bool {
         self.session_needs_approval(session_id)
             || self
@@ -227,6 +608,7 @@ impl PiDesktopApp {
     ) -> impl IntoElement {
         let has_non_default_filter = self.sidebar.task_filter != TaskFilter::All
             || self.sidebar.sidebar_status_filter != SidebarStatusFilter::All
+            || self.sidebar.sidebar_source_filter != cnx_protocol::SidebarSourceFilter::All
             || self.sidebar.sidebar_tag_filter.is_some();
         let filter_btn_active = has_non_default_filter
             || self.sidebar.sidebar_batch_mode
@@ -252,6 +634,7 @@ impl PiDesktopApp {
             let app = cx.entity().downgrade();
             let active_task_filter = self.sidebar.task_filter;
             let active_status_filter = self.sidebar.sidebar_status_filter;
+            let active_source_filter = self.sidebar.sidebar_source_filter;
             let active_tag = self.sidebar.sidebar_tag_filter.clone();
             let active_sort = self.preferences.sidebar_sort_mode;
             let show_archived = self.sidebar.show_archived_sessions;
@@ -259,6 +642,10 @@ impl PiDesktopApp {
             let is_zh = self.language == Language::Chinese;
 
             let all_label = self.tr("全部对话", "All threads");
+            let source_all_label = self.tr("全部来源", "All sources");
+            let user_only_label = self.tr("仅用户发起", "Only user");
+            let agent_auto_label = self.tr("Agent 代办与自动", "Agent & auto");
+            let drafts_label = self.tr("未发送草稿", "Unsent drafts");
             let running_label = self.tr("运行中", "Running");
             let approval_label = self.tr("待审批", "Awaiting approval");
             let pending_label = self.tr(
@@ -286,12 +673,39 @@ impl PiDesktopApp {
                             let _ = app_reset.update(cx, |this, cx| {
                                 this.sidebar.task_filter = TaskFilter::All;
                                 this.sidebar.sidebar_status_filter = SidebarStatusFilter::All;
+                                this.sidebar.sidebar_source_filter =
+                                    cnx_protocol::SidebarSourceFilter::All;
                                 this.sidebar.sidebar_tag_filter = None;
                                 this.notify_sidebar(cx);
                             });
                         }),
                 );
 
+                let source_entries = [
+                    (cnx_protocol::SidebarSourceFilter::All, source_all_label),
+                    (cnx_protocol::SidebarSourceFilter::UserOnly, user_only_label),
+                    (
+                        cnx_protocol::SidebarSourceFilter::AgentAndAuto,
+                        agent_auto_label,
+                    ),
+                    (cnx_protocol::SidebarSourceFilter::DraftsOnly, drafts_label),
+                ];
+                menu = menu.separator();
+                for (sf, label) in source_entries {
+                    let app_sf = app.clone();
+                    menu = menu.item(
+                        PopupMenuItem::new(label)
+                            .checked(active_source_filter == sf)
+                            .on_click(move |_, _, cx| {
+                                let _ = app_sf.update(cx, |this, cx| {
+                                    this.sidebar.sidebar_source_filter = sf;
+                                    this.notify_sidebar(cx);
+                                });
+                            }),
+                    );
+                }
+
+                menu = menu.separator();
                 let status_entries = [
                     (SidebarStatusFilter::Running, running_label),
                     (SidebarStatusFilter::NeedsApproval, approval_label),
@@ -435,6 +849,7 @@ impl PiDesktopApp {
         let is_zh = self.language == Language::Chinese;
         let sort_mode = self.preferences.sidebar_sort_mode;
         let status_filter = self.sidebar.sidebar_status_filter;
+        let source_filter = self.sidebar.sidebar_source_filter;
         let task_filter = self.sidebar.task_filter;
         let show_archived = self.sidebar.show_archived_sessions;
         let tag_filter = self.sidebar.sidebar_tag_filter.as_deref();
@@ -457,6 +872,21 @@ impl PiDesktopApp {
                 unpinned_active.push(entry);
             }
         }
+        let mut active_drafts: Vec<&ConversationItem> = Vec::new();
+        let fold_active_drafts = source_filter != cnx_protocol::SidebarSourceFilter::DraftsOnly
+            && query.trim().is_empty();
+        if fold_active_drafts {
+            unpinned_active.retain(|entry| {
+                let (_, _, is_draft_only) = self.sidebar_session_source_meta(&entry.id);
+                let running = self.is_session_executing(&entry.id);
+                if is_active_draft_fold_entry(true, is_draft_only, running, false) {
+                    active_drafts.push(entry);
+                    false
+                } else {
+                    true
+                }
+            });
+        }
 
         // Collect pinned threads from non-active projects (and standalone Recents when inactive)
         // so Pinned acts as a true global section.
@@ -474,6 +904,7 @@ impl PiDesktopApp {
                         status_filter,
                         task_filter,
                         tag_filter,
+                        source_filter,
                     )
                 {
                     pinned_external.push((&group.root, group.name.as_str(), thread));
@@ -490,6 +921,7 @@ impl PiDesktopApp {
                         status_filter,
                         task_filter,
                         tag_filter,
+                        source_filter,
                     )
                 {
                     pinned_external.push((&standalone_root, standalone_badge, thread));
@@ -537,6 +969,7 @@ impl PiDesktopApp {
         let filter_summary = summarize_active_sidebar_filters(
             status_filter,
             task_filter,
+            self.sidebar.sidebar_source_filter,
             self.sidebar.sidebar_tag_filter.as_deref(),
             show_archived,
             archived_count,
@@ -657,8 +1090,11 @@ impl PiDesktopApp {
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     this.sidebar.sidebar_status_filter = SidebarStatusFilter::All;
                                     this.sidebar.task_filter = TaskFilter::All;
+                                    this.sidebar.sidebar_source_filter =
+                                        cnx_protocol::SidebarSourceFilter::All;
                                     this.sidebar.sidebar_tag_filter = None;
                                     this.sidebar.show_archived_sessions = false;
+                                    this.sidebar.drafts_folder_expanded = false;
                                     this.notify_sidebar(cx);
                                 })),
                         ),
@@ -1027,6 +1463,7 @@ impl PiDesktopApp {
                                                 status_filter,
                                                 task_filter,
                                                 tag_filter,
+                                                source_filter,
                                             )
                                     })
                                     .collect()
@@ -1445,7 +1882,7 @@ impl PiDesktopApp {
                                     );
                                 }
                                 if unpinned_active.is_empty() {
-                                    if pinned_active.is_empty() {
+                                    if pinned_active.is_empty() && active_drafts.is_empty() {
                                         let empty_lbl = if !query.is_empty() || has_active_filter {
                                             self.tr("无匹配对话", "No matching threads")
                                         } else {
@@ -1550,6 +1987,11 @@ impl PiDesktopApp {
                                                         })),
                                                 )
                                             }),
+                                    );
+                                }
+                                if !active_drafts.is_empty() {
+                                    group_col = group_col.child(
+                                        self.render_sidebar_drafts_folder(&active_drafts, c, cx),
                                     );
                                 }
                             } else if !external_unpinned.is_empty() {
@@ -1677,6 +2119,7 @@ impl PiDesktopApp {
                                         status_filter,
                                         task_filter,
                                         tag_filter,
+                                        source_filter,
                                     )
                             })
                             .collect()
@@ -1770,7 +2213,9 @@ impl PiDesktopApp {
                     )
                     .when(!recents_collapsed, |sec| {
                         if active_is_standalone {
-                            if unpinned_active.is_empty() {
+                            let mut sec = if unpinned_active.is_empty()
+                                && active_drafts.is_empty()
+                            {
                                 sec.child(
                                     div()
                                         .pl(px(22.))
@@ -1782,7 +2227,7 @@ impl PiDesktopApp {
                                             "Quick chats without a project",
                                         )),
                                 )
-                            } else {
+                            } else if !unpinned_active.is_empty() {
                                 sec.child(
                                     div()
                                         .v_flex()
@@ -1794,7 +2239,15 @@ impl PiDesktopApp {
                                             )
                                         })),
                                 )
+                            } else {
+                                sec
+                            };
+                            if !active_drafts.is_empty() {
+                                sec = sec.child(
+                                    self.render_sidebar_drafts_folder(&active_drafts, c, cx),
+                                );
                             }
+                            sec
                         } else if external_standalone.is_empty() {
                             sec.child(
                                 div()
@@ -2039,6 +2492,65 @@ impl PiDesktopApp {
         root.child(scroll)
     }
 
+    fn render_sidebar_drafts_folder(
+        &self,
+        drafts: &[&ConversationItem],
+        c: &ThemeColors,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let expanded = self.sidebar.drafts_folder_expanded;
+        let is_zh = self.language == Language::Chinese;
+        let label = if is_zh {
+            format!("草稿箱 ({})", drafts.len())
+        } else {
+            format!("Drafts ({})", drafts.len())
+        };
+        let mut col = div().v_flex().pl(px(12.)).gap(px(1.)).child(
+            Button::new("sb-drafts-folder-toggle")
+                .ghost()
+                .small()
+                .h(px(26.))
+                .rounded(SIDEBAR_NAV_RADIUS)
+                .justify_start()
+                .px(px(8.))
+                .w_full()
+                .child(
+                    div()
+                        .h_flex()
+                        .items_center()
+                        .gap(px(4.))
+                        .child(
+                            Icon::new(if expanded {
+                                Glyph::ChevronDown
+                            } else {
+                                Glyph::ChevronRight
+                            })
+                            .size(px(12.))
+                            .text_color(rgba(c.foreground_subtle)),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(11.5))
+                                .text_color(rgba(c.foreground_subtle))
+                                .child(label),
+                        ),
+                )
+                .tooltip(self.tr("未发送草稿", "Unsent drafts"))
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.sidebar.drafts_folder_expanded = !this.sidebar.drafts_folder_expanded;
+                    this.notify_sidebar(cx);
+                })),
+        );
+        if expanded {
+            col = col.children(
+                drafts
+                    .iter()
+                    .map(|entry| self.render_sidebar_conversation_row(&entry.id, false, c, cx)),
+            );
+        }
+        col
+    }
+
     fn render_external_project_thread_row(
         &self,
         project_root: &std::path::Path,
@@ -2052,6 +2564,17 @@ impl PiDesktopApp {
         let tid = thread.id.clone();
         let pop_tid = thread.id.clone();
         let pop_lbl = self.tr("独立窗口监控", "Pop out live window");
+        let is_zh_row = self.language == Language::Chinese;
+        let created_badge = sidebar_source_badge(thread.initiator, is_zh_row);
+        let created_tooltip = format!(
+            "{}\n{}",
+            thread.title,
+            sidebar_initiator_tooltip_line(
+                thread.initiator,
+                thread.initiator_label.as_deref(),
+                is_zh_row
+            )
+        );
         let id_prefix = if in_pinned_section {
             "pin-ext-thread"
         } else {
@@ -2127,6 +2650,17 @@ impl PiDesktopApp {
                                         .child("WT"),
                                 )
                             })
+                            .when_some(created_badge, |row, badge| {
+                                row.child(
+                                    div()
+                                        .px(px(4.))
+                                        .rounded(px(4.))
+                                        .bg(rgba(c.card_user_bg))
+                                        .text_size(px(10.))
+                                        .text_color(rgba(c.foreground_subtle))
+                                        .child(badge.to_string()),
+                                )
+                            })
                             .when_some(project_badge, |row, badge| {
                                 row.child(
                                     div()
@@ -2141,6 +2675,7 @@ impl PiDesktopApp {
                                 )
                             }),
                     )
+                    .tooltip(created_tooltip)
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.open_project_thread(r.clone(), Some(tid.clone()), false, false, cx);
                     })),
@@ -2304,6 +2839,13 @@ impl PiDesktopApp {
                 .drafts
                 .get(&entry.id)
                 .is_some_and(|d| !d.trim().is_empty());
+        let (row_initiator, row_initiator_label, _) = self.sidebar_session_source_meta(&entry.id);
+        let row_source_badge = sidebar_source_badge(row_initiator, is_zh);
+        let created_tooltip = format!(
+            "{}\n{}",
+            entry.title,
+            sidebar_initiator_tooltip_line(row_initiator, row_initiator_label.as_deref(), is_zh)
+        );
         if is_renaming {
             return div()
                 .w_full()
@@ -2451,6 +2993,17 @@ impl PiDesktopApp {
                                                 display_title
                                             })
                                     })
+                                    .when_some(row_source_badge, |row, badge| {
+                                        row.child(
+                                            div()
+                                                .px(px(4.))
+                                                .rounded(px(4.))
+                                                .bg(rgba(c.card_user_bg))
+                                                .text_size(px(10.))
+                                                .text_color(rgba(c.foreground_subtle))
+                                                .child(badge.to_string()),
+                                        )
+                                    })
                                     .when(row_has_draft, |row| {
                                         row.child(
                                             div()
@@ -2486,6 +3039,7 @@ impl PiDesktopApp {
                                     }),
                             )
                             .accessibility_label(entry.title.clone())
+                            .tooltip(created_tooltip)
                             .on_click(cx.listener(move |this, _, window, cx| {
                                 this.activate_conversation(&id, window, cx)
                             })),
@@ -2716,6 +3270,9 @@ mod tests {
             has_goal: false,
             unread: false,
             tags: Vec::new(),
+            initiator: cnx_protocol::SessionInitiator::User,
+            initiator_label: None,
+            is_draft_only: false,
         }
     }
 
@@ -2730,7 +3287,8 @@ mod tests {
             false,
             SidebarStatusFilter::All,
             TaskFilter::All,
-            None
+            None,
+            cnx_protocol::SidebarSourceFilter::All
         ));
         assert!(external_thread_matches_sidebar_filters(
             &active_run,
@@ -2738,7 +3296,8 @@ mod tests {
             false,
             SidebarStatusFilter::Running,
             TaskFilter::All,
-            None
+            None,
+            cnx_protocol::SidebarSourceFilter::All
         ));
         assert!(!external_thread_matches_sidebar_filters(
             &active_run,
@@ -2746,7 +3305,8 @@ mod tests {
             false,
             SidebarStatusFilter::Pinned,
             TaskFilter::All,
-            None
+            None,
+            cnx_protocol::SidebarSourceFilter::All
         ));
         let mut changed = sample_thread("t3", "Changed", 1, 1, false, false, false);
         changed.has_changes = true;
@@ -2760,7 +3320,8 @@ mod tests {
             false,
             SidebarStatusFilter::All,
             TaskFilter::WithChanges,
-            None
+            None,
+            cnx_protocol::SidebarSourceFilter::All
         ));
         assert!(external_thread_matches_sidebar_filters(
             &changed,
@@ -2768,7 +3329,8 @@ mod tests {
             false,
             SidebarStatusFilter::All,
             TaskFilter::WithGoal,
-            Some("release")
+            Some("release"),
+            cnx_protocol::SidebarSourceFilter::All
         ));
         assert!(external_thread_matches_sidebar_filters(
             &changed,
@@ -2776,7 +3338,8 @@ mod tests {
             false,
             SidebarStatusFilter::Unread,
             TaskFilter::WithErrors,
-            None
+            None,
+            cnx_protocol::SidebarSourceFilter::All
         ));
         assert!(!external_thread_matches_sidebar_filters(
             &active_run,
@@ -2784,7 +3347,8 @@ mod tests {
             false,
             SidebarStatusFilter::All,
             TaskFilter::WithChanges,
-            None
+            None,
+            cnx_protocol::SidebarSourceFilter::All
         ));
         assert!(!external_thread_matches_sidebar_filters(
             &active_run,
@@ -2792,7 +3356,8 @@ mod tests {
             false,
             SidebarStatusFilter::All,
             TaskFilter::All,
-            Some("release")
+            Some("release"),
+            cnx_protocol::SidebarSourceFilter::All
         ));
 
         assert!(!external_thread_matches_sidebar_filters(
@@ -2801,7 +3366,8 @@ mod tests {
             false,
             SidebarStatusFilter::All,
             TaskFilter::All,
-            None
+            None,
+            cnx_protocol::SidebarSourceFilter::All
         ));
         assert!(external_thread_matches_sidebar_filters(
             &archived_pin,
@@ -2809,7 +3375,8 @@ mod tests {
             true,
             SidebarStatusFilter::Pinned,
             TaskFilter::All,
-            None
+            None,
+            cnx_protocol::SidebarSourceFilter::All
         ));
     }
 
@@ -2845,6 +3412,7 @@ mod tests {
             summarize_active_sidebar_filters(
                 SidebarStatusFilter::All,
                 TaskFilter::All,
+                cnx_protocol::SidebarSourceFilter::All,
                 None,
                 false,
                 4,
@@ -2856,6 +3424,7 @@ mod tests {
             summarize_active_sidebar_filters(
                 SidebarStatusFilter::NeedsApproval,
                 TaskFilter::WithChanges,
+                cnx_protocol::SidebarSourceFilter::All,
                 Some("ui"),
                 true,
                 3,
@@ -2863,6 +3432,115 @@ mod tests {
             )
             .as_deref(),
             Some("待审批 · 有变更 · #ui · 含已归档(3)")
+        );
+    }
+
+    #[test]
+    fn source_filters_distinguish_user_agent_auto_and_drafts() {
+        use super::{is_active_draft_fold_entry, source_filter_matches};
+        use cnx_protocol::{SessionInitiator, SidebarSourceFilter};
+        assert!(source_filter_matches(
+            SidebarSourceFilter::All,
+            SessionInitiator::Imported,
+            false
+        ));
+        assert!(source_filter_matches(
+            SidebarSourceFilter::UserOnly,
+            SessionInitiator::User,
+            false
+        ));
+        assert!(!source_filter_matches(
+            SidebarSourceFilter::UserOnly,
+            SessionInitiator::Automation,
+            false
+        ));
+        for initiator in [
+            SessionInitiator::Automation,
+            SessionInitiator::AgentDelegated,
+        ] {
+            assert!(source_filter_matches(
+                SidebarSourceFilter::AgentAndAuto,
+                initiator,
+                false
+            ));
+        }
+        assert!(!source_filter_matches(
+            SidebarSourceFilter::AgentAndAuto,
+            SessionInitiator::User,
+            true
+        ));
+        assert!(source_filter_matches(
+            SidebarSourceFilter::DraftsOnly,
+            SessionInitiator::User,
+            true
+        ));
+        assert!(!source_filter_matches(
+            SidebarSourceFilter::DraftsOnly,
+            SessionInitiator::User,
+            false
+        ));
+        assert!(is_active_draft_fold_entry(true, true, false, false));
+        assert!(!is_active_draft_fold_entry(false, true, false, false));
+        assert!(!is_active_draft_fold_entry(true, false, false, false));
+        assert!(!is_active_draft_fold_entry(true, true, true, false));
+        assert!(!is_active_draft_fold_entry(true, true, false, true));
+        assert_eq!(
+            super::sidebar_source_badge(SessionInitiator::Automation, true),
+            Some("自动")
+        );
+        assert_eq!(
+            super::sidebar_source_badge(SessionInitiator::AgentDelegated, false),
+            Some("Agent")
+        );
+        assert_eq!(
+            super::sidebar_source_badge(SessionInitiator::Imported, true),
+            Some("导入")
+        );
+        assert_eq!(
+            super::sidebar_initiator_tooltip_line(
+                SessionInitiator::Automation,
+                Some("Nightly"),
+                true
+            ),
+            "创建方式：定时自动化（Nightly）"
+        );
+        assert_eq!(
+            super::sidebar_initiator_tooltip_line(
+                SessionInitiator::AgentDelegated,
+                Some("CLI"),
+                false
+            ),
+            "Created by: Agent delegation (CLI)"
+        );
+    }
+
+    #[test]
+    fn filter_summary_includes_source_filter_label() {
+        assert_eq!(
+            summarize_active_sidebar_filters(
+                SidebarStatusFilter::All,
+                TaskFilter::All,
+                cnx_protocol::SidebarSourceFilter::AgentAndAuto,
+                None,
+                false,
+                0,
+                true
+            )
+            .as_deref(),
+            Some("Agent 代办与自动")
+        );
+        assert_eq!(
+            summarize_active_sidebar_filters(
+                SidebarStatusFilter::All,
+                TaskFilter::All,
+                cnx_protocol::SidebarSourceFilter::DraftsOnly,
+                None,
+                false,
+                0,
+                false
+            )
+            .as_deref(),
+            Some("Unsent drafts")
         );
     }
 
