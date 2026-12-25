@@ -1753,6 +1753,8 @@ mod tests {
                 ("cat", "set -euo pipefail; cat items.txt"),
                 ("grep", "set -euo pipefail; grep -n 'pear' items.txt"),
                 ("ls", "set -euo pipefail; ls items.txt"),
+                ("builtin_pipe", "set -o pipefail; true | true"),
+                ("external_pipe", "set -euo pipefail; cat items.txt | cat"),
                 (
                     "pipeline",
                     "set -euo pipefail; cat items.txt | grep -n 'pear' && ls items.txt",
