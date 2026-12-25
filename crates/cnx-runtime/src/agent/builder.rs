@@ -294,6 +294,14 @@ impl AgentBuilder {
         agent.rollout_token_budget = self.policy_options.rollout_token_budget;
         agent.hook_policy = self.policy_options.hook_policy;
         agent.audit_log_path = self.policy_options.audit_log_path;
+        if !self.policy_options.audit_session_id.trim().is_empty() {
+            agent
+                .tools
+                .register(Arc::new(crate::tools::desktop::DesktopTool::for_session(
+                    agent.workspace_dir.clone(),
+                    self.policy_options.audit_session_id.clone(),
+                )));
+        }
         agent.audit_session_id = self.policy_options.audit_session_id;
         if !self.policy_options.approval_rules.is_empty() {
             agent.set_approval_rules(self.policy_options.approval_rules);
@@ -385,5 +393,19 @@ mod tests {
         assert_eq!(agent.personality, AgentPersonality::Concise);
         assert_eq!(agent.custom_personality_note.as_deref(), Some("brief"));
         assert_eq!(agent.extra_middlewares.len(), 1);
+    }
+
+    #[test]
+    fn builder_binds_desktop_tool_state_to_audit_session_id() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let opts = AgentPolicyOptions {
+            audit_session_id: "sess-isolated-desktop-check".into(),
+            ..Default::default()
+        };
+        let agent = AgentBuilder::new(dir.path(), ModelConfig::default())
+            .with_policy_options(opts)
+            .build();
+        assert_eq!(agent.audit_session_id, "sess-isolated-desktop-check");
+        assert!(agent.tools.get("desktop").is_some());
     }
 }

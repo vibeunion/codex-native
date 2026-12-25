@@ -121,7 +121,11 @@ const WM_MBUTTONDOWN: u32 = 0x0207;
 const WM_MBUTTONUP: u32 = 0x0208;
 const WM_MOUSEWHEEL: u32 = 0x020A;
 const WM_MOUSEHWHEEL: u32 = 0x020E;
+const WM_KEYDOWN: u32 = 0x0100;
+const WM_KEYUP: u32 = 0x0101;
 const WM_CHAR: u32 = 0x0102;
+const WM_SYSKEYDOWN: u32 = 0x0104;
+const WM_SYSKEYUP: u32 = 0x0105;
 const MK_LBUTTON: usize = 0x0001;
 const MK_RBUTTON: usize = 0x0002;
 const MK_MBUTTON: usize = 0x0010;
@@ -494,20 +498,29 @@ struct WindowCollectState {
     items: Vec<(isize, WindowInfo)>,
 }
 
-unsafe extern "system" fn collect_window_proc(hwnd: isize, lparam: isize) -> i32 {
-    if IsWindowVisible(hwnd) == 0 {
-        return 1;
+unsafe fn read_hwnd_title(hwnd: isize) -> Option<String> {
+    if hwnd == 0 {
+        return None;
     }
     let title_len = GetWindowTextLengthW(hwnd);
     if title_len <= 0 {
-        return 1;
+        return None;
     }
     let mut title_buf = vec![0u16; (title_len as usize) + 1];
     let read_len = GetWindowTextW(hwnd, title_buf.as_mut_ptr(), title_buf.len() as i32);
     if read_len <= 0 {
+        return None;
+    }
+    Some(String::from_utf16_lossy(&title_buf[..read_len as usize]))
+}
+
+unsafe extern "system" fn collect_window_proc(hwnd: isize, lparam: isize) -> i32 {
+    if IsWindowVisible(hwnd) == 0 {
         return 1;
     }
-    let title = String::from_utf16_lossy(&title_buf[..read_len as usize]);
+    let Some(title) = read_hwnd_title(hwnd) else {
+        return 1;
+    };
 
     let mut rect = RECT::default();
     let _ = GetWindowRect(hwnd, &mut rect);
@@ -670,24 +683,67 @@ impl DesktopBackend for WindowsDesktopBackend {
                 .get_root_element()
                 .context("Failed to acquire UIAutomation root element")?;
 
+            let (fg_pid, fg_title) = if target_app.is_none() {
+                let fg_hwnd = unsafe { GetForegroundWindow() };
+                let mut pid = 0u32;
+                if fg_hwnd != 0 {
+                    unsafe { GetWindowThreadProcessId(fg_hwnd, &mut pid) };
+                }
+                let title = unsafe { read_hwnd_title(fg_hwnd) }.unwrap_or_default();
+                (pid, title)
+            } else {
+                (0, String::new())
+            };
+
             let mut target_window: Option<UIElement> = None;
+            let mut fg_pid_fallback: Option<UIElement> = None;
+            let mut non_shell_fallback: Option<UIElement> = None;
+            let mut any_named_fallback: Option<UIElement> = None;
             let mut child = walker.get_first_child(&root).ok();
             while let Some(el) = child {
+                let next = walker.get_next_sibling(&el).ok();
                 let name = el.get_name().unwrap_or_default();
                 let pid = el.get_process_id().unwrap_or(0);
                 let proc_name = unsafe { process_name_for_pid(pid) }.unwrap_or_default();
-                let matched = match &target_app {
-                    Some(needle) => {
-                        name.to_ascii_lowercase().contains(needle)
-                            || proc_name.to_ascii_lowercase().contains(needle)
+                match &target_app {
+                    Some(needle)
+                        if name.to_ascii_lowercase().contains(needle)
+                            || proc_name.to_ascii_lowercase().contains(needle) =>
+                    {
+                        target_window = Some(el);
+                        break;
                     }
-                    None => !name.trim().is_empty(),
-                };
-                if matched {
-                    target_window = Some(el);
-                    break;
+                    Some(_) => {}
+                    None => {
+                        if fg_pid > 0 && pid == fg_pid {
+                            if !fg_title.is_empty() && name == fg_title {
+                                target_window = Some(el);
+                                break;
+                            }
+                            if fg_pid_fallback.is_none() || !name.trim().is_empty() {
+                                fg_pid_fallback = Some(el);
+                                child = next;
+                                continue;
+                            }
+                        }
+                        if !name.trim().is_empty() {
+                            let is_shell_bar = proc_name.eq_ignore_ascii_case("explorer")
+                                && (name.eq_ignore_ascii_case("taskbar")
+                                    || name.contains("任务栏"));
+                            if !is_shell_bar && non_shell_fallback.is_none() {
+                                non_shell_fallback = Some(el);
+                            } else if any_named_fallback.is_none() {
+                                any_named_fallback = Some(el);
+                            }
+                        }
+                    }
                 }
-                child = walker.get_next_sibling(&el).ok();
+                child = next;
+            }
+            if target_window.is_none() && target_app.is_none() {
+                target_window = fg_pid_fallback
+                    .or(non_shell_fallback)
+                    .or(any_named_fallback);
             }
 
             let Some(window_el) = target_window else {
@@ -902,9 +958,18 @@ impl DesktopBackend for WindowsDesktopBackend {
     }
 
     async fn hotkey(&self, keys: &[String]) -> Result<String> {
+        self.hotkey_with_options(keys, None, false).await
+    }
+
+    async fn hotkey_with_options(
+        &self,
+        keys: &[String],
+        app: Option<&str>,
+        background: bool,
+    ) -> Result<String> {
         let keys = keys.to_vec();
+        let app_opt = app.map(str::to_string);
         tokio::task::spawn_blocking(move || -> Result<String> {
-            ensure_uipi_allows_foreground_input()?;
             let mut vks = Vec::with_capacity(keys.len());
             for key in &keys {
                 let vk = windows_vk(key)
@@ -914,6 +979,28 @@ impl DesktopBackend for WindowsDesktopBackend {
             if vks.is_empty() {
                 bail!("hotkey requires at least one key");
             }
+            if background {
+                let (hwnd, app_name) = resolve_background_hwnd(app_opt.as_deref(), None)?;
+                let has_alt = vks.contains(&0x12) && !vks.contains(&0x11);
+                let down_msg = if has_alt { WM_SYSKEYDOWN } else { WM_KEYDOWN };
+                let up_msg = if has_alt { WM_SYSKEYUP } else { WM_KEYUP };
+                let down_lparam: isize = if has_alt { (1 << 29) | 1 } else { 1 };
+                let up_lparam: isize = ((1usize << 30) | (1usize << 31) | 1) as isize;
+                unsafe {
+                    for &vk in &vks {
+                        let _ = PostMessageW(hwnd, down_msg, vk as usize, down_lparam);
+                    }
+                    for &vk in vks.iter().rev() {
+                        let _ = PostMessageW(hwnd, up_msg, vk as usize, up_lparam);
+                    }
+                }
+                return Ok(format!(
+                    "Background-sent hotkey {} to '{}' via PostMessageW without stealing focus",
+                    keys.join("+"),
+                    app_name
+                ));
+            }
+            ensure_uipi_allows_foreground_input()?;
             let mut inputs = Vec::with_capacity(vks.len() * 2);
             for &vk in &vks {
                 inputs.push(vk_input(vk, 0));

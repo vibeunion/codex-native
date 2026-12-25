@@ -39,10 +39,12 @@ impl BrowserPlatform for FallbackBrowserPlatform {
     }
 
     fn default_profile_dir(&self) -> PathBuf {
+        let slug = cnx_protocol::AppIdentity::compiled_slug();
         std::env::var_os("XDG_DATA_HOME")
             .map(PathBuf::from)
             .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".local/share")))
             .unwrap_or_else(std::env::temp_dir)
-            .join("codex-native/browser-profile")
+            .join(slug)
+            .join("browser-profile")
     }
 }
