@@ -51,6 +51,7 @@ pub(crate) mod specialized_tool_cards;
 mod splitters;
 mod thread_outline;
 mod toast_overlay;
+pub(crate) mod transcript_ux;
 mod views;
 mod vim_slash;
 pub(crate) mod work_group;
@@ -536,11 +537,13 @@ fn transcript_content_width(content_width: Pixels) -> Pixels {
 
 /// Space above a visible transcript row. A user bubble opens a turn with 56px,
 /// and a later turn also keeps the previous turn's 20px bottom padding.
-/// Consecutive reasoning and tool rows use the work-group 16px gap.
+/// Consecutive reasoning and tool rows tighten to 6px for dense work-stream scanning.
 fn transcript_row_top(index: usize, user: bool, continues_work: bool) -> Pixels {
     if user {
         px(if index == 0 { 56. } else { 76. })
-    } else if index == 0 || continues_work {
+    } else if continues_work {
+        px(6.)
+    } else if index == 0 {
         px(16.)
     } else {
         px(20.)
@@ -2687,9 +2690,9 @@ mod tests {
 
     #[test]
     fn reasoning_duration_digest_and_live_preview_format_cleanly() {
-        assert_eq!(format_reasoning_duration(None, true), "持续了几秒");
+        assert_eq!(format_reasoning_duration(None, true), "");
         assert_eq!(format_reasoning_duration(Some(420), true), "<1 秒");
-        assert_eq!(format_reasoning_duration(Some(3240), true), "3.2 秒");
+        assert_eq!(format_reasoning_duration(Some(3240), true), "3 秒");
         assert_eq!(format_reasoning_duration(Some(14_600), false), "15s");
         assert_eq!(format_reasoning_duration(Some(75_000), true), "1 分 15 秒");
 
@@ -2750,7 +2753,7 @@ mod tests {
         assert_eq!(transcript_row_top(1, true, false), px(76.));
         assert_eq!(transcript_row_top(0, false, false), px(16.));
         assert_eq!(transcript_row_top(2, false, false), px(20.));
-        assert_eq!(transcript_row_top(2, false, true), px(16.));
+        assert_eq!(transcript_row_top(2, false, true), px(6.));
         assert_eq!(transcript_row_top(1, true, true), px(76.));
         assert_eq!(transcript_turn_padding(px(447.)), px(16.));
         assert_eq!(transcript_turn_padding(px(448.)), px(24.));

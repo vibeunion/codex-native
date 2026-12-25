@@ -282,7 +282,12 @@ impl PiDesktopApp {
         };
         let has_diff_lines = !diff_lines.is_empty();
 
-        let title = self.tr("需要执行审批", "Approval required");
+        let outbound_preview = cnx_runtime::extract_outbound_submission_preview(&pending.call);
+        let title = if outbound_preview.is_some() {
+            self.tr("外发提交预览与确认", "Confirm External Submission")
+        } else {
+            self.tr("需要执行审批", "Approval required")
+        };
         let risk = cnx_runtime::assess_tool_approval_risk(&pending.call, &pending.approval_key);
         let is_zh = self.language == Language::Chinese;
         let risk_badge_label = if is_zh {
@@ -320,8 +325,15 @@ impl PiDesktopApp {
                     .map(str::to_string)
             })
             .flatten();
-        let allow_once_label = self.tr("允许一次 ↵", "Allow once ↵");
-        let allow_session_label: String = if let Some(ref app) = desktop_target_app {
+        let allow_once_label = if outbound_preview.is_some() {
+            self.tr("确认提交 ↵", "Confirm submit ↵")
+        } else {
+            self.tr("允许一次 ↵", "Allow once ↵")
+        };
+        let allow_session_label: String = if outbound_preview.is_some() {
+            self.tr("本会话允许同类外发", "Allow similar outbound in session")
+                .to_string()
+        } else if let Some(ref app) = desktop_target_app {
             if is_zh {
                 format!("本会话允许 {app}")
             } else {
@@ -426,11 +438,253 @@ impl PiDesktopApp {
                                 .text_color(risk_fg)
                                 .child(risk_summary),
                         )
+                        .when_some(outbound_preview, |card, outbound| {
+                            let kind_badge = if is_zh {
+                                outbound.kind.badge_zh()
+                            } else {
+                                outbound.kind.badge_en()
+                            };
+                            let title_bytes = outbound.title_utf8_bytes.unwrap_or(0);
+                            let title_over_limit = title_bytes > 255;
+                            let local_image_thumbs: Vec<std::path::PathBuf> = outbound
+                                .attachments
+                                .iter()
+                                .filter_map(|att| {
+                                    let p = std::path::Path::new(att);
+                                    let ext = p
+                                        .extension()
+                                        .and_then(|e| e.to_str())
+                                        .unwrap_or("")
+                                        .to_ascii_lowercase();
+                                    (matches!(ext.as_str(), "png" | "jpg" | "jpeg" | "webp" | "gif")
+                                        && p.is_file())
+                                    .then(|| p.to_path_buf())
+                                })
+                                .take(4)
+                                .collect();
+                            card.child(
+                                div()
+                                    .id("outbound-submission-preview-card")
+                                    .w_full()
+                                    .min_w_0()
+                                    .p(px(10.))
+                                    .rounded(px(8.))
+                                    .border_1()
+                                    .border_color(rgba(c.dock_border_active))
+                                    .bg(rgba(c.card_user_bg))
+                                    .v_flex()
+                                    .gap(px(6.))
+                                    .child(
+                                        div()
+                                            .w_full()
+                                            .min_w_0()
+                                            .h_flex()
+                                            .flex_wrap()
+                                            .items_center()
+                                            .gap(px(6.))
+                                            .child(
+                                                div()
+                                                    .px(px(6.))
+                                                    .py(px(1.5))
+                                                    .rounded(px(5.))
+                                                    .bg(rgb(c.card_bg))
+                                                    .text_size(px(10.5))
+                                                    .font_semibold()
+                                                    .text_color(rgb(c.link))
+                                                    .child(kind_badge),
+                                            )
+                                            .when_some(outbound.method, |row, m| {
+                                                row.child(
+                                                    div()
+                                                        .px(px(5.))
+                                                        .py(px(1.))
+                                                        .rounded(px(4.))
+                                                        .bg(rgb(c.card_bg))
+                                                        .font_family(
+                                                            cx.theme().mono_font_family.clone(),
+                                                        )
+                                                        .text_size(px(10.))
+                                                        .text_color(rgba(c.foreground_subtle))
+                                                        .child(m),
+                                                )
+                                            })
+                                            .child(
+                                                div()
+                                                    .min_w_0()
+                                                    .flex_1()
+                                                    .truncate()
+                                                    .font_family(
+                                                        cx.theme().mono_font_family.clone(),
+                                                    )
+                                                    .text_size(px(11.))
+                                                    .text_color(rgba(c.foreground_subtle))
+                                                    .child(outbound.target),
+                                            ),
+                                    )
+                                    .when_some(outbound.title, |col, t| {
+                                        col.child(
+                                            div()
+                                                .w_full()
+                                                .min_w_0()
+                                                .v_flex()
+                                                .gap(px(2.))
+                                                .child(
+                                                    div()
+                                                        .h_flex()
+                                                        .items_center()
+                                                        .gap(px(6.))
+                                                        .child(
+                                                            div()
+                                                                .text_size(px(11.))
+                                                                .font_medium()
+                                                                .text_color(rgba(
+                                                                    c.foreground_subtle,
+                                                                ))
+                                                                .child(self.tr(
+                                                                    "外发标题",
+                                                                    "Submission Title",
+                                                                )),
+                                                        )
+                                                        .child(
+                                                            div()
+                                                                .px(px(5.))
+                                                                .py(px(0.5))
+                                                                .rounded(px(4.))
+                                                                .bg(if title_over_limit {
+                                                                    rgba(c.destructive_surface)
+                                                                } else {
+                                                                    rgb(c.card_bg)
+                                                                })
+                                                                .text_size(px(10.))
+                                                                .text_color(if title_over_limit {
+                                                                    rgb(c.workflow_error)
+                                                                } else {
+                                                                    rgba(c.foreground_subtlest)
+                                                                })
+                                                                .child(if is_zh {
+                                                                    format!("{title_bytes} 字节")
+                                                                } else {
+                                                                    format!("{title_bytes} bytes")
+                                                                }),
+                                                        ),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .w_full()
+                                                        .px(px(8.))
+                                                        .py(px(5.))
+                                                        .rounded(px(6.))
+                                                        .bg(rgb(c.card_bg))
+                                                        .text_size(self.ui_text(12.5))
+                                                        .font_semibold()
+                                                        .text_color(rgb(c.text_primary))
+                                                        .child(t),
+                                                ),
+                                        )
+                                    })
+                                    .when_some(outbound.body_excerpt, |col, body_txt| {
+                                        col.child(
+                                            div()
+                                                .id("outbound-body-preview-scroll")
+                                                .w_full()
+                                                .max_h(px(110.))
+                                                .overflow_y_scroll()
+                                                .px(px(8.))
+                                                .py(px(6.))
+                                                .rounded(px(6.))
+                                                .bg(rgb(c.card_bg))
+                                                .text_size(self.ui_text(11.5))
+                                                .line_height(relative(1.45))
+                                                .text_color(rgba(c.foreground_subtle))
+                                                .child(body_txt),
+                                        )
+                                    })
+                                    .when(!outbound.attachments.is_empty(), |col| {
+                                        col.child(
+                                            div()
+                                                .w_full()
+                                                .v_flex()
+                                                .gap(px(4.))
+                                                .child(
+                                                    div()
+                                                        .h_flex()
+                                                        .flex_wrap()
+                                                        .items_center()
+                                                        .gap(px(5.))
+                                                        .child(
+                                                            div()
+                                                                .text_size(px(11.))
+                                                                .font_medium()
+                                                                .text_color(rgba(
+                                                                    c.foreground_subtle,
+                                                                ))
+                                                                .child(self.tr(
+                                                                    "附件 / 配图:",
+                                                                    "Attachments:",
+                                                                )),
+                                                        )
+                                                        .children(outbound.attachments.into_iter().map(
+                                                            |att| {
+                                                                let leaf = att
+                                                                    .rsplit(['/', '\\'])
+                                                                    .next()
+                                                                    .unwrap_or(&att)
+                                                                    .to_string();
+                                                                div()
+                                                                    .px(px(6.))
+                                                                    .py(px(1.))
+                                                                    .rounded(px(4.))
+                                                                    .bg(rgb(c.card_bg))
+                                                                    .font_family(
+                                                                        cx.theme()
+                                                                            .mono_font_family
+                                                                            .clone(),
+                                                                    )
+                                                                    .text_size(px(10.5))
+                                                                    .text_color(rgb(
+                                                                        c.text_primary,
+                                                                    ))
+                                                                    .child(leaf)
+                                                            },
+                                                        )),
+                                                )
+                                                .when(!local_image_thumbs.is_empty(), |att_col| {
+                                                    att_col.child(
+                                                        div()
+                                                            .h_flex()
+                                                            .flex_wrap()
+                                                            .gap(px(6.))
+                                                            .children(local_image_thumbs.into_iter().map(
+                                                                |img_path| {
+                                                                    div()
+                                                                        .rounded(px(6.))
+                                                                        .overflow_hidden()
+                                                                        .border_1()
+                                                                        .border_color(rgba(
+                                                                            c.card_border,
+                                                                        ))
+                                                                        .bg(rgb(c.card_bg))
+                                                                        .child(
+                                                                            gpui::img(img_path)
+                                                                                .max_w(px(120.))
+                                                                                .max_h(px(76.))
+                                                                                .object_fit(
+                                                                                    gpui::ObjectFit::Contain,
+                                                                                ),
+                                                                        )
+                                                                },
+                                                            )),
+                                                    )
+                                                }),
+                                        )
+                                    }),
+                            )
+                        })
                         .child(
                             div()
                                 .id("tool-approval-preview")
                                 .w_full()
-                                .max_h(px(150.))
+                                .max_h(px(120.))
                                 .overflow_y_scroll()
                                 .rounded(px(8.))
                                 .px(px(10.))

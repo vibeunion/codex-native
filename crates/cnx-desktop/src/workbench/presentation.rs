@@ -1404,43 +1404,7 @@ pub(super) fn reasoning_summary_edge(
 }
 
 pub(super) fn format_reasoning_duration(ms: Option<u64>, chinese: bool) -> String {
-    let Some(ms) = ms else {
-        return if chinese {
-            "持续了几秒".to_string()
-        } else {
-            "a few seconds".to_string()
-        };
-    };
-    if ms < 1_000 {
-        return if chinese {
-            "<1 秒".to_string()
-        } else {
-            "<1s".to_string()
-        };
-    }
-    if ms < 10_000 {
-        let secs = ms as f64 / 1000.0;
-        return if chinese {
-            format!("{secs:.1} 秒")
-        } else {
-            format!("{secs:.1}s")
-        };
-    }
-    let total_secs = (ms + 500) / 1000;
-    if total_secs < 60 {
-        return if chinese {
-            format!("{total_secs} 秒")
-        } else {
-            format!("{total_secs}s")
-        };
-    }
-    let mins = total_secs / 60;
-    let rem_secs = total_secs % 60;
-    if chinese {
-        format!("{mins} 分 {rem_secs} 秒")
-    } else {
-        format!("{mins}m {rem_secs}s")
-    }
+    transcript_ux::format_optional_reasoning_duration(ms, chinese).unwrap_or_default()
 }
 
 pub(super) fn clean_reasoning_line(line: &str) -> String {

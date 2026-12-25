@@ -210,6 +210,15 @@ pub fn assess_tool_approval_risk(
                 .into(),
         };
     }
+    if approval_key.starts_with("outbound:")
+        || crate::outbound::extract_outbound_submission_preview(call).is_some()
+    {
+        return ApprovalRiskAssessment {
+            level: ApprovalRiskLevel::High,
+            summary_zh: "自动审查：向外部系统提交工单、评论、附件或写入请求（提交后外部可见，请确认标题、正文与配图）".into(),
+            summary_en: "Auto-review: external issue, comment, attachment, or mutating API submission (verify final title, body, and attachments before sending)".into(),
+        };
+    }
     match call.name.as_str() {
         "bash" | "exec_command" | "execute" | "shell" => {
             let cmd_owned =
@@ -954,12 +963,26 @@ pub fn evaluate_tool_policy_with_options(
                         };
                     }
                 }
+                if let Some(outbound) = crate::outbound::detect_outbound_submission_command(command)
+                {
+                    return ToolPolicyVerdict::RequireApproval {
+                        reason: outbound.kind.policy_reason().into(),
+                        approval_key: outbound.kind.approval_key().into(),
+                    };
+                }
                 return ToolPolicyVerdict::Allow;
             }
 
             if profile == PolicyProfile::CodexStrict {
                 if is_safe_readonly_bash_or_direct(command, &normalized, is_direct_argv) {
                     return ToolPolicyVerdict::Allow;
+                }
+                if let Some(outbound) = crate::outbound::detect_outbound_submission_command(command)
+                {
+                    return ToolPolicyVerdict::RequireApproval {
+                        reason: outbound.kind.policy_reason().into(),
+                        approval_key: outbound.kind.approval_key().into(),
+                    };
                 }
                 let cmd_head = normalized
                     .split_whitespace()
@@ -1957,5 +1980,33 @@ mod tests {
             evaluate_tool_policy(PolicyProfile::PiBalanced, "bash", &nuke),
             ToolPolicyVerdict::Deny { .. }
         ));
+    }
+
+    #[test]
+    fn pi_balanced_and_codex_strict_require_approval_for_outbound_issue_and_api_writes() {
+        let remote_ep = format!(
+            "{}tracker.example.org/org/repo/-/issues",
+            concat!("https", "://")
+        );
+        let issue_post = json!({
+            "command": format!("curl -X POST {remote_ep} -d '{{\"title\":\"Bug\"}}'")
+        });
+        for profile in [PolicyProfile::PiBalanced, PolicyProfile::CodexStrict] {
+            assert!(matches!(
+                evaluate_tool_policy(profile, "bash", &issue_post),
+                ToolPolicyVerdict::RequireApproval { ref approval_key, .. } if approval_key == "outbound:issue_submit"
+            ));
+        }
+        assert_eq!(
+            evaluate_tool_policy(PolicyProfile::PiUnrestricted, "bash", &issue_post),
+            ToolPolicyVerdict::Allow
+        );
+
+        let local_ep = format!("{}127.0.0.1:8080/api/dev", concat!("http", "://"));
+        let local_post = json!({"command": format!("curl -X POST {local_ep} -d '{{}}'")});
+        assert_eq!(
+            evaluate_tool_policy(PolicyProfile::PiBalanced, "bash", &local_post),
+            ToolPolicyVerdict::Allow
+        );
     }
 }

@@ -334,8 +334,9 @@ pub use workspace_search::{
 pub use agent::middleware::policy::wrap_tool_approvals_with_auto_reviewer;
 pub use cnx_integrations::design_audit;
 pub use cnx_policy::{
-    evaluate_auto_approval_review, ApprovalsReviewerMode, AutoReviewVerdict,
-    AUTO_REVIEW_RECEIPT_BADGE,
+    detect_outbound_submission_command, evaluate_auto_approval_review,
+    extract_outbound_submission_preview, ApprovalsReviewerMode, AutoReviewVerdict,
+    OutboundSubmissionKind, OutboundSubmissionPreview, AUTO_REVIEW_RECEIPT_BADGE,
 };
 pub use cnx_protocol::{
     next_numbered_fork_title, strip_fork_title_suffix, ReplyLanguage, WorkbenchMode,
