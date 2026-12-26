@@ -151,7 +151,7 @@ windows_app_id = "{9F7C3B2A-6E1D-4A84-B3D9-7C5E8A2F1D04}"
 "#,
         )
         .unwrap();
-        let resolved = brand::resolve_brand_config(root.path(), &config).unwrap();
+        let resolved = brand::resolve_brand_config_with_env(root.path(), &config, false).unwrap();
         assert_eq!(resolved["APP_BRAND_NAME"], "Codex Native");
         assert_eq!(resolved["APP_SLUG"], "codex-native");
         assert_eq!(
@@ -178,7 +178,7 @@ windows_app_id = "{9F7C3B2A-6E1D-4A84-B3D9-7C5E8A2F1D04}"
     fn workspace_oem_doctor_passes_on_live_repository() {
         let root = workspace_root();
         let config = root.join("oem/brand.toml");
-        let resolved = brand::resolve_brand_config(&root, &config).unwrap();
+        let resolved = brand::resolve_brand_config_with_env(&root, &config, false).unwrap();
         let report = doctor::run_oem_doctor(&root, &config, &resolved).unwrap();
         assert!(report.companion_count >= 4);
     }

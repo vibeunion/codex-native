@@ -441,7 +441,8 @@ windows_app_id = "{9F7C3B2A-6E1D-4A84-B3D9-7C5E8A2F1D04}"
 "#,
         )
         .unwrap();
-        let resolved = brand::resolve_brand_config(tmp.path(), &brand_path).unwrap();
+        let resolved =
+            brand::resolve_brand_config_with_env(tmp.path(), &brand_path, false).unwrap();
         let err = run_oem_doctor(tmp.path(), &brand_path, &resolved).unwrap_err();
         assert!(
             err.to_string().contains("windows_app_id"),
@@ -477,7 +478,8 @@ model = "deepseek-v4-flash"
 "#,
         )
         .unwrap();
-        let resolved = brand::resolve_brand_config(tmp.path(), &brand_path).unwrap();
+        let resolved =
+            brand::resolve_brand_config_with_env(tmp.path(), &brand_path, false).unwrap();
         let err = run_oem_doctor(tmp.path(), &brand_path, &resolved).unwrap_err();
         assert!(
             err.to_string().contains("192.168.1.49"),
@@ -513,7 +515,8 @@ model = "deepseek-v4-flash"
 "#,
         )
         .unwrap();
-        let resolved = brand::resolve_brand_config(tmp.path(), &brand_path).unwrap();
+        let resolved =
+            brand::resolve_brand_config_with_env(tmp.path(), &brand_path, false).unwrap();
         let report = run_oem_doctor(tmp.path(), &brand_path, &resolved).unwrap();
         assert_ne!(report.resolved_windows_app_id, UPSTREAM_WINDOWS_APP_ID);
         assert_eq!(report.companion_count, 4);

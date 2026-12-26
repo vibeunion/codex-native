@@ -61,7 +61,10 @@ pub fn derive_windows_app_id(bundle_id: &str, explicit_guid: &str) -> String {
     format!("{{{}}}", derived.to_string().to_ascii_uppercase())
 }
 
-fn env_or(name: &str, fallback: &str) -> String {
+fn env_or(name: &str, fallback: &str, use_process_env: bool) -> String {
+    if !use_process_env {
+        return fallback.trim().to_string();
+    }
     let val = std::env::var(name).unwrap_or_default();
     let trimmed = val.trim();
     if trimmed.is_empty() {
@@ -84,6 +87,14 @@ pub fn resolve_brand_config(
     repo_root: &Path,
     config_path: &Path,
 ) -> Result<BTreeMap<String, String>> {
+    resolve_brand_config_with_env(repo_root, config_path, true)
+}
+
+pub fn resolve_brand_config_with_env(
+    repo_root: &Path,
+    config_path: &Path,
+    use_process_env: bool,
+) -> Result<BTreeMap<String, String>> {
     let data = if config_path.is_file() {
         let raw = fs::read_to_string(config_path)
             .with_context(|| format!("Failed to read OEM config {}", config_path.display()))?;
@@ -97,21 +108,21 @@ pub fn resolve_brand_config(
     let table = data.as_ref();
 
     let toml_brand_name = toml_str(table, "brand", "name", "Codex Native");
-    let brand_name = env_or("APP_BRAND_NAME", &toml_brand_name);
+    let brand_name = env_or("APP_BRAND_NAME", &toml_brand_name, use_process_env);
     let default_slug = if brand_name == toml_brand_name {
         toml_str(table, "brand", "slug", "codex-native")
     } else {
         slugify(&brand_name)
     };
-    let slug = slugify(&env_or("APP_SLUG", &default_slug));
+    let slug = slugify(&env_or("APP_SLUG", &default_slug, use_process_env));
     let toml_exe_name = toml_str(table, "brand", "exe_name", "");
     let default_exe_name = if brand_name == toml_brand_name && !toml_exe_name.trim().is_empty() {
         &toml_exe_name
     } else {
         &slug
     };
-    let exe_name = slugify(&env_or("APP_EXE_NAME", default_exe_name));
-    let agent_name_env = env_or("APP_AGENT_NAME", "");
+    let exe_name = slugify(&env_or("APP_EXE_NAME", default_exe_name, use_process_env));
+    let agent_name_env = env_or("APP_AGENT_NAME", "", use_process_env);
     let agent_name = if !agent_name_env.is_empty() {
         agent_name_env
     } else if brand_name == toml_brand_name {
@@ -122,6 +133,7 @@ pub fn resolve_brand_config(
     let description = env_or(
         "APP_DESCRIPTION",
         &toml_str(table, "brand", "description", "Native AI coding desktop"),
+        use_process_env,
     );
     let toml_bundle = toml_str(table, "brand", "bundle_id", "");
     let toml_bundle = toml_bundle.trim();
@@ -132,7 +144,7 @@ pub fn resolve_brand_config(
     } else {
         format!("com.{}.desktop", slug.replace('-', ""))
     };
-    let bundle_id = env_or("APP_BUNDLE_ID", &default_bundle);
+    let bundle_id = env_or("APP_BUNDLE_ID", &default_bundle, use_process_env);
     let toml_publisher = toml_str(table, "brand", "publisher", "");
     let toml_publisher = toml_publisher.trim();
     let default_publisher = if !toml_publisher.is_empty() && toml_publisher != "Codex Native Team" {
@@ -142,14 +154,14 @@ pub fn resolve_brand_config(
     } else {
         format!("{brand_name} Team")
     };
-    let publisher = env_or("APP_PUBLISHER", &default_publisher);
+    let publisher = env_or("APP_PUBLISHER", &default_publisher, use_process_env);
     let toml_scheme = toml_str(table, "brand", "url_scheme", "");
     let default_scheme = scheme::default_scheme(&slug, &toml_scheme);
-    let url_scheme = sanitize_scheme(&env_or("APP_URL_SCHEME", &default_scheme));
+    let url_scheme = sanitize_scheme(&env_or("APP_URL_SCHEME", &default_scheme, use_process_env));
 
     let toml_gh_repo = toml_str(table, "distribution", "github_repo", UPSTREAM_GITHUB_REPO);
     let toml_gh_repo = toml_gh_repo.trim();
-    let mut gh_repo_env = env_or("APP_GITHUB_REPO", "");
+    let mut gh_repo_env = env_or("APP_GITHUB_REPO", "", use_process_env);
     if gh_repo_env.is_empty() {
         if !toml_gh_repo.is_empty() && toml_gh_repo != UPSTREAM_GITHUB_REPO {
             gh_repo_env = toml_gh_repo.to_string();
@@ -161,6 +173,7 @@ pub fn resolve_brand_config(
                 } else {
                     toml_gh_repo
                 },
+                use_process_env,
             );
         }
     }
@@ -172,6 +185,7 @@ pub fn resolve_brand_config(
             "marketplace_repo",
             "vibeunion/codex-native-marketplace",
         ),
+        use_process_env,
     );
     let toml_homepage = toml_str(table, "distribution", "homepage_url", "");
     let toml_homepage = toml_homepage.trim();
@@ -182,48 +196,63 @@ pub fn resolve_brand_config(
     } else {
         format!("https://github.com/{gh_repo_env}")
     };
-    let homepage_url = env_or("APP_HOMEPAGE_URL", &default_homepage);
+    let homepage_url = env_or("APP_HOMEPAGE_URL", &default_homepage, use_process_env);
     let windows_app_id = derive_windows_app_id(
         &bundle_id,
         &env_or(
             "APP_WINDOWS_APP_ID",
             &toml_str(table, "distribution", "windows_app_id", ""),
+            use_process_env,
         ),
     );
 
-    let mut logo_png = env_or("APP_LOGO_PATH", &toml_str(table, "assets", "logo_png", ""));
+    let mut logo_png = env_or(
+        "APP_LOGO_PATH",
+        &toml_str(table, "assets", "logo_png", ""),
+        use_process_env,
+    );
     if logo_png.is_empty() && repo_root.join("oem").join("logo.png").is_file() {
         logo_png = "oem/logo.png".to_string();
     }
     let gateway_url = env_or(
         "APP_CONTROL_PLANE_URL",
         &toml_str(table, "enterprise", "default_gateway_url", ""),
+        use_process_env,
     );
     let policy_keys = env_or(
         "APP_POLICY_PUBLIC_KEYS",
         &toml_str(table, "enterprise", "policy_public_keys", ""),
+        use_process_env,
     );
 
     let provider_name = env_or(
         "APP_DEFAULT_PROVIDER_NAME",
         &toml_str(table, "provider", "name", ""),
+        use_process_env,
     );
     let provider_base_url = env_or(
         "APP_DEFAULT_PROVIDER_BASE_URL",
         &toml_str(table, "provider", "base_url", ""),
+        use_process_env,
     );
     let provider_wire_api = env_or(
         "APP_DEFAULT_PROVIDER_WIRE_API",
         &toml_str(table, "provider", "wire_api", "chat_completions"),
+        use_process_env,
     );
     let provider_model = env_or(
         "APP_DEFAULT_PROVIDER_MODEL",
         &toml_str(table, "provider", "model", ""),
+        use_process_env,
     );
-    let provider_api_key = std::env::var("APP_PROVIDER_API_KEY")
-        .unwrap_or_default()
-        .trim()
-        .to_string();
+    let provider_api_key = if use_process_env {
+        std::env::var("APP_PROVIDER_API_KEY")
+            .unwrap_or_default()
+            .trim()
+            .to_string()
+    } else {
+        String::new()
+    };
 
     let mut resolved = BTreeMap::new();
     resolved.insert("APP_BRAND_NAME".into(), brand_name);
