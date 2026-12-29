@@ -334,7 +334,16 @@ pub fn run_oem_doctor(
         ] {
             let p_path = repo_root.join(pipeline_rel);
             if p_path.is_file() {
-                let p_src = fs::read_to_string(&p_path)?.to_ascii_lowercase();
+                let mut p_src = fs::read_to_string(&p_path)?.to_ascii_lowercase();
+                if pipeline_rel == ".cnb.yml" {
+                    let extracted = repo_root
+                        .join("scripts")
+                        .join("windows")
+                        .join("ci-package.ps1");
+                    if let Ok(extra) = fs::read_to_string(&extracted) {
+                        p_src.push_str(&extra.to_ascii_lowercase());
+                    }
+                }
                 for req_key in required_keys {
                     for (cid, hash) in &expected_hashes {
                         if cid == req_key && !p_src.contains(hash) {
@@ -520,5 +529,46 @@ model = "deepseek-v4-flash"
         let report = run_oem_doctor(tmp.path(), &brand_path, &resolved).unwrap();
         assert_ne!(report.resolved_windows_app_id, UPSTREAM_WINDOWS_APP_ID);
         assert_eq!(report.companion_count, 4);
+    }
+
+    #[test]
+    fn doctor_scans_extracted_cnb_package_script_for_companion_hashes() {
+        let tmp = tempfile::tempdir().unwrap();
+        write_minimal_companions(tmp.path());
+        let brand_path = tmp.path().join("oem/brand.toml");
+        fs::write(
+            &brand_path,
+            r#"
+[brand]
+name = "Anyong"
+slug = "anyong"
+bundle_id = "cn.aizhuliren.anyong.desktop"
+[distribution]
+windows_app_id = ""
+"#,
+        )
+        .unwrap();
+        fs::write(
+            tmp.path().join(".cnb.yml"),
+            "main:\n  push:\n    - stages:\n        - script: pwsh -File scripts/windows/ci-package.ps1\n",
+        )
+        .unwrap();
+        let win_scripts = tmp.path().join("scripts/windows");
+        fs::create_dir_all(&win_scripts).unwrap();
+        fs::write(
+            win_scripts.join("ci-package.ps1"),
+            r#"
+$whisperModel = "422f1ae452ade6f30a004d7e5c6a43195e4433bc370bf23fac9cc591f01a8898"
+$whisperCli = "ecca07b277d943e9b9f4712856a144b857271a6b333104e511e1988e80db582b"
+$coreutils = "ce0b117da06f8df2c221b2ab1a8a06f0c8ef5002ffab84912b8e2dcbe3263f8a"
+$inno = "8a5a6711c3766a6e5fb74f280ba0e3551e719ce94538d901fdbd1f8f9920b3f0"
+$bin = "whisper/whisper-cli.exe"
+"#,
+        )
+        .unwrap();
+        let resolved =
+            brand::resolve_brand_config_with_env(tmp.path(), &brand_path, false).unwrap();
+        let report = run_oem_doctor(tmp.path(), &brand_path, &resolved).unwrap();
+        assert!(report.checks_passed >= 5);
     }
 }
