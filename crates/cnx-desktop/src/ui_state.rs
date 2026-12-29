@@ -277,6 +277,7 @@ pub(crate) struct RenderCaches {
     pub(crate) skills_untranslated_cache: std::cell::RefCell<Option<(u64, usize)>>,
     pub(crate) marketplace_view_cache: MarketplaceViewCache,
     pub(crate) cross_tool_rules_cache: CrossToolRulesCache,
+    pub(crate) last_viewport_geometry_key: std::cell::Cell<Option<(u32, u32, u32, bool)>>,
 }
 
 pub(crate) use cnx_desktop_settings::{ProviderUiState, SettingsUiState};

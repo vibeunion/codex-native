@@ -244,7 +244,7 @@ impl PiDesktopApp {
             cx.notify();
             return;
         }
-        let vp = window.viewport_size();
+        let vp = crate::window_geometry::effective_viewport_size(window);
         match drag {
             SplitterDragKind::Sidebar { start_x, start_w } => {
                 let dx = f32::from(event.position.x) - start_x;

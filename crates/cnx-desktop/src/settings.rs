@@ -63,7 +63,8 @@ impl PiDesktopApp {
         c: &ThemeColors,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let master_narrow = narrow || window.viewport_size().width < px(860.);
+        let master_narrow =
+            narrow || crate::window_geometry::effective_viewport_size(window).width < px(860.);
         match section {
             Section::General => self.general_settings(c, cx),
             Section::Appearance => self.appearance_settings(c, cx),

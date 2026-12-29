@@ -1402,7 +1402,9 @@ impl PiDesktopApp {
                     view.child(
                         div()
                             .grid()
-                            .grid_cols(automation_grid_columns(window.viewport_size().width))
+                            .grid_cols(automation_grid_columns(
+                                crate::window_geometry::effective_viewport_size(window).width,
+                            ))
                             .gap_4()
                             .children(self.auto_state.automations.iter().map(|job| {
                                 let edit = job.id.clone();

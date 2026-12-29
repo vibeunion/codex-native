@@ -921,6 +921,18 @@ impl DesktopShell {
                 this.flush_all_workspaces_sync(cx);
                 crate::diagnostics::finalize_process_clean_shutdown();
             }),
+            cx.observe_window_bounds(window, |this, window, cx| {
+                this.on_shell_window_geometry_event(false, window, cx);
+            }),
+            cx.observe_window_visibility(window, |this, _visibility, window, cx| {
+                this.on_shell_window_geometry_event(true, window, cx);
+            }),
+            cx.observe_window_activation(window, |this, window, cx| {
+                this.on_shell_window_geometry_event(true, window, cx);
+            }),
+            cx.observe_window_display(window, |this, window, cx| {
+                this.on_shell_window_geometry_event(true, window, cx);
+            }),
         ];
         let mut shell = Self {
             current,
@@ -937,6 +949,44 @@ impl DesktopShell {
         };
         shell.sync_current_project_metadata(cx);
         shell
+    }
+
+    pub(crate) fn on_shell_window_geometry_event(
+        &mut self,
+        arm_settle_probes: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let mut entities: Vec<Entity<PiDesktopApp>> = self.workspaces.values().cloned().collect();
+        if !entities.iter().any(|e| e == &self.current) {
+            entities.push(self.current.clone());
+        }
+        let current = self.current.clone();
+        for entity in entities {
+            let force = arm_settle_probes && entity == current;
+            entity.update(cx, |app, cx| {
+                app.on_host_window_geometry_changed(force, window, cx);
+            });
+        }
+        cx.notify();
+        if arm_settle_probes {
+            cx.spawn_in(window, async move |this, cx| {
+                for delay_ms in [45_u64, 180_u64] {
+                    cx.background_executor()
+                        .timer(std::time::Duration::from_millis(delay_ms))
+                        .await;
+                    if this
+                        .update_in(cx, |shell, window, cx| {
+                            shell.on_shell_window_geometry_event(false, window, cx);
+                        })
+                        .is_err()
+                    {
+                        break;
+                    }
+                }
+            })
+            .detach();
+        }
     }
 
     fn flush_all_workspaces_sync(&mut self, cx: &mut App) {
@@ -1482,7 +1532,8 @@ impl DesktopShell {
                 cx.notify();
             });
         }
-        window.activate_window();
+        crate::window_geometry::restore_and_activate_native_window(window);
+        self.on_shell_window_geometry_event(true, window, cx);
         cx.activate(true);
         if let Some(tid) = payload
             .thread_id

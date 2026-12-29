@@ -486,7 +486,9 @@ impl PiDesktopApp {
     pub fn focus_composer(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.settings_ui.show_settings = false;
         self.sidebar.selected_nav = "chat";
-        if crate::ui_primitives::review_uses_single_column(window.viewport_size().width) {
+        if crate::ui_primitives::review_uses_single_column(
+            crate::window_geometry::effective_viewport_size(window).width,
+        ) {
             self.workflow_pane = None;
         }
         self.input_state

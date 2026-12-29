@@ -62,7 +62,7 @@ fn collapse_whitespace_prefix(text: &str, max_chars: usize) -> String {
 
 impl PiDesktopApp {
     pub(crate) fn composer_content_width(&self, window: &Window) -> Pixels {
-        let viewport_w = window.viewport_size().width;
+        let viewport_w = crate::window_geometry::effective_viewport_size(window).width;
         let narrow_pane = crate::ui_primitives::review_uses_single_column(viewport_w);
         let mut width = viewport_w;
         if sidebar_is_visible(self.sidebar.sidebar_visible, viewport_w) {
@@ -126,7 +126,8 @@ impl PiDesktopApp {
                 .use_keyed_state("empty-conversation-scroll", cx, |_, _| ScrollHandle::new())
                 .read(cx)
                 .clone();
-            let leading_spacer_h = if window.viewport_size().height < px(780.) {
+            let vp = crate::window_geometry::effective_viewport_size(window);
+            let leading_spacer_h = if vp.height < px(780.) {
                 px(20.)
             } else {
                 px(44.)
@@ -152,10 +153,9 @@ impl PiDesktopApp {
                         // then lets the trailing space absorb the remaining height.
                         .child(div().w_full().h(leading_spacer_h))
                         .child(
-                            draft_greeting_frame(content_width, window.viewport_size().width)
-                                .child(
-                                    draft_greeting_text(greeting_size.min(22.), c).child(greeting),
-                                ),
+                            draft_greeting_frame(content_width, vp.width).child(
+                                draft_greeting_text(greeting_size.min(22.), c).child(greeting),
+                            ),
                         )
                         .child(
                             draft_bottom_dock()
@@ -1302,7 +1302,7 @@ impl PiDesktopApp {
                         {
                             return;
                         }
-                        let page = window.viewport_size().height * 0.75;
+                        let page = crate::window_geometry::effective_viewport_size(window).height * 0.75;
                         match (event.keystroke.key.as_str(), modifiers.shift) {
                             ("home", false) => {
                                 this.scroll_ui.scroll_pinned = false;

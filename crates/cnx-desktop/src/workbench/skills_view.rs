@@ -1779,13 +1779,18 @@ impl PiDesktopApp {
         let description_label = t.skills_detail_description;
         let instructions_label = t.skills_detail_instructions;
         let examples_label = t.skills_detail_examples;
-        let max_content_height = (window.viewport_size().height * 0.8).min(px(640.)) - px(2.);
+        let max_content_height =
+            (crate::window_geometry::effective_viewport_size(window).height * 0.8).min(px(640.))
+                - px(2.);
         let theme = Theme::global(cx);
         let border = theme.colors.border;
         let subtle = theme.colors.muted_foreground;
         window.open_dialog(cx, move |dialog, window, _| {
             dialog
-                .width((window.viewport_size().width - px(32.)).min(px(576.)))
+                .width(
+                    (crate::window_geometry::effective_viewport_size(window).width - px(32.))
+                        .min(px(576.)),
+                )
                 .p_0()
                 .close_button(true)
                 .keyboard(true)

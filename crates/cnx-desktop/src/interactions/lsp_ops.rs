@@ -621,7 +621,10 @@ impl PiDesktopApp {
                             changed = true;
                             match ev {
                                 crate::native_tray::TrayMenuEvent::ShowMainWindow => {
-                                    window.activate_window();
+                                    crate::window_geometry::restore_and_activate_native_window(
+                                        window,
+                                    );
+                                    this.on_host_window_geometry_changed(true, window, cx);
                                 }
                                 crate::native_tray::TrayMenuEvent::OpenQuickAsk => {
                                     let app_weak = cx.entity().downgrade();
@@ -629,10 +632,16 @@ impl PiDesktopApp {
                                     crate::popout_window::open_quick_ask_window(app_weak, lang, cx);
                                 }
                                 crate::native_tray::TrayMenuEvent::OpenApprovals => {
-                                    window.activate_window();
+                                    crate::window_geometry::restore_and_activate_native_window(
+                                        window,
+                                    );
+                                    this.on_host_window_geometry_changed(true, window, cx);
                                 }
                                 crate::native_tray::TrayMenuEvent::ToggleVoice => {
-                                    window.activate_window();
+                                    crate::window_geometry::restore_and_activate_native_window(
+                                        window,
+                                    );
+                                    this.on_host_window_geometry_changed(true, window, cx);
                                     this.toggle_voice_input(window, cx);
                                 }
                                 crate::native_tray::TrayMenuEvent::Quit => {

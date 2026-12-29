@@ -26,15 +26,15 @@ impl PiDesktopApp {
         );
         let is_diff_tab = self.overlay_ui.right_panel_tab == RightPanelTab::Diff;
         let is_detached = self.review_ui.side_pane_detached;
-        let show_docked_caption_controls = window.is_some_and(|win| {
-            !is_detached
-                && !crate::ui_primitives::review_uses_single_column(win.viewport_size().width)
+        let single_col = window.is_none_or(|w| {
+            let vw = crate::window_geometry::effective_viewport_size(w).width;
+            crate::ui_primitives::review_uses_single_column(vw)
         });
-        let branch_label = if self.review.active_branch.is_empty() {
-            "git".to_string()
-        } else {
-            self.review.active_branch.clone()
-        };
+        let show_docked_caption_controls = !is_detached && !single_col;
+        let branch_label = Some(self.review.active_branch.as_str())
+            .filter(|b| !b.is_empty())
+            .unwrap_or("git")
+            .to_string();
 
         let header = div()
             .id("side-pane-island-header")

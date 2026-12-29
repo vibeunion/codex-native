@@ -36,13 +36,41 @@ pub(crate) fn mark_startup_window_opened() {
 }
 
 #[cfg(any(target_os = "windows", test))]
+fn is_early_renderer_crash_incident(inc: &cnx_app::crash_sentinel::UncleanExitRecord) -> bool {
+    let lifetime_secs = inc
+        .last_seen_at_epoch_secs
+        .max(inc.detected_at_epoch_secs)
+        .saturating_sub(inc.started_at_epoch_secs);
+    let no_session_activity = !inc.was_executing
+        && inc
+            .session_id
+            .as_deref()
+            .is_none_or(|s| s.trim().is_empty());
+    match inc.reason_code.as_str() {
+        "startup_failure" => true,
+        "windows_seh_exception" | "os_crash_dump" => !inc.was_executing && lifetime_secs <= 15,
+        _ => no_session_activity && lifetime_secs > 0 && lifetime_secs <= 15,
+    }
+}
+
+#[cfg(any(target_os = "windows", test))]
 pub(crate) fn should_fallback_dcomp_from_sentinel(
     sentinel: &cnx_app::crash_sentinel::CrashSentinelState,
 ) -> bool {
-    sentinel.safe_mode_recommended
-        || sentinel.safe_mode_active
-        || sentinel.consecutive_unclean_starts
-            >= cnx_app::crash_sentinel::CRASH_LOOP_SAFE_MODE_THRESHOLD
+    if sentinel
+        .recent_unclean_exits
+        .first()
+        .is_some_and(is_early_renderer_crash_incident)
+    {
+        return true;
+    }
+    sentinel.consecutive_unclean_starts >= 3
+        && sentinel.recent_unclean_exits.len() >= 3
+        && sentinel
+            .recent_unclean_exits
+            .iter()
+            .take(3)
+            .all(is_early_renderer_crash_incident)
 }
 
 #[cfg(any(target_os = "windows", test))]
@@ -1039,7 +1067,7 @@ pub(crate) struct RuntimeDebugSnapshot {
 
 impl RuntimeDebugSnapshot {
     pub(crate) fn capture(window: &Window, cx: &App) -> Self {
-        let viewport = window.viewport_size();
+        let viewport = crate::window_geometry::effective_viewport_size(window);
         let refresh_hz = window
             .refresh_interval(cx)
             .filter(|interval| !interval.is_zero())
@@ -1319,9 +1347,24 @@ mod tests {
         let unclean = cnx_app::crash_sentinel::CrashSentinelState {
             consecutive_unclean_starts: 1,
             in_progress: true,
+            safe_mode_recommended: true,
+            safe_mode_active: true,
             ..Default::default()
         };
-        assert!(should_fallback_dcomp_from_sentinel(&unclean));
+        assert!(!should_fallback_dcomp_from_sentinel(&unclean));
+
+        let startup_crash = cnx_app::crash_sentinel::CrashSentinelState {
+            consecutive_unclean_starts: 1,
+            recent_unclean_exits: vec![cnx_app::crash_sentinel::UncleanExitRecord {
+                started_at_epoch_secs: 1_000,
+                detected_at_epoch_secs: 1_003,
+                last_seen_at_epoch_secs: 1_002,
+                reason_code: "windows_seh_exception".to_string(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        assert!(should_fallback_dcomp_from_sentinel(&startup_crash));
     }
 
     #[test]

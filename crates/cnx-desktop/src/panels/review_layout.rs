@@ -94,7 +94,7 @@ impl PiDesktopApp {
         if self.settings_ui.show_settings {
             self.settings_ui.show_settings = false;
         }
-        let vp_w = window.viewport_size().width;
+        let vp_w = crate::window_geometry::effective_viewport_size(window).width;
         let mut available: Vec<u8> = vec![0];
         if self.is_terminal_docked_open() {
             available.push(1);

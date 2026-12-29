@@ -57,6 +57,7 @@ mod ui_primitives;
 mod ui_state;
 mod ui_test_driver;
 mod voice_input;
+mod window_geometry;
 mod windows_tray;
 mod workbench;
 mod workflow_pane;
@@ -352,14 +353,24 @@ fn main() {
     application.run(move |cx| {
         gpui_kit::init(cx);
         interactions::bind_keys(cx);
-        let initial_bounds = if headless_test || cx.primary_display().is_none() {
-            Bounds::new(point(px(0.), px(0.)), size(px(1200.), px(800.)))
+        let visible_display_size = if headless_test {
+            None
         } else {
-            Bounds::centered(None, size(px(1200.), px(800.)), cx)
+            cx.primary_display().map(|d| d.visible_bounds().size)
+        };
+        let (initial_size, clamped_min_size) = window_geometry::clamp_initial_window_size(
+            size(px(1200.), px(800.)),
+            size(px(480.), px(520.)),
+            visible_display_size,
+        );
+        let initial_bounds = if headless_test || visible_display_size.is_none() {
+            Bounds::new(point(px(0.), px(0.)), initial_size)
+        } else {
+            Bounds::centered(None, initial_size, cx)
         };
         let options = WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(initial_bounds)),
-            window_min_size: Some(size(px(480.), px(640.))),
+            window_min_size: Some(clamped_min_size),
             focus: !headless_test,
             show: !headless_test,
             titlebar: Some(TitlebarOptions {

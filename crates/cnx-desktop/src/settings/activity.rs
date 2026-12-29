@@ -1712,7 +1712,7 @@ impl PiDesktopApp {
     ) -> AnyElement {
         let mono = cx.theme().mono_font_family.clone();
         let apple = cfg!(target_os = "macos");
-        let narrow = window.viewport_size().width < px(640.);
+        let narrow = crate::window_geometry::effective_viewport_size(window).width < px(640.);
         let font_size = self.ui_text(14.);
         let small_text = self.ui_text(12.);
         let query = self

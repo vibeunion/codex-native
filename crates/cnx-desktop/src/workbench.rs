@@ -1360,12 +1360,12 @@ impl Render for PiDesktopApp {
             self.caches.last_synced_theme.set(Some(theme_key));
         }
         self.sync_workflow_pane();
-        let viewport_width = window.viewport_size().width;
+        let viewport = self.sync_render_viewport(window, cx);
+        let viewport_width = viewport.width;
         let compact = header_uses_compact_navigation(viewport_width);
         let sidebar = sidebar_is_visible(self.sidebar.sidebar_visible, viewport_width)
             && !self.settings_ui.show_settings;
-        let narrow_review =
-            crate::ui_primitives::review_uses_single_column(window.viewport_size().width);
+        let narrow_review = crate::ui_primitives::review_uses_single_column(viewport_width);
         let workflow_pane = self.workflow_pane_active();
         if self.skill_prompt.prompt_library_open || self.skill_prompt.prompt_history_search_open {
             self.ensure_skill_prompt_inputs(window, cx);
@@ -1838,7 +1838,7 @@ impl Render for PiDesktopApp {
                         .h_full()
                         .child(conversation_island)
                         .when(terminal_docked, |col| {
-                            let vp_h = window.viewport_size().height;
+                            let vp_h = viewport.height;
                             let term_island_border: gpui::Hsla =
                                 if self.overlay_ui.focused_island_index == 1 {
                                     gpui::Hsla::from(rgb(splitters::splitter_sky_hex(is_dark)))

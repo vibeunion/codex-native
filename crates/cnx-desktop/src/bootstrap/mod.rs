@@ -314,6 +314,55 @@ impl PiDesktopApp {
         self.notify_domains(crate::ui_state::DOMAIN_SETTINGS, cx);
     }
 
+    pub(crate) fn invalidate_viewport_dependent_caches(&self) {
+        self.caches.user_msg_height_cache.borrow_mut().clear();
+        self.scroll_ui.transcript_list.remeasure();
+        self.aux_ui.split_thread_list.remeasure();
+        self.scroll_ui.review_diff_list.remeasure();
+        self.scroll_ui.review_all_files_list.remeasure();
+    }
+
+    pub(crate) fn sync_render_viewport(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> gpui::Size<Pixels> {
+        let _ = crate::window_geometry::reconcile_native_window_geometry(window);
+        let viewport = crate::window_geometry::effective_viewport_size(window);
+        let vp_key = crate::window_geometry::viewport_geometry_key(
+            viewport,
+            window.scale_factor(),
+            window.is_maximized(),
+        );
+        if self.caches.last_viewport_geometry_key.replace(Some(vp_key)) != Some(vp_key) {
+            self.invalidate_viewport_dependent_caches();
+            self.notify_domains(cnx_desktop_kernel::epochs::DOMAIN_ALL, cx);
+        }
+        viewport
+    }
+
+    pub(crate) fn on_host_window_geometry_changed(
+        &mut self,
+        force_relayout: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let reconciled = crate::window_geometry::reconcile_native_window_geometry(window);
+        let viewport = crate::window_geometry::effective_viewport_size(window);
+        let vp_key = crate::window_geometry::viewport_geometry_key(
+            viewport,
+            window.scale_factor(),
+            window.is_maximized(),
+        );
+        let prev_key = self.caches.last_viewport_geometry_key.replace(Some(vp_key));
+        if force_relayout || reconciled || prev_key != Some(vp_key) {
+            self.invalidate_viewport_dependent_caches();
+            self.notify_domains(cnx_desktop_kernel::epochs::DOMAIN_ALL, cx);
+            window.refresh();
+            cx.notify();
+        }
+    }
+
     pub(crate) fn now_unix_ms() -> i64 {
         std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
