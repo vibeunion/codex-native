@@ -159,22 +159,149 @@ impl PiDesktopApp {
             Arc::new(Vec::new())
         };
 
-        let matching_conversations: Vec<_> = self
-            .conversations
-            .iter()
-            .filter(|entry| {
-                let has_history = if entry.id == self.session.id {
-                    !self.session.messages.is_empty()
-                } else if let Some(s) = self.session_history.get(&entry.id) {
-                    !s.messages.is_empty()
-                } else {
-                    self.session_summaries
-                        .get(&entry.id)
-                        .is_some_and(|sum| sum.message_count > 0)
-                };
-                has_history && (!has_query || contains_ignore_case(&entry.title, &query))
-            })
-            .collect();
+        struct SearchSessionHit {
+            id: String,
+            title: String,
+            workspace_label: String,
+            target_root: Option<PathBuf>,
+            is_active: bool,
+        }
+        let mut seen_ids: HashSet<String> = HashSet::new();
+        let mut matching_conversations: Vec<SearchSessionHit> = Vec::new();
+        let cur_ws_label = self.workspace_name();
+        for entry in &self.conversations {
+            let summary = self.session_summaries.get(&entry.id);
+            let has_content = if entry.id == self.session.id {
+                !self.session.messages.is_empty()
+                    || self.session_has_unsent_draft_payload(&entry.id)
+                    || !cnx_protocol::is_default_new_task_title(&entry.title)
+            } else if let Some(s) = self.session_history.get(&entry.id) {
+                !s.messages.is_empty()
+                    || self.session_has_unsent_draft_payload(&entry.id)
+                    || !cnx_protocol::is_default_new_task_title(&s.title)
+            } else {
+                summary.is_some_and(|sum| {
+                    sum.message_count > 0
+                        || self.session_has_unsent_draft_payload(&entry.id)
+                        || !cnx_protocol::is_default_new_task_title(&sum.title)
+                })
+            };
+            if !has_content {
+                continue;
+            }
+            let matches_q = !has_query
+                || contains_ignore_case(&entry.title, &query)
+                || contains_ignore_case(&entry.id, &query)
+                || summary.is_some_and(|sum| {
+                    sum.worktree_branch
+                        .as_deref()
+                        .is_some_and(|b| contains_ignore_case(b, &query))
+                        || sum
+                            .git_branch
+                            .as_deref()
+                            .is_some_and(|b| contains_ignore_case(b, &query))
+                        || sum
+                            .cwd
+                            .as_deref()
+                            .is_some_and(|c| contains_ignore_case(c, &query))
+                        || sum.tags.iter().any(|t| contains_ignore_case(t, &query))
+                });
+            if matches_q && seen_ids.insert(entry.id.clone()) {
+                matching_conversations.push(SearchSessionHit {
+                    id: entry.id.clone(),
+                    title: entry.title.clone(),
+                    workspace_label: cur_ws_label.clone(),
+                    target_root: None,
+                    is_active: entry.is_active,
+                });
+            }
+        }
+        for (sid, sum) in &self.session_summaries {
+            if seen_ids.contains(sid) {
+                continue;
+            }
+            let has_content = sum.message_count > 0
+                || self.session_has_unsent_draft_payload(sid)
+                || !cnx_protocol::is_default_new_task_title(&sum.title);
+            if !has_content {
+                continue;
+            }
+            let matches_q = !has_query
+                || contains_ignore_case(&sum.title, &query)
+                || contains_ignore_case(sid, &query)
+                || sum
+                    .worktree_branch
+                    .as_deref()
+                    .is_some_and(|b| contains_ignore_case(b, &query))
+                || sum
+                    .git_branch
+                    .as_deref()
+                    .is_some_and(|b| contains_ignore_case(b, &query))
+                || sum
+                    .cwd
+                    .as_deref()
+                    .is_some_and(|c| contains_ignore_case(c, &query))
+                || sum.tags.iter().any(|t| contains_ignore_case(t, &query));
+            if matches_q && seen_ids.insert(sid.clone()) {
+                matching_conversations.push(SearchSessionHit {
+                    id: sid.clone(),
+                    title: sum.title.clone(),
+                    workspace_label: cur_ws_label.clone(),
+                    target_root: None,
+                    is_active: self.session.id == *sid,
+                });
+            }
+        }
+        for group in &self.project_nav.project_tree_groups {
+            for thread in &group.threads {
+                if seen_ids.contains(&thread.id) {
+                    continue;
+                }
+                if thread.is_draft_only && cnx_protocol::is_default_new_task_title(&thread.title) {
+                    continue;
+                }
+                let matches_q = !has_query
+                    || contains_ignore_case(&thread.title, &query)
+                    || contains_ignore_case(&thread.id, &query)
+                    || contains_ignore_case(&group.name, &query);
+                if matches_q && seen_ids.insert(thread.id.clone()) {
+                    matching_conversations.push(SearchSessionHit {
+                        id: thread.id.clone(),
+                        title: thread.title.clone(),
+                        workspace_label: group.name.clone(),
+                        target_root: (!group.is_active).then(|| group.root.clone()),
+                        is_active: group.is_active && self.session.id == thread.id,
+                    });
+                }
+            }
+        }
+        let standalone_root = projects::standalone_workspace_dir();
+        let standalone_lbl = self.tr("独立任务", "Standalone").to_string();
+        for thread in &self.project_nav.standalone_threads {
+            if seen_ids.contains(&thread.id) {
+                continue;
+            }
+            let matches_q = !has_query
+                || contains_ignore_case(&thread.title, &query)
+                || contains_ignore_case(&thread.id, &query);
+            if matches_q && seen_ids.insert(thread.id.clone()) {
+                let same_ws = self.workspace_dir == standalone_root;
+                matching_conversations.push(SearchSessionHit {
+                    id: thread.id.clone(),
+                    title: thread.title.clone(),
+                    workspace_label: standalone_lbl.clone(),
+                    target_root: (!same_ws).then(|| standalone_root.clone()),
+                    is_active: same_ws && self.session.id == thread.id,
+                });
+            }
+        }
+        if has_query {
+            matching_conversations.sort_by_key(|item| {
+                let exact = item.title.trim().eq_ignore_ascii_case(&query);
+                let prefix = item.title.to_lowercase().starts_with(&query);
+                (!exact, !prefix, !item.is_active)
+            });
+        }
 
         div()
             .id("search-modal-backdrop")
@@ -303,6 +430,8 @@ impl PiDesktopApp {
                             )
                             .children(matching_conversations.into_iter().map(|entry| {
                                 let id = entry.id.clone();
+                                let target_root = entry.target_root.clone();
+                                let ws_label = entry.workspace_label;
                                 let is_active = entry.is_active;
                                 Button::new(format!("search-modal-item-{}", entry.id))
                                     .ghost()
@@ -314,9 +443,19 @@ impl PiDesktopApp {
                                     .w_full()
                                     .selected(is_active)
                                     .on_click(cx.listener(move |this, _, window, cx| {
-                                        this.activate_conversation(&id, window, cx);
                                         this.sidebar.search_open = false;
-                                        this.focus_composer(window, cx);
+                                        if let Some(ref root) = target_root {
+                                            this.open_project_thread(
+                                                root.clone(),
+                                                Some(id.clone()),
+                                                false,
+                                                false,
+                                                cx,
+                                            );
+                                        } else {
+                                            this.activate_conversation(&id, window, cx);
+                                            this.focus_composer(window, cx);
+                                        }
                                         cx.notify();
                                     }))
                                     .child(
@@ -333,7 +472,7 @@ impl PiDesktopApp {
                                                     .text_size(px(13.))
                                                     .font_medium()
                                                     .text_color(rgb(c.text_primary))
-                                                    .child(entry.title.clone()),
+                                                    .child(entry.title),
                                             )
                                             .when(is_active, |row| {
                                                 row.child(
@@ -352,7 +491,7 @@ impl PiDesktopApp {
                                                 div()
                                                     .text_size(px(12.))
                                                     .text_color(rgba(c.foreground_subtlest))
-                                                    .child(self.workspace_name()),
+                                                    .child(ws_label),
                                             ),
                                     )
                             }))

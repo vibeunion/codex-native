@@ -1214,5 +1214,9 @@ pub(super) fn init_overlay_ui_state(
         active_side_chat: None,
         ci_autofix_loop: None,
         memory_page_index: 0,
+        terminal_detach_confirm_until: None,
+        voice_recording_started_at: None,
+        voice_received_transcript: false,
+        dismissed_triage_keys: HashSet::new(),
     }
 }

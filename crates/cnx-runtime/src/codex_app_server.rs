@@ -588,8 +588,13 @@ async fn handle_server_reverse_request(
                 .and_then(Value::as_str)
                 .filter(|s| !s.trim().is_empty())
                 .unwrap_or("执行终端命令 / Execute shell command");
-            let requires_fresh_escalation = request_requires_fresh_unsandboxed_approval(params);
-            let reason = if requires_fresh_escalation {
+            let outbound_preview = crate::detect_outbound_submission_command(&cmd)
+                .filter(|o| o.kind.always_requires_preview_confirmation());
+            let requires_fresh_escalation =
+                request_requires_fresh_unsandboxed_approval(params) || outbound_preview.is_some();
+            let reason = if let Some(ref ob) = outbound_preview {
+                ob.kind.policy_reason().to_string()
+            } else if requires_fresh_escalation {
                 format!("[提权/非沙箱执行审批 · Fresh Escalation] {raw_reason}")
             } else {
                 raw_reason.to_string()
@@ -600,7 +605,9 @@ async fn handle_server_reverse_request(
                 .next()
                 .filter(|s| !s.is_empty())
                 .unwrap_or("command");
-            let approval_key = if requires_fresh_escalation {
+            let approval_key = if let Some(ref ob) = outbound_preview {
+                ob.kind.approval_key().to_string()
+            } else if requires_fresh_escalation {
                 format!("unsandboxed:bash:{item_id}")
             } else {
                 format!("bash:{cmd_head}")

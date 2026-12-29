@@ -48,13 +48,98 @@ pub(crate) fn classify_activity_day_bucket(item_ts: i64, now_raw: i64) -> Activi
     }
 }
 
+thread_local! {
+    static TRIAGE_CACHE: std::cell::RefCell<
+        Option<(u64, usize, Vec<cnx_app::triage_inbox::CrossProjectTriageItem>)>,
+    > = const { std::cell::RefCell::new(None) };
+}
+
+fn invalidate_triage_cache() {
+    TRIAGE_CACHE.with(|slot| {
+        *slot.borrow_mut() = None;
+    });
+}
+
+fn triage_item_dismiss_key(item: &cnx_app::triage_inbox::CrossProjectTriageItem) -> String {
+    format!(
+        "{}::{}::{:?}",
+        item.workspace_dir.display(),
+        item.session_id,
+        item.urgency
+    )
+}
+
 impl PiDesktopApp {
+    pub(crate) fn collect_active_triage_items(
+        &self,
+    ) -> Vec<cnx_app::triage_inbox::CrossProjectTriageItem> {
+        let mut live_overlays = Vec::new();
+        for (sid, run) in &self.active_runs {
+            let awaiting = run.pending_approval.is_some() || run.pending_question.is_some();
+            if awaiting {
+                let ws_path = self.session_workspace_dir(sid);
+                let title = self
+                    .session_ref(sid)
+                    .map(|s| s.title.clone())
+                    .filter(|t| !t.trim().is_empty())
+                    .unwrap_or_else(|| sid.clone());
+                live_overlays.push(cnx_app::triage_inbox::LiveRunTriageOverlay {
+                    workspace_dir: ws_path,
+                    session_id: sid.clone(),
+                    title,
+                    awaiting_approval_or_question: true,
+                    detail: run.status_message.clone(),
+                    error: None,
+                    updated_at_ms: normalize_epoch_ms(desktop_state::now() as i64),
+                });
+            }
+        }
+        let bucket = desktop_state::now() / 4;
+        let active_ws = self.active_workspace_dir();
+        let items = TRIAGE_CACHE.with(|slot| {
+            let mut guard = slot.borrow_mut();
+            if let Some((b, ov_len, cached)) = guard.as_ref() {
+                if *b == bucket && *ov_len == live_overlays.len() {
+                    return cached.clone();
+                }
+            }
+            let loaded = cnx_app::triage_inbox::collect_cross_project_triage_inbox_in_root(
+                &desktop_state::state_root(),
+                std::slice::from_ref(&active_ws),
+                &live_overlays,
+                12,
+            );
+            *guard = Some((bucket, live_overlays.len(), loaded.clone()));
+            loaded
+        });
+        let hide_scheduled = self.preferences.activity_hide_scheduled;
+        items
+            .into_iter()
+            .filter(|item| {
+                if hide_scheduled
+                    && matches!(
+                        item.urgency,
+                        cnx_app::triage_inbox::TriageUrgency::AutomationDelivery
+                    )
+                {
+                    return false;
+                }
+                !self
+                    .overlay_ui
+                    .dismissed_triage_keys
+                    .contains(&triage_item_dismiss_key(item))
+            })
+            .collect()
+    }
+
     pub(crate) fn pending_activity_badge_count(&self) -> usize {
-        let pending_approvals = self
+        let approval_sids: HashSet<&String> = self
             .active_runs
-            .values()
-            .filter(|r| r.pending_approval.is_some() || r.pending_question.is_some())
-            .count();
+            .iter()
+            .filter(|(_, r)| r.pending_approval.is_some() || r.pending_question.is_some())
+            .map(|(sid, _)| sid)
+            .collect();
+        let pending_approvals = approval_sids.len();
         let unread_inbox_sessions: HashSet<String> = if self.preferences.activity_hide_scheduled {
             HashSet::new()
         } else {
@@ -71,7 +156,16 @@ impl PiDesktopApp {
             .iter()
             .filter(|sid| !unread_inbox_sessions.contains(*sid))
             .count();
-        pending_approvals + unread_threads + unread_inbox
+        let extra_triage = self
+            .collect_active_triage_items()
+            .into_iter()
+            .filter(|item| {
+                !approval_sids.contains(&item.session_id)
+                    && !self.unread_completed_sessions.contains(&item.session_id)
+                    && !unread_inbox_sessions.contains(&item.session_id)
+            })
+            .count();
+        pending_approvals + unread_threads + unread_inbox + extra_triage
     }
 
     pub(super) fn activity_center_view(
@@ -144,17 +238,79 @@ impl PiDesktopApp {
             .cloned()
             .collect();
 
-        let failed_count = all_inbox_items
+        let failed_inbox_sids: HashSet<String> = all_inbox_items
             .iter()
             .filter(|i| {
                 let st = i.status.to_ascii_lowercase();
                 st.contains("fail") || st.contains("err")
             })
-            .count()
+            .map(|i| i.session_id.clone())
+            .collect();
+        let all_triage_items = self.collect_active_triage_items();
+        let extra_triage_approvals = all_triage_items
+            .iter()
+            .filter(|item| {
+                matches!(
+                    item.urgency,
+                    cnx_app::triage_inbox::TriageUrgency::PendingDecision
+                ) && !approval_session_ids.contains(&item.session_id)
+            })
+            .count();
+        let extra_triage_unread = all_triage_items
+            .iter()
+            .filter(|item| {
+                matches!(
+                    item.urgency,
+                    cnx_app::triage_inbox::TriageUrgency::ReadyToReview
+                        | cnx_app::triage_inbox::TriageUrgency::AutomationDelivery
+                ) && !unread_sids.contains(&item.session_id)
+                    && !inbox_unread_sids.contains(&item.session_id)
+            })
+            .count();
+        let extra_triage_failed = all_triage_items
+            .iter()
+            .filter(|item| {
+                matches!(
+                    item.urgency,
+                    cnx_app::triage_inbox::TriageUrgency::FailedRun
+                ) && !failed_inbox_sids.contains(&item.session_id)
+            })
+            .count();
+
+        let total_approvals_count = approval_session_ids.len() + extra_triage_approvals;
+        let total_running_count = running_session_ids.len();
+        let total_unread_count = unread_sids.len() + unread_inbox_count + extra_triage_unread;
+        let failed_count = failed_inbox_sids.len()
             + all_recent_events
                 .iter()
                 .filter(|e| matches!(e.kind, crate::ActivityEventKind::Error))
-                .count();
+                .count()
+            + extra_triage_failed;
+        let total_all_count =
+            total_approvals_count + total_running_count + total_unread_count + failed_count;
+
+        let visible_triage_items: Vec<cnx_app::triage_inbox::CrossProjectTriageItem> =
+            all_triage_items
+                .into_iter()
+                .filter(|item| match status_filter {
+                    0 => true,
+                    1 => matches!(
+                        item.urgency,
+                        cnx_app::triage_inbox::TriageUrgency::PendingDecision
+                    ),
+                    2 => false,
+                    3 => matches!(
+                        item.urgency,
+                        cnx_app::triage_inbox::TriageUrgency::ReadyToReview
+                            | cnx_app::triage_inbox::TriageUrgency::AutomationDelivery
+                    ),
+                    4 => matches!(
+                        item.urgency,
+                        cnx_app::triage_inbox::TriageUrgency::FailedRun
+                    ),
+                    _ => true,
+                })
+                .collect();
 
         // Apply status filter (0=All, 1=Needs Approval, 2=Running, 3=Unread, 4=Failed)
         let show_approvals = matches!(status_filter, 0 | 1);
@@ -658,33 +814,25 @@ impl PiDesktopApp {
         let nothing_visible = visible_approvals == 0
             && visible_running == 0
             && visible_unread == 0
-            && total_timeline_items == 0;
+            && total_timeline_items == 0
+            && visible_triage_items.is_empty();
 
         let filter_specs: [(u8, String); 5] = [
-            (0, self.tr("全部", "All").into()),
+            (0, format!("{} ({total_all_count})", self.tr("全部", "All"))),
             (
                 1,
                 format!(
-                    "{} ({})",
-                    self.tr("待审批", "Approvals"),
-                    approval_session_ids.len()
+                    "{} ({total_approvals_count})",
+                    self.tr("待审批", "Approvals")
                 ),
             ),
             (
                 2,
-                format!(
-                    "{} ({})",
-                    self.tr("运行中", "Running"),
-                    running_session_ids.len()
-                ),
+                format!("{} ({total_running_count})", self.tr("运行中", "Running")),
             ),
             (
                 3,
-                format!(
-                    "{} ({})",
-                    self.tr("未读", "Unread"),
-                    unread_sids.len() + unread_inbox_count
-                ),
+                format!("{} ({total_unread_count})", self.tr("未读", "Unread")),
             ),
             (4, format!("{} ({failed_count})", self.tr("失败", "Failed"))),
         ];
@@ -810,7 +958,10 @@ impl PiDesktopApp {
                     ),
             )
             .child(self.render_activity_command_center_strip(c, cx))
-            .when_some(self.render_cross_project_triage_deck(c, cx), |view, deck| view.child(deck))
+            .when_some(
+                self.render_cross_project_triage_deck(visible_triage_items, c, cx),
+                |view, deck| view.child(deck),
+            )
             .when(nothing_visible, |view| {
                 view.child(
                     div()
@@ -1132,60 +1283,57 @@ impl PiDesktopApp {
             .into_any_element()
     }
 
+    fn dismiss_triage_item_record(
+        &mut self,
+        key: String,
+        ws_dir: &std::path::Path,
+        session_id: &str,
+        is_failed: bool,
+    ) {
+        self.overlay_ui.dismissed_triage_keys.insert(key);
+        if is_failed && ws_dir == self.active_workspace_dir() {
+            if let Some(ts) = self.task_states.get_mut(session_id) {
+                ts.error = None;
+            }
+            if let Some(sum) = self.session_summaries.get_mut(session_id) {
+                sum.has_errors = false;
+            }
+            self.persist_active_session();
+        }
+        invalidate_triage_cache();
+    }
+
     fn render_cross_project_triage_deck(
         &self,
+        items: Vec<cnx_app::triage_inbox::CrossProjectTriageItem>,
         c: &ThemeColors,
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
-        let mut live_overlays = Vec::new();
-        for (sid, run) in &self.active_runs {
-            let awaiting = run.pending_approval.is_some() || run.pending_question.is_some();
-            if awaiting {
-                let ws_path = self.session_workspace_dir(sid);
-                let title = self
-                    .session_ref(sid)
-                    .map(|s| s.title.clone())
-                    .filter(|t| !t.trim().is_empty())
-                    .unwrap_or_else(|| sid.clone());
-                live_overlays.push(cnx_app::triage_inbox::LiveRunTriageOverlay {
-                    workspace_dir: ws_path,
-                    session_id: sid.clone(),
-                    title,
-                    awaiting_approval_or_question: true,
-                    detail: run.status_message.clone(),
-                    error: None,
-                    updated_at_ms: normalize_epoch_ms(desktop_state::now() as i64),
-                });
-            }
-        }
-        thread_local! {
-            static TRIAGE_CACHE: std::cell::RefCell<
-                Option<(u64, usize, Vec<cnx_app::triage_inbox::CrossProjectTriageItem>)>,
-            > = const { std::cell::RefCell::new(None) };
-        }
-        let bucket = desktop_state::now() / 4;
-        let active_ws = self.active_workspace_dir();
-        let items = TRIAGE_CACHE.with(|slot| {
-            let mut guard = slot.borrow_mut();
-            if let Some((b, ov_len, cached)) = guard.as_ref() {
-                if *b == bucket && *ov_len == live_overlays.len() {
-                    return cached.clone();
-                }
-            }
-            let loaded = cnx_app::triage_inbox::collect_cross_project_triage_inbox_in_root(
-                &desktop_state::state_root(),
-                std::slice::from_ref(&active_ws),
-                &live_overlays,
-                8,
-            );
-            *guard = Some((bucket, live_overlays.len(), loaded.clone()));
-            loaded
-        });
-
         if items.is_empty() {
             return None;
         }
         let is_zh = self.language == Language::Chinese;
+        let clearable_records: Vec<(String, std::path::PathBuf, String, bool)> = items
+            .iter()
+            .filter(|item| {
+                !matches!(
+                    item.urgency,
+                    cnx_app::triage_inbox::TriageUrgency::PendingDecision
+                )
+            })
+            .map(|item| {
+                (
+                    triage_item_dismiss_key(item),
+                    item.workspace_dir.clone(),
+                    item.session_id.clone(),
+                    matches!(
+                        item.urgency,
+                        cnx_app::triage_inbox::TriageUrgency::FailedRun
+                    ),
+                )
+            })
+            .collect();
+        let has_clearable = !clearable_records.is_empty();
         Some(
             div()
                 .id("cross-project-urgency-triage-deck")
@@ -1201,6 +1349,7 @@ impl PiDesktopApp {
                         .h_flex()
                         .items_center()
                         .justify_between()
+                        .gap_2()
                         .child(
                             div()
                                 .text_size(self.ui_text(13.))
@@ -1213,13 +1362,38 @@ impl PiDesktopApp {
                         )
                         .child(
                             div()
-                                .px(px(7.))
-                                .py(px(1.))
-                                .rounded_full()
-                                .bg(rgba(c.card_user_bg))
-                                .text_size(px(11.))
-                                .text_color(rgba(c.foreground_subtle))
-                                .child(items.len().to_string()),
+                                .h_flex()
+                                .items_center()
+                                .gap_2()
+                                .when(has_clearable, |row| {
+                                    row.child(
+                                        Button::new("triage-clear-finished")
+                                            .ghost()
+                                            .xsmall()
+                                            .child(self.tr("清除已结束项", "Clear Resolved"))
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                for (k, ws, sid, is_failed) in &clearable_records {
+                                                    this.dismiss_triage_item_record(
+                                                        k.clone(),
+                                                        ws,
+                                                        sid,
+                                                        *is_failed,
+                                                    );
+                                                }
+                                                cx.notify();
+                                            })),
+                                    )
+                                })
+                                .child(
+                                    div()
+                                        .px(px(7.))
+                                        .py(px(1.))
+                                        .rounded_full()
+                                        .bg(rgba(c.card_user_bg))
+                                        .text_size(px(11.))
+                                        .text_color(rgba(c.foreground_subtle))
+                                        .child(items.len().to_string()),
+                                ),
                         ),
                 )
                 .children(items.into_iter().enumerate().map(|(idx, item)| {
@@ -1233,6 +1407,17 @@ impl PiDesktopApp {
                     };
                     let target_ws = item.workspace_dir.clone();
                     let target_sid = item.session_id.clone();
+                    let dismiss_key = triage_item_dismiss_key(&item);
+                    let dismiss_ws = item.workspace_dir.clone();
+                    let dismiss_sid = item.session_id.clone();
+                    let dismiss_is_failed = matches!(
+                        item.urgency,
+                        cnx_app::triage_inbox::TriageUrgency::FailedRun
+                    );
+                    let can_dismiss_row = !matches!(
+                        item.urgency,
+                        cnx_app::triage_inbox::TriageUrgency::PendingDecision
+                    );
                     div()
                         .id(SharedString::from(format!("triage-row-{idx}")))
                         .px_3()
@@ -1293,19 +1478,51 @@ impl PiDesktopApp {
                                 }),
                         )
                         .child(
-                            Button::new(format!("triage-jump-{idx}"))
-                                .secondary()
-                                .xsmall()
-                                .child(self.tr("直达处理", "Jump"))
-                                .on_click(cx.listener(move |this, _, window, cx| {
-                                    this.sidebar.selected_nav = "chat";
-                                    if target_ws.is_dir() && target_ws != this.workspace_dir {
-                                        this.select_project(Some(target_ws.clone()), window, cx);
-                                    }
-                                    if this.session_ref(&target_sid).is_some() {
-                                        this.activate_conversation(&target_sid, window, cx);
-                                    }
-                                })),
+                            div()
+                                .h_flex()
+                                .items_center()
+                                .gap_1()
+                                .child(
+                                    Button::new(format!("triage-jump-{idx}"))
+                                        .secondary()
+                                        .xsmall()
+                                        .child(self.tr("直达处理", "Jump"))
+                                        .on_click(cx.listener(move |this, _, window, cx| {
+                                            this.sidebar.selected_nav = "chat";
+                                            if target_ws.is_dir() && target_ws != this.workspace_dir
+                                            {
+                                                this.select_project(
+                                                    Some(target_ws.clone()),
+                                                    window,
+                                                    cx,
+                                                );
+                                            }
+                                            if this.session_ref(&target_sid).is_some() {
+                                                this.activate_conversation(&target_sid, window, cx);
+                                            }
+                                        })),
+                                )
+                                .when(can_dismiss_row, |row| {
+                                    row.child(
+                                        Button::new(format!("triage-dismiss-{idx}"))
+                                            .ghost()
+                                            .xsmall()
+                                            .icon(Glyph::X)
+                                            .tooltip(self.tr("忽略此条记录", "Dismiss item"))
+                                            .accessibility_label(
+                                                self.tr("忽略此条记录", "Dismiss item"),
+                                            )
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                this.dismiss_triage_item_record(
+                                                    dismiss_key.clone(),
+                                                    &dismiss_ws,
+                                                    &dismiss_sid,
+                                                    dismiss_is_failed,
+                                                );
+                                                cx.notify();
+                                            })),
+                                    )
+                                }),
                         )
                 }))
                 .into_any_element(),

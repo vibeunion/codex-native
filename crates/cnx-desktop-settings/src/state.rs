@@ -92,6 +92,7 @@ pub struct SettingsUiState {
     pub settings_expanded_cards: HashSet<&'static str>,
     pub settings_saved: bool,
     pub settings_error: String,
+    pub general_category_filter: u8,
     pub extensions_tab: usize,
     pub usage_tab: usize,
     pub subagent_form_open: bool,
@@ -225,6 +226,7 @@ impl SettingsUiState {
             settings_expanded_cards: HashSet::new(),
             settings_saved: false,
             settings_error: String::new(),
+            general_category_filter: 0,
             extensions_tab: 0,
             usage_tab: 0,
             subagent_form_open: false,
@@ -291,6 +293,8 @@ pub struct ProviderUiState {
     pub ccswitch_preview: Option<cnx_runtime::ccswitch::CcswitchCodexProvider>,
     pub ccswitch_activate: bool,
     pub ccswitch_error: String,
+    pub active_model_picker_open: bool,
+    pub active_model_picker_cursor: usize,
 }
 
 impl StateSlot for ProviderUiState {
@@ -430,6 +434,8 @@ impl ProviderUiState {
             ccswitch_preview: None,
             ccswitch_activate: false,
             ccswitch_error: String::new(),
+            active_model_picker_open: false,
+            active_model_picker_cursor: 0,
         }
     }
 }
@@ -790,7 +796,15 @@ impl SyncRemoteState {
             ),
             memory_title_input: new_input(t.ph_memory_title, window, cx),
             memory_content_input: new_input(t.ph_memory_content, window, cx),
-            memory_search_input: new_input("Filter memories...", window, cx),
+            memory_search_input: new_input(
+                if t.settings == "设置" {
+                    "过滤记忆…"
+                } else {
+                    "Filter memories..."
+                },
+                window,
+                cx,
+            ),
             memory_edit_title_input: new_input(t.ph_memory_title, window, cx),
             memory_edit_content_input: new_input(t.ph_memory_content, window, cx),
             remote_ctrl_port_input: new_prefilled_input(

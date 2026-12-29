@@ -41,7 +41,8 @@ pub(crate) fn should_fallback_dcomp_from_sentinel(
 ) -> bool {
     sentinel.safe_mode_recommended
         || sentinel.safe_mode_active
-        || (sentinel.in_progress && sentinel.consecutive_unclean_starts >= 2)
+        || sentinel.consecutive_unclean_starts
+            >= cnx_app::crash_sentinel::CRASH_LOOP_SAFE_MODE_THRESHOLD
 }
 
 #[cfg(any(target_os = "windows", test))]
@@ -479,6 +480,11 @@ pub(crate) fn install_panic_hook() {
                 std::env::consts::ARCH,
             );
             tracing::error!("Unhandled panic on thread '{thread_name}' at {location}: {message}");
+            cnx_app::crash_sentinel::record_signal_breadcrumb_in_root(
+                &desktop_state::state_root(),
+                &format!("rust_panic@{location}: {message}"),
+                unix_secs,
+            );
             if let Some(crash_path) = last_crash_log_path() {
                 if let Some(parent) = crash_path.parent() {
                     let _ = std::fs::create_dir_all(parent);
@@ -1305,13 +1311,13 @@ mod tests {
         let clean = cnx_app::crash_sentinel::CrashSentinelState::default();
         assert!(!should_fallback_dcomp_from_sentinel(&clean));
         let first_normal_start = cnx_app::crash_sentinel::CrashSentinelState {
-            consecutive_unclean_starts: 1,
+            consecutive_unclean_starts: 0,
             in_progress: true,
             ..Default::default()
         };
         assert!(!should_fallback_dcomp_from_sentinel(&first_normal_start));
         let unclean = cnx_app::crash_sentinel::CrashSentinelState {
-            consecutive_unclean_starts: 2,
+            consecutive_unclean_starts: 1,
             in_progress: true,
             ..Default::default()
         };

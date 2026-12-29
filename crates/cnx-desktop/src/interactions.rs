@@ -531,6 +531,22 @@ impl PiDesktopApp {
     pub fn new_conversation(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.save_active_session_draft(cx);
         self.sync_current_thread_note_from_input(cx);
+        let pruned = self.prune_inactive_blank_skeletons();
+        if self.session.is_ephemeral_blank_skeleton()
+            && !self.session_has_unsent_draft_payload(&self.session.id)
+            && !self.is_session_executing(&self.session.id)
+        {
+            self.settings_ui.show_settings = false;
+            self.sidebar.selected_nav = "chat";
+            self.input_state
+                .update(cx, |input, cx| input.focus(window, cx));
+            if pruned {
+                self.persist_active_session();
+                cx.emit(projects::ProjectEvent::RefreshTree);
+            }
+            cx.notify();
+            return;
+        }
         self.project_nav.project_navigation_generation = self
             .project_nav
             .project_navigation_generation
@@ -671,6 +687,9 @@ impl PiDesktopApp {
             id,
         ) {
             return false;
+        }
+        if self.prune_inactive_blank_skeletons() {
+            cx.emit(projects::ProjectEvent::RefreshTree);
         }
         if !self.session.engine.is_compiled() {
             self.session.set_engine(cnx_runtime::EngineKind::default());

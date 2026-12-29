@@ -971,12 +971,11 @@ impl DesktopShell {
                 .filter(|s| {
                     app.is_session_executing(&s.id)
                         || s.message_count > 0
-                        || s.has_draft
                         || app.session_has_unsent_draft_payload(&s.id)
                 })
                 .map(|s| {
                     let state = app.task_states.get(&s.id);
-                    let has_draft = s.has_draft || app.session_has_unsent_draft_payload(&s.id);
+                    let has_draft = app.session_has_unsent_draft_payload(&s.id);
                     let (initiator, initiator_label) = app.sidebar_effective_initiator(
                         &s.id,
                         s.initiator,

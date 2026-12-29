@@ -270,6 +270,7 @@ fn popout_window_options(
 ) -> WindowOptions {
     WindowOptions {
         window_bounds: Some(WindowBounds::Windowed(Bounds::centered(None, win_size, cx))),
+        kind: gpui::WindowKind::Normal,
         focus: true,
         show: true,
         is_resizable: true,

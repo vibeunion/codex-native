@@ -910,6 +910,32 @@ fn extract_path_error_target(raw: &str) -> Option<(&'static str, String)> {
     None
 }
 
+pub(crate) fn looks_like_unflagged_tool_error(raw_output: &str) -> bool {
+    let trimmed = raw_output.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    if trimmed.starts_with("Error: ")
+        || trimmed.starts_with("Command failed")
+        || trimmed.contains("Traceback (most recent call last):")
+    {
+        return true;
+    }
+    for marker in ["[process exited with code ", "[exit code "] {
+        if let Some(idx) = trimmed.rfind(marker) {
+            let after = &trimmed[idx + marker.len()..];
+            let code_str: String = after
+                .chars()
+                .take_while(|c| *c == '-' || c.is_ascii_digit())
+                .collect();
+            if !code_str.is_empty() && code_str != "0" {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 pub(crate) fn parse_structured_tool_error(
     tool_name: &str,
     raw_output: &str,

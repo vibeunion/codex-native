@@ -588,66 +588,264 @@ impl PiDesktopApp {
             ))
             .child(div().h(px(1.)).bg(rgba(c.settings_border)))
             .child({
+                let is_zh = self.language == Language::Chinese;
                 let sb_cfg = self.effective_sandbox_config();
+                let unisolated = sb_cfg.mode == cnx_runtime::SandboxMode::FullAccess;
                 let degraded = cnx_runtime::is_sandbox_degraded(sb_cfg.clone());
-                let summary = cnx_runtime::sandbox_status_summary(
-                    sb_cfg,
-                    self.language == Language::Chinese,
-                );
-                setting_row(
-                    self.tr("当前隔离后端状态", "Active Enforcement Backend"),
+                let warn_status = unisolated || degraded;
+                let summary = cnx_runtime::sandbox_status_summary(sb_cfg.clone(), is_zh);
+                let configured_mode = self.preferences.sandbox_mode;
+                let mode_overridden = sb_cfg.mode != configured_mode;
+                let mut probe_cfg = sb_cfg.clone();
+                probe_cfg.mode = cnx_runtime::SandboxMode::WorkspaceWrite;
+                let host_capability = cnx_runtime::sandbox_status_summary(probe_cfg, is_zh);
+                let eff_policy = self.effective_policy_profile_for_session(&self.session.id);
+                let plan_active = self.plan_mode_sessions.contains(&self.session.id);
+                let override_reason = if eff_policy == cnx_runtime::PolicyProfile::PiUnrestricted
+                    && sb_cfg.mode == cnx_runtime::SandboxMode::FullAccess
+                {
                     self.tr(
-                        "展示当前操作系统实际生效的沙箱机制与降级检测状态。",
-                        "Live OS-level sandbox enforcement and degradation status.",
-                    ),
-                    div()
-                        .px(px(8.))
-                        .py(px(3.))
-                        .rounded(px(6.))
-                        .bg(rgba(if degraded {
-                            c.destructive_surface
-                        } else {
-                            c.card_user_bg
-                        }))
-                        .text_size(self.ui_text(12.))
-                        .text_color(rgb(if degraded {
-                            c.workflow_error
-                        } else {
-                            c.accent_green
-                        }))
-                        .child(summary)
-                        .into_any_element(),
-                    false,
-                    c,
-                )
+                        "原因：当前处于 YOLO 免审批策略，会将沙箱自动提升为「完全访问（无沙箱隔离）」。",
+                        "Cause: Active YOLO unrestricted approval policy promotes sandbox mode to Full Access (unisolated).",
+                    )
+                } else if plan_active && sb_cfg.mode == cnx_runtime::SandboxMode::ReadOnly {
+                    self.tr(
+                        "原因：当前会话处于计划模式（Plan Mode），强制锁定为只读沙箱。",
+                        "Cause: Active session is in Plan Mode, enforcing a Read-Only sandbox.",
+                    )
+                } else if self.session.sandbox_mode_override.is_some() {
+                    self.tr(
+                        "原因：当前会话单独设置了沙箱模式覆写。",
+                        "Cause: Current session has an explicit sandbox mode override.",
+                    )
+                } else {
+                    self.tr(
+                        "原因：当前工作区在「当前项目覆写」中单独指定了沙箱模式。",
+                        "Cause: Current workspace specifies a project-level sandbox override.",
+                    )
+                };
+                let cfg_lbl = if is_zh {
+                    configured_mode.label_zh()
+                } else {
+                    configured_mode.label_en()
+                };
+                let eff_lbl = if is_zh {
+                    sb_cfg.mode.label_zh()
+                } else {
+                    sb_cfg.mode.label_en()
+                };
+                let mismatch_headline = if is_zh {
+                    format!("全局配置为「{cfg_lbl}」，但当前实际生效为「{eff_lbl}」")
+                } else {
+                    format!("Configured as \"{cfg_lbl}\", but currently effective as \"{eff_lbl}\"")
+                };
+                let host_cap_line = if is_zh {
+                    format!("本机可用底层隔离机制：{host_capability}")
+                } else {
+                    format!("Available OS isolation backend: {host_capability}")
+                };
+
+                div()
+                    .v_flex()
+                    .w_full()
+                    .child(setting_row(
+                        self.tr("当前隔离后端状态", "Active Enforcement Backend"),
+                        self.tr(
+                            "展示当前操作系统实际生效的沙箱机制与降级检测状态。",
+                            "Live OS-level sandbox enforcement and degradation status.",
+                        ),
+                        div()
+                            .px(px(8.))
+                            .py(px(3.))
+                            .rounded(px(6.))
+                            .bg(rgba(if warn_status {
+                                c.destructive_surface
+                            } else {
+                                c.card_user_bg
+                            }))
+                            .text_size(self.ui_text(12.))
+                            .font_medium()
+                            .text_color(rgb(if warn_status {
+                                c.workflow_error
+                            } else {
+                                c.accent_green
+                            }))
+                            .child(summary)
+                            .into_any_element(),
+                        false,
+                        c,
+                    ))
+                    .when(mode_overridden, |col| {
+                        let can_restore_isolation = unisolated
+                            && configured_mode != cnx_runtime::SandboxMode::FullAccess;
+                        col.child(
+                            div()
+                                .id("sandbox-effective-mismatch-banner")
+                                .mx_4()
+                                .mb_3()
+                                .p_3()
+                                .rounded(px(10.))
+                                .border_1()
+                                .border_color(rgb(if unisolated {
+                                    c.workflow_error
+                                } else {
+                                    c.link
+                                }))
+                                .bg(rgba(if unisolated {
+                                    c.destructive_surface
+                                } else {
+                                    c.card_user_bg
+                                }))
+                                .h_flex()
+                                .flex_wrap()
+                                .items_center()
+                                .justify_between()
+                                .gap_3()
+                                .child(
+                                    div()
+                                        .v_flex()
+                                        .flex_1()
+                                        .min_w(px(240.))
+                                        .gap(px(3.))
+                                        .child(
+                                            div()
+                                                .text_size(self.ui_text(12.5))
+                                                .font_semibold()
+                                                .text_color(rgb(if unisolated {
+                                                    c.workflow_error
+                                                } else {
+                                                    c.text_primary
+                                                }))
+                                                .child(mismatch_headline),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_size(self.ui_text(12.))
+                                                .text_color(rgb(c.text_primary))
+                                                .child(override_reason),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_size(px(11.5))
+                                                .text_color(rgba(c.foreground_subtle))
+                                                .child(host_cap_line),
+                                        ),
+                                )
+                                .when(can_restore_isolation, |banner| {
+                                    banner.child(
+                                        Button::new("restore-sandbox-isolation")
+                                            .primary()
+                                            .small()
+                                            .child(self.tr("恢复沙箱隔离", "Restore Sandbox Isolation"))
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                if this.preferences.policy_profile
+                                                    == cnx_runtime::PolicyProfile::PiUnrestricted
+                                                {
+                                                    this.preferences.policy_profile =
+                                                        cnx_runtime::PolicyProfile::PiBalanced;
+                                                }
+                                                if this.project_overrides.policy_profile
+                                                    == Some(cnx_runtime::PolicyProfile::PiUnrestricted)
+                                                {
+                                                    this.project_overrides.policy_profile = None;
+                                                }
+                                                if this.project_overrides.sandbox_mode
+                                                    == Some(cnx_runtime::SandboxMode::FullAccess)
+                                                {
+                                                    this.project_overrides.sandbox_mode = None;
+                                                }
+                                                this.session.policy_profile_override = None;
+                                                this.session.sandbox_mode_override = None;
+                                                let sid = this.session.id.clone();
+                                                if let Some(sum) = this.session_summaries.get_mut(&sid) {
+                                                    sum.policy_profile_override = None;
+                                                    sum.sandbox_mode_override = None;
+                                                }
+                                                this.persist_active_session();
+                                                cx.notify();
+                                            })),
+                                    )
+                                }),
+                        )
+                    })
             });
+        let has_any_project_override = self.project_overrides.reasoning_effort.is_some()
+            || self.project_overrides.sandbox_mode.is_some()
+            || self.project_overrides.model.is_some()
+            || self.project_overrides.policy_profile.is_some();
         let overrides_card = card(c)
+            .border_color(rgba((c.link << 8) | 0x66))
             .child(
                 div()
                     .px_4()
                     .py_3()
-                    .v_flex()
-                    .gap(px(4.))
+                    .bg(rgba((c.link << 8) | 0x10))
+                    .h_flex()
+                    .flex_wrap()
+                    .items_center()
+                    .justify_between()
+                    .gap_3()
                     .child(
                         div()
-                            .text_size(self.ui_text(14.))
-                            .font_semibold()
-                            .text_color(rgb(c.text_primary))
-                            .child(format!(
-                                "{} · {}",
-                                self.tr("当前项目覆写", "Project Overrides"),
-                                self.workspace_name()
-                            )),
+                            .v_flex()
+                            .flex_1()
+                            .min_w(px(220.))
+                            .gap(px(4.))
+                            .child(
+                                div()
+                                    .h_flex()
+                                    .flex_wrap()
+                                    .items_center()
+                                    .gap(px(8.))
+                                    .child(
+                                        div()
+                                            .text_size(self.ui_text(14.))
+                                            .font_semibold()
+                                            .text_color(rgb(c.text_primary))
+                                            .child(self.tr("当前项目覆写", "Project Overrides")),
+                                    )
+                                    .child(
+                                        div()
+                                            .px(px(7.))
+                                            .py(px(2.))
+                                            .rounded(px(6.))
+                                            .bg(rgba((c.link << 8) | 0x22))
+                                            .text_size(px(11.))
+                                            .font_medium()
+                                            .text_color(rgb(c.link))
+                                            .child(format!(
+                                                "{} · {}",
+                                                self.tr("仅当前工作区生效", "Workspace Scoped"),
+                                                self.workspace_name()
+                                            )),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .text_size(self.ui_text(12.))
+                                    .text_color(rgba(c.foreground_subtle))
+                                    .child(self.tr(
+                                        "以下覆写仅作用于当前工作区仓库，不会改动其他项目的全局默认配置；选择「继承全局」即可回退。",
+                                        "These overrides apply only to the active workspace repository without altering global defaults.",
+                                    )),
+                            ),
                     )
-                    .child(
-                        div()
-                            .text_size(self.ui_text(12.))
-                            .text_color(rgba(c.foreground_subtle))
-                            .child(self.tr(
-                                "仅对当前仓库生效；选「继承全局」将回退到默认设置。",
-                                "Scoped only to this workspace repository; choose Inherit to use global defaults.",
-                            )),
-                    ),
+                    .when(has_any_project_override, |hdr| {
+                        hdr.child(
+                            Button::new("proj-overrides-reset-all")
+                                .secondary()
+                                .xsmall()
+                                .child(self.tr("全部恢复继承全局", "Reset All to Global"))
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.project_overrides.reasoning_effort = None;
+                                    this.project_overrides.sandbox_mode = None;
+                                    this.project_overrides.model = None;
+                                    this.project_overrides.policy_profile = None;
+                                    this.persist_active_session();
+                                    cx.notify();
+                                })),
+                        )
+                    }),
             )
             .child(div().h(px(1.)).bg(rgba(c.settings_border)))
             .child(setting_row(
@@ -926,17 +1124,66 @@ impl PiDesktopApp {
                 c,
             ));
         let runtime_engine_card = self.general_runtime_engine_card(c, cx);
+        let search_active = !self
+            .settings_ui
+            .settings_search_input
+            .read(cx)
+            .value()
+            .trim()
+            .is_empty();
+        let cat = if search_active {
+            0
+        } else {
+            self.settings_ui.general_category_filter
+        };
+        let show_core = matches!(cat, 0 | 1);
+        let show_sandbox = matches!(cat, 0 | 2);
+        let show_permissions = matches!(cat, 0 | 3);
+        let show_overrides = matches!(cat, 0 | 4);
+        let cat_pills: [(u8, &str, &str); 5] = [
+            (0, "全部", "All"),
+            (1, "核心与界面", "Core & UI"),
+            (2, "执行沙箱", "Sandbox"),
+            (3, "系统权限", "Permissions"),
+            (4, "当前项目覆写", "Project Overrides"),
+        ];
+        let category_bar = div()
+            .id("general-settings-category-nav")
+            .h_flex()
+            .flex_wrap()
+            .items_center()
+            .gap(px(6.))
+            .children(cat_pills.into_iter().map(|(code, zh, en)| {
+                chip_button(
+                    format!("general-cat-pill-{code}"),
+                    cat == code,
+                    self.tr(zh, en),
+                    small_text,
+                    primary,
+                    c,
+                )
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.settings_ui.general_category_filter = code;
+                    cx.notify();
+                }))
+            }));
+
         div()
             .v_flex()
             .gap(px(16.))
-            .when_some(runtime_engine_card, |col, engine_card| {
-                col.child(engine_card)
+            .when(!search_active, |col| col.child(category_bar))
+            .when_some(
+                runtime_engine_card.filter(|_| show_core),
+                |col, engine_card| col.child(engine_card),
+            )
+            .when(show_core, |col| {
+                col.child(general_card).child(personality_and_worktree_card)
             })
-            .child(general_card)
-            .child(personality_and_worktree_card)
-            .child(security_card)
-            .child(self.permissions_settings_card(c, cx))
-            .child(overrides_card)
+            .when(show_sandbox, |col| col.child(security_card))
+            .when(show_permissions, |col| {
+                col.child(self.permissions_settings_card(c, cx))
+            })
+            .when(show_overrides, |col| col.child(overrides_card))
             .into_any_element()
     }
 

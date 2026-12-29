@@ -258,6 +258,8 @@ impl PiDesktopApp {
     pub fn toggle_voice_input(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.native_ui.voice_input.is_active() {
             self.native_ui.voice_status = voice_input::VoiceStatus::Transcribing;
+            self.overlay_ui.voice_recording_started_at = None;
+            self.status_message = self.tr("正在转写语音…", "Transcribing voice input…").into();
             self.native_ui.voice_input.stop();
             cx.notify();
             return;
@@ -286,10 +288,12 @@ impl PiDesktopApp {
         match self.native_ui.voice_input.start() {
             Ok(()) => {
                 self.native_ui.voice_status = voice_input::VoiceStatus::Recording;
+                self.overlay_ui.voice_recording_started_at = Some(std::time::Instant::now());
+                self.overlay_ui.voice_received_transcript = false;
                 self.status_message = self
                     .tr(
-                        "正在录音，点击麦克风停止",
-                        "Recording; click the microphone to stop",
+                        "正在录音（上限 05:00），点击停止并转写",
+                        "Recording (max 05:00); click to stop and transcribe",
                     )
                     .into();
                 self.poll_voice_events(window, cx);
@@ -297,6 +301,8 @@ impl PiDesktopApp {
             Err(error) => {
                 let message = voice_input::localize_voice_error(&error.to_string(), chinese);
                 self.aux_ui.voice_prefix = None;
+                self.overlay_ui.voice_recording_started_at = None;
+                self.overlay_ui.voice_received_transcript = false;
                 self.native_ui.voice_status = voice_input::VoiceStatus::Error(message.clone());
                 self.status_message = message.clone();
                 self.push_toast(
@@ -313,16 +319,47 @@ impl PiDesktopApp {
     }
 
     pub(super) fn poll_voice_events(&mut self, _: &mut Window, cx: &mut Context<Self>) {
+        const MAX_VOICE_RECORDING_SECS: u64 = 300;
         let controller = self.native_ui.voice_input.clone();
+        let mut tick_counter: u32 = 0;
         cx.spawn(async move |this, cx| loop {
             cx.background_executor()
                 .timer(Duration::from_millis(60))
                 .await;
+            tick_counter = tick_counter.wrapping_add(1);
             let events = controller.drain_events();
             if events.is_empty() {
                 if this.upgrade().is_none() {
                     controller.stop();
                     break;
+                }
+                // Refresh MM:SS recording timer ~4x/sec and enforce the 5-minute auto-stop cap.
+                if tick_counter.is_multiple_of(4) && controller.is_active() {
+                    let _ = this.update_in(cx, |this, _, cx| {
+                        if let Some(started) = this.overlay_ui.voice_recording_started_at {
+                            if started.elapsed().as_secs() >= MAX_VOICE_RECORDING_SECS {
+                                this.overlay_ui.voice_recording_started_at = None;
+                                this.native_ui.voice_status =
+                                    voice_input::VoiceStatus::Transcribing;
+                                let msg = this
+                                    .tr(
+                                        "录音已达 5 分钟上限，已自动停止并开始转写",
+                                        "Reached 5-minute recording limit; stopping and transcribing",
+                                    )
+                                    .to_string();
+                                this.status_message = msg.clone();
+                                this.push_toast(
+                                    crate::toast_stack::ToastKind::Info,
+                                    this.tr("已自动停止录音", "Recording auto-stopped")
+                                        .to_string(),
+                                    Some(msg),
+                                    cx,
+                                );
+                                this.native_ui.voice_input.stop();
+                            }
+                            cx.notify();
+                        }
+                    });
                 }
                 continue;
             }
@@ -359,6 +396,9 @@ impl PiDesktopApp {
     ) {
         match event {
             voice_input::VoiceEvent::Transcript { text, .. } => {
+                if !text.trim().is_empty() {
+                    self.overlay_ui.voice_received_transcript = true;
+                }
                 let prefix = self.aux_ui.voice_prefix.as_deref().unwrap_or_default();
                 let composed = voice_input::compose_transcript(prefix, &text);
                 self.input_state.update(cx, |input, cx| {
@@ -370,10 +410,13 @@ impl PiDesktopApp {
                     .drafts
                     .insert(self.session.id.clone(), composed);
                 self.persist_active_session();
-                self.native_ui.voice_status = voice_input::VoiceStatus::Transcribing;
+                if !self.native_ui.voice_input.is_active() {
+                    self.native_ui.voice_status = voice_input::VoiceStatus::Transcribing;
+                }
                 self.focus_composer(window, cx);
             }
             voice_input::VoiceEvent::Error(error) => {
+                self.overlay_ui.voice_recording_started_at = None;
                 let message =
                     voice_input::localize_voice_error(&error, self.language == Language::Chinese);
                 self.native_ui.voice_status = voice_input::VoiceStatus::Error(message.clone());
@@ -386,13 +429,36 @@ impl PiDesktopApp {
                 );
             }
             voice_input::VoiceEvent::Finished => {
+                self.overlay_ui.voice_recording_started_at = None;
                 if !matches!(
                     self.native_ui.voice_status,
                     voice_input::VoiceStatus::Error(_)
                 ) {
                     self.native_ui.voice_status = voice_input::VoiceStatus::Idle;
-                    self.status_message.clear();
+                    if self.overlay_ui.voice_received_transcript {
+                        self.status_message = self
+                            .tr(
+                                "语音转写完成，已填入输入框",
+                                "Voice transcription added to composer",
+                            )
+                            .into();
+                    } else {
+                        let empty_msg = self
+                            .tr(
+                                "未识别到有效语音（静音或录音过短）",
+                                "No speech detected (silent or recording too short)",
+                            )
+                            .to_string();
+                        self.status_message = empty_msg.clone();
+                        self.push_toast(
+                            crate::toast_stack::ToastKind::Info,
+                            self.tr("未识别到语音", "No speech detected").to_string(),
+                            Some(empty_msg),
+                            cx,
+                        );
+                    }
                 }
+                self.overlay_ui.voice_received_transcript = false;
                 self.aux_ui.voice_prefix = None;
             }
         }
@@ -603,6 +669,14 @@ impl PiDesktopApp {
                 (&sr.marketplace_search_input, t.market_search_placeholder),
                 (&sr.memory_title_input, t.ph_memory_title),
                 (&sr.memory_content_input, t.ph_memory_content),
+                (
+                    &sr.memory_search_input,
+                    if language == Language::Chinese {
+                        "过滤记忆…"
+                    } else {
+                        "Filter memories..."
+                    },
+                ),
             ] {
                 field.update(cx, |input, cx| input.set_placeholder(ph, window, cx));
             }

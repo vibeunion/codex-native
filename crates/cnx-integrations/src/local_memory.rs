@@ -267,9 +267,29 @@ fn is_recurring_verify_command(cmd: &str) -> bool {
     .any(|pat| trimmed.starts_with(pat))
 }
 
+fn text_prefers_chinese(text: &str) -> bool {
+    text.chars().any(|ch| {
+        matches!(
+            ch as u32,
+            0x4E00..=0x9FFF | 0x3400..=0x4DBF | 0xF900..=0xFAFF
+        )
+    })
+}
+
+fn session_prefers_chinese(session: &Session) -> bool {
+    if text_prefers_chinese(&session.title) {
+        return true;
+    }
+    session
+        .messages
+        .iter()
+        .any(|m| m.role == Role::User && text_prefers_chinese(&m.content))
+}
+
 /// Distills durable user preferences and recurring project test/lint commands from a session.
 pub fn distill_session_memories(session: &Session, workspace_key: &str) -> Vec<MemoryItem> {
     let now = unix_secs();
+    let is_zh = session_prefers_chinese(session);
     let mut distilled = Vec::new();
     let mut seq = 0usize;
 
@@ -303,14 +323,23 @@ pub fn distill_session_memories(session: &Session, workspace_key: &str) -> Vec<M
                         if is_recurring_verify_command(cmd) {
                             let clean = redact_sensitive_text(cmd.trim());
                             seq += 1;
+                            let (title, content) = if is_zh {
+                                (
+                                    "项目校验命令".to_string(),
+                                    format!("在此仓库验证代码改动时运行 `{clean}`。"),
+                                )
+                            } else {
+                                (
+                                    "Project check command".to_string(),
+                                    format!("Run `{clean}` to verify changes in this repository."),
+                                )
+                            };
                             distilled.push(MemoryItem {
                                 id: format!("mem-{now}-{seq}"),
                                 scope: MemoryScope::Workspace,
                                 workspace_key: Some(workspace_key.to_string()),
-                                title: "Project check command".into(),
-                                content: format!(
-                                    "Run `{clean}` to verify changes in this repository."
-                                ),
+                                title,
+                                content,
                                 pinned: false,
                                 updated_at: now,
                             });
@@ -616,11 +645,16 @@ pub fn build_phase1_rollout_extraction_prompt(
     if transcript.trim().is_empty() {
         return None;
     }
+    let lang_rule = if session_prefers_chinese(session) {
+        "Write `rollout_summary` and every memory `title` and `content` in natural Simplified Chinese (preserve exact CLI commands, file paths, and code identifiers; keep `rollout_slug` in ASCII kebab-case)."
+    } else {
+        "Write `rollout_summary` and every memory `title` and `content` in the primary natural language used by the user in the transcript."
+    };
     Some(format!(
         "Analyze this coding session in workspace `{workspace_key}` and extract ONLY durable, \
          high-signal engineering memories (user corrections, coding conventions, architectural invariants, \
          recurring build/test commands, or explicit user preferences). Skip transient one-off chatter \
-         and never include secrets.\n\n\
+         and never include secrets. {lang_rule}\n\n\
          Respond with ONLY valid JSON matching this schema:\n\
          {{\n\
            \"rollout_slug\": \"kebab-case-3-to-6-words\",\n\
@@ -715,11 +749,22 @@ pub fn build_phase2_consolidation_prompt(
         };
         incoming_block.push_str(&format!("- [{scope_str}] {}: {}\n", m.title, m.content));
     }
+    let is_zh = relevant_existing
+        .iter()
+        .copied()
+        .chain(incoming.iter())
+        .any(|m| text_prefers_chinese(&m.title) || text_prefers_chinese(&m.content));
+    let lang_rule = if is_zh {
+        "4. Write all `merged_memories` (`title` and `content`) and `consolidated_summary` in natural Simplified Chinese (preserving exact CLI commands and code identifiers).\n\n"
+    } else {
+        "\n"
+    };
     Some(format!(
         "Consolidate existing and newly extracted memories for workspace `{workspace_key}`.\n\
          1. Identify any existing UNPINNED memory IDs that are stale, redundant, or contradicted by newer memories (`supersedes_ids`). NEVER list any `[PINNED - DO NOT SUPERSEDE]` ID.\n\
          2. Return `merged_memories` containing ONLY the deduplicated new/updated facts that should be added.\n\
-         3. Write `consolidated_summary`: a clean Markdown `# Memory Summary` with `## Preferences & Rules` and `## Project Architecture & Verification` sections.\n\n\
+         3. Write `consolidated_summary`: a clean Markdown `# Memory Summary` with `## Preferences & Rules` and `## Project Architecture & Verification` sections.\n\
+         {lang_rule}\
          Respond with ONLY valid JSON:\n\
          {{\n\
            \"supersedes_ids\": [\"mem-old-1\"],\n\
@@ -1026,7 +1071,7 @@ mod tests {
 
         let md_path = export_workspace_memory_md(dir.path(), &reloaded).unwrap();
         let md = std::fs::read_to_string(md_path).unwrap();
-        assert!(md.contains("Project check command"));
+        assert!(md.contains("项目校验命令"));
     }
 
     #[test]

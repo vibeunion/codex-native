@@ -5,7 +5,6 @@ use cnx_runtime::provider_registry::{
     wire_api_display_label, wire_api_endpoint_preview, ModelSource, WireApi, CHANNEL_PRESETS,
 };
 use cnx_runtime::{format_token_count_badge, ModelProbeErrorKind};
-use gpui_kit::component::menu::{DropdownMenu, PopupMenuItem};
 
 fn wire_api_short_badge(wire_api: WireApi) -> &'static str {
     match wire_api {
@@ -171,7 +170,6 @@ impl PiDesktopApp {
             .is_some_and(|caps| caps.vision.is_supported());
 
         let active_bar = {
-            let app = cx.entity().downgrade();
             let active_key = active_model.as_ref().map(|m| m.key.clone());
             let has_cred = self.has_active_model_credential();
             let title_text = match &active_model {
@@ -232,15 +230,73 @@ impl PiDesktopApp {
                 }
             };
 
+            let picker_open =
+                self.provider_ui.active_model_picker_open && !enabled_models.is_empty();
+            let picker_cursor = if enabled_models.is_empty() {
+                0
+            } else {
+                self.provider_ui
+                    .active_model_picker_cursor
+                    .min(enabled_models.len() - 1)
+            };
+            let enabled_models_for_keys = enabled_models.clone();
+            let enabled_models_for_list = enabled_models.clone();
+            let active_key_for_btn = active_key.clone();
+            let active_key_for_list = active_key.clone();
+
             card(c).child(
                 div()
-                    .px(px(16.))
-                    .py(px(12.))
-                    .h_flex()
-                    .flex_wrap()
-                    .items_center()
-                    .justify_between()
-                    .gap(px(12.))
+                    .v_flex()
+                    .w_full()
+                    .on_key_down(cx.listener(move |this, ev: &gpui::KeyDownEvent, window, cx| {
+                        if !this.provider_ui.active_model_picker_open
+                            || enabled_models_for_keys.is_empty()
+                        {
+                            return;
+                        }
+                        let len = enabled_models_for_keys.len();
+                        match ev.keystroke.key.as_str() {
+                            "down" | "arrowdown" => {
+                                this.provider_ui.active_model_picker_cursor =
+                                    (this.provider_ui.active_model_picker_cursor + 1) % len;
+                                cx.stop_propagation();
+                                cx.notify();
+                            }
+                            "up" | "arrowup" => {
+                                this.provider_ui.active_model_picker_cursor =
+                                    if this.provider_ui.active_model_picker_cursor == 0 {
+                                        len - 1
+                                    } else {
+                                        this.provider_ui.active_model_picker_cursor - 1
+                                    };
+                                cx.stop_propagation();
+                                cx.notify();
+                            }
+                            "enter" | "return" => {
+                                let idx = this.provider_ui.active_model_picker_cursor.min(len - 1);
+                                let key = enabled_models_for_keys[idx].0.clone();
+                                this.provider_ui.active_model_picker_open = false;
+                                this.select_managed_model(&key, window, cx);
+                                cx.stop_propagation();
+                                cx.notify();
+                            }
+                            "escape" => {
+                                this.provider_ui.active_model_picker_open = false;
+                                cx.stop_propagation();
+                                cx.notify();
+                            }
+                            _ => {}
+                        }
+                    }))
+                    .child(
+                        div()
+                            .px(px(16.))
+                            .py(px(12.))
+                            .h_flex()
+                            .flex_wrap()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(12.))
                     .child(
                         div()
                             .h_flex()
@@ -314,46 +370,47 @@ impl PiDesktopApp {
                             .items_center()
                             .gap(px(8.))
                             .when(!enabled_models.is_empty(), |row| {
+                                let initial_cursor = enabled_models
+                                    .iter()
+                                    .position(|(k, _, _)| {
+                                        active_key_for_btn.as_deref() == Some(k.as_str())
+                                    })
+                                    .unwrap_or(0);
                                 row.child(
                                     Button::new("active-model-switcher")
                                         .secondary()
                                         .small()
+                                        .selected(picker_open)
                                         .h(px(30.))
                                         .px(px(10.))
+                                        .accessibility_label(self.tr(
+                                            "切换当前活动模型（方向键选择，回车确认）",
+                                            "Switch active model (use arrow keys and Enter)",
+                                        ))
                                         .child(
                                             h_flex()
                                                 .items_center()
                                                 .gap(px(6.))
                                                 .text_size(small_text)
                                                 .child(self.tr("切换模型", "Switch model"))
-                                                .child(Icon::new(Glyph::ChevronDown).size(px(12.))),
+                                                .child(
+                                                    Icon::new(if picker_open {
+                                                        Glyph::ChevronUp
+                                                    } else {
+                                                        Glyph::ChevronDown
+                                                    })
+                                                    .size(px(12.)),
+                                                ),
                                         )
-                                        .dropdown_menu_with_anchor(
-                                            Anchor::BottomRight,
-                                            move |mut menu, _, _| {
-                                                for (key, display, src) in &enabled_models {
-                                                    let app = app.clone();
-                                                    let key_clone = key.clone();
-                                                    menu = menu.item(
-                                                        PopupMenuItem::new(format!(
-                                                            "{display} · {src}"
-                                                        ))
-                                                        .checked(
-                                                            active_key.as_deref()
-                                                                == Some(key.as_str()),
-                                                        )
-                                                        .on_click(move |_, window, cx| {
-                                                            let _ = app.update(cx, |this, cx| {
-                                                                this.select_managed_model(
-                                                                    &key_clone, window, cx,
-                                                                );
-                                                            });
-                                                        }),
-                                                    );
-                                                }
-                                                menu
-                                            },
-                                        ),
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.provider_ui.active_model_picker_open =
+                                                !this.provider_ui.active_model_picker_open;
+                                            if this.provider_ui.active_model_picker_open {
+                                                this.provider_ui.active_model_picker_cursor =
+                                                    initial_cursor;
+                                            }
+                                            cx.notify();
+                                        })),
                                 )
                             })
                             .child(
@@ -380,6 +437,113 @@ impl PiDesktopApp {
                                     })),
                             ),
                     ),
+                    )
+                    .when(picker_open, |panel| {
+                        panel.child(
+                            div()
+                                .id("active-model-picker-listbox")
+                                .border_t_1()
+                                .border_color(rgba(c.settings_border))
+                                .px(px(12.))
+                                .py(px(8.))
+                                .max_h(px(240.))
+                                .overflow_y_scroll()
+                                .v_flex()
+                                .gap(px(4.))
+                                .child(
+                                    div()
+                                        .px(px(6.))
+                                        .pb(px(2.))
+                                        .text_size(px(11.))
+                                        .text_color(rgba(c.foreground_subtle))
+                                        .child(self.tr(
+                                            "已启用模型列表（支持 ↑ / ↓ 方向键、回车切换、Esc 关闭）",
+                                            "Enabled models (Up/Down arrows, Enter to select, Esc to close)",
+                                        )),
+                                )
+                                .children(
+                                    enabled_models_for_list.into_iter().enumerate().map(
+                                        |(idx, (key, display, src))| {
+                                            let is_current = active_key_for_list.as_deref()
+                                                == Some(key.as_str());
+                                            let is_cursor = idx == picker_cursor;
+                                            let opt_label = format!("{display} · {src}");
+                                            let a11y_label = if is_current {
+                                                format!(
+                                                    "{opt_label} ({})",
+                                                    self.tr("当前已选", "Current")
+                                                )
+                                            } else {
+                                                opt_label.clone()
+                                            };
+                                            let key_click = key.clone();
+                                            Button::new(("active-model-opt", idx))
+                                                .ghost()
+                                                .small()
+                                                .selected(is_current || is_cursor)
+                                                .w_full()
+                                                .justify_start()
+                                                .accessibility_label(a11y_label)
+                                                .child(
+                                                    h_flex()
+                                                        .w_full()
+                                                        .items_center()
+                                                        .justify_between()
+                                                        .gap(px(8.))
+                                                        .child(
+                                                            h_flex()
+                                                                .items_center()
+                                                                .gap(px(6.))
+                                                                .min_w_0()
+                                                                .child(
+                                                                    div()
+                                                                        .w(px(14.))
+                                                                        .h_flex()
+                                                                        .items_center()
+                                                                        .justify_center()
+                                                                        .when(is_current, |d| {
+                                                                            d.child(
+                                                                                Icon::new(
+                                                                                    Glyph::Check,
+                                                                                )
+                                                                                .size(px(12.))
+                                                                                .text_color(rgb(
+                                                                                    c.accent_green,
+                                                                                )),
+                                                                            )
+                                                                        }),
+                                                                )
+                                                                .child(
+                                                                    div()
+                                                                        .truncate()
+                                                                        .text_size(small_text)
+                                                                        .font_medium()
+                                                                        .child(display),
+                                                                ),
+                                                        )
+                                                        .child(
+                                                            div()
+                                                                .text_size(px(11.))
+                                                                .text_color(rgba(
+                                                                    c.foreground_subtle,
+                                                                ))
+                                                                .child(src),
+                                                        ),
+                                                )
+                                                .on_click(cx.listener(move |this, _, window, cx| {
+                                                    this.provider_ui.active_model_picker_open =
+                                                        false;
+                                                    this.provider_ui.active_model_picker_cursor =
+                                                        idx;
+                                                    this.select_managed_model(
+                                                        &key_click, window, cx,
+                                                    );
+                                                }))
+                                        },
+                                    ),
+                                ),
+                        )
+                    }),
             )
         };
 

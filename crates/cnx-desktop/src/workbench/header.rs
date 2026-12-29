@@ -399,23 +399,104 @@ impl PiDesktopApp {
                             .flatten()
                             .filter(|b| !b.trim().is_empty());
 
+                            let active_sid = self.session.id.clone();
+                            let is_header_renaming = self.sidebar.selected_nav == "chat"
+                                && self.sidebar.renaming_session_id.as_deref()
+                                    == Some(active_sid.as_str());
+                            let sb_overridden_to_full = chrome.sandbox_pill
+                                && self.preferences.sandbox_mode
+                                    != cnx_runtime::SandboxMode::FullAccess
+                                && self.effective_sandbox_config().mode
+                                    == cnx_runtime::SandboxMode::FullAccess;
+
                             title_row
-                                .child(
-                                    // Only the title cell is draggable; sibling controls need
-                                    // client hit tests on Windows.
-                                    div()
-                                        .h(WORKBENCH_HEADER_HEIGHT)
-                                        .h_flex()
-                                        .items_center()
-                                        .min_w_0()
-                                        .flex_1()
-                                        .flex_shrink(1.)
-                                        .text_size(self.ui_text(14.))
-                                        .font_semibold()
-                                        .text_color(rgb(c.text_primary))
-                                        .window_control_area(gpui::WindowControlArea::Drag)
-                                        .child(div().min_w_0().truncate().child(title)),
-                                )
+                                .when(is_header_renaming, |row| {
+                                    row.child(
+                                        div()
+                                            .h(WORKBENCH_HEADER_HEIGHT)
+                                            .h_flex()
+                                            .items_center()
+                                            .gap(px(4.))
+                                            .min_w_0()
+                                            .flex_1()
+                                            .max_w(px(360.))
+                                            .child(
+                                                div().flex_1().min_w_0().child(
+                                                    Input::new(&self.sidebar.rename_session_input)
+                                                        .h(px(26.)),
+                                                ),
+                                            )
+                                            .child(
+                                                icon_button(
+                                                    "header-rename-save",
+                                                    self.tr("保存标题", "Save title"),
+                                                    Glyph::Check,
+                                                )
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    this.commit_rename_conversation(cx);
+                                                })),
+                                            )
+                                            .child(
+                                                icon_button(
+                                                    "header-rename-cancel",
+                                                    self.tr("取消", "Cancel"),
+                                                    Glyph::X,
+                                                )
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    this.sidebar.renaming_session_id = None;
+                                                    cx.notify();
+                                                })),
+                                            ),
+                                    )
+                                })
+                                .when(!is_header_renaming, |row| {
+                                    let rename_sid = active_sid.clone();
+                                    row.child(
+                                        // Only the title cell is draggable; sibling controls need
+                                        // client hit tests on Windows.
+                                        div()
+                                            .h(WORKBENCH_HEADER_HEIGHT)
+                                            .h_flex()
+                                            .items_center()
+                                            .gap(px(4.))
+                                            .min_w_0()
+                                            .flex_1()
+                                            .flex_shrink(1.)
+                                            .child(
+                                                div()
+                                                    .h_full()
+                                                    .h_flex()
+                                                    .items_center()
+                                                    .min_w_0()
+                                                    .text_size(self.ui_text(14.))
+                                                    .font_semibold()
+                                                    .text_color(rgb(c.text_primary))
+                                                    .window_control_area(
+                                                        gpui::WindowControlArea::Drag,
+                                                    )
+                                                    .child(div().min_w_0().truncate().child(title)),
+                                            )
+                                            .when(self.sidebar.selected_nav == "chat", |trow| {
+                                                trow.child(
+                                                    icon_button(
+                                                        "header-rename-session",
+                                                        self.tr("重命名会话", "Rename thread"),
+                                                        Glyph::SquarePen,
+                                                    )
+                                                    .on_click(cx.listener(
+                                                        move |this, _, window, cx| {
+                                                            this.start_rename_conversation(
+                                                                &rename_sid,
+                                                                window,
+                                                                cx,
+                                                            );
+                                                        },
+                                                    )),
+                                                )
+                                            })
+                                            .child(crate::ui_primitives::window_drag_spacer()),
+                                    )
+                                })
                                 .when(self.native_ui.live_skill_recorder.is_recording(), |row| {
                                     let steps = self.native_ui.live_skill_recorder.step_count();
                                     let lbl = if self.language == Language::Chinese {
@@ -456,6 +537,35 @@ impl PiDesktopApp {
                                         )
                                     },
                                 )
+                                .when(sb_overridden_to_full, |row| {
+                                    row.child(
+                                        Button::new("header-sandbox-overridden-pill")
+                                            .ghost()
+                                            .xsmall()
+                                            .h(px(22.))
+                                            .px(px(8.))
+                                            .rounded_full()
+                                            .bg(rgba(c.destructive_surface))
+                                            .child(
+                                                div()
+                                                    .text_size(px(11.))
+                                                    .font_medium()
+                                                    .whitespace_nowrap()
+                                                    .text_color(rgb(c.workflow_error))
+                                                    .child(self.tr(
+                                                        "⚠ 无沙箱隔离",
+                                                        "⚠ Sandbox Overridden",
+                                                    )),
+                                            )
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.settings_ui.show_settings = true;
+                                                this.settings_ui.settings_section =
+                                                    crate::ui_primitives::SettingsSection::General;
+                                                this.settings_ui.general_category_filter = 2;
+                                                cx.notify();
+                                            })),
+                                    )
+                                })
 
                                 .when_some(
                                     header_branch.clone().filter(|_| has_messages && chrome.context_pills),

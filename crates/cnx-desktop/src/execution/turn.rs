@@ -943,7 +943,22 @@ impl PiDesktopApp {
         #[cfg(feature = "codex-harness")]
         let codex_mcp_elicitations = self.mcp_manager.elicitation_sender();
         #[cfg(feature = "codex-harness")]
+        let prompt_mentions_external_issue = {
+            let lower = last_user_prompt.to_ascii_lowercase();
+            (lower.contains("issue")
+                || last_user_prompt.contains("提单")
+                || last_user_prompt.contains("工单")
+                || lower.contains("cnb.cool"))
+                && (lower.contains("create")
+                    || lower.contains("submit")
+                    || lower.contains("post")
+                    || last_user_prompt.contains("提")
+                    || last_user_prompt.contains("创建")
+                    || last_user_prompt.contains("发"))
+        };
+        #[cfg(feature = "codex-harness")]
         let requires_pi_exclusive = has_computer_mention
+            || prompt_mentions_external_issue
             || crate::workbench::mentions::prompt_requests_browser_focus(&last_user_prompt)
             || crate::workbench::mentions::prompt_requests_native_gui_automation(&last_user_prompt)
             || crate::workbench::mentions::session_uses_native_gui_tools(&messages)

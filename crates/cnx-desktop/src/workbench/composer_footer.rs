@@ -1101,16 +1101,28 @@ impl PiDesktopApp {
                                                                     }),
                                                             )
                                                             .child(if voice_recording {
-                                                                div()
-                                                                    .id("composer-voice-recording-pill")
-                                                                    .h(px(28.))
-                                                                    .px(px(10.))
-                                                                    .rounded_full()
-                                                                    .bg(rgb(c.voice_input_surface))
-                                                                    .h_flex()
-                                                                    .items_center()
-                                                                    .gap(px(6.))
-                                                                    .cursor_pointer()
+                                                                let elapsed_secs = self
+                                                                    .overlay_ui
+                                                                    .voice_recording_started_at
+                                                                    .map(|t| t.elapsed().as_secs().min(300))
+                                                                    .unwrap_or(0);
+                                                                let mm = elapsed_secs / 60;
+                                                                let ss = elapsed_secs % 60;
+                                                                let timer_text = if self.language == Language::Chinese {
+                                                                    format!("录音中 {mm:02}:{ss:02} / 05:00")
+                                                                } else {
+                                                                    format!("REC {mm:02}:{ss:02} / 05:00")
+                                                                };
+                                                                let rec_a11y = if self.language == Language::Chinese {
+                                                                    format!("正在录音 {mm:02}:{ss:02}（上限 05:00），点击停止并转写")
+                                                                } else {
+                                                                    format!("Recording {mm:02}:{ss:02} (max 05:00), click to stop and transcribe")
+                                                                };
+                                                                composer_toolbar::button("composer-voice-recording-pill")
+                                                                    .secondary()
+                                                                    .flex_shrink_0()
+                                                                    .tooltip(rec_a11y.clone())
+                                                                    .accessibility_label(rec_a11y)
                                                                     .on_click(cx.listener(|this, _, window, cx| {
                                                                         this.toggle_voice_input(window, cx)
                                                                     }))
@@ -1118,39 +1130,66 @@ impl PiDesktopApp {
                                                                         div()
                                                                             .h_flex()
                                                                             .items_center()
-                                                                            .gap(px(2.))
-                                                                            .children(
-                                                                                [6.0_f32, 12.0, 8.5, 14.0, 7.0]
-                                                                                    .into_iter()
-                                                                                    .map(|bh| {
-                                                                                        div()
-                                                                                            .w(px(2.5))
-                                                                                            .h(px(bh))
-                                                                                            .rounded_full()
-                                                                                            .bg(rgb(c.voice_input_wave))
-                                                                                    }),
+                                                                            .gap(px(6.))
+                                                                            .child(
+                                                                                div()
+                                                                                    .h_flex()
+                                                                                    .items_center()
+                                                                                    .gap(px(2.))
+                                                                                    .children(
+                                                                                        [6.0_f32, 12.0, 8.5, 14.0, 7.0]
+                                                                                            .into_iter()
+                                                                                            .map(|bh| {
+                                                                                                div()
+                                                                                                    .w(px(2.5))
+                                                                                                    .h(px(bh))
+                                                                                                    .rounded_full()
+                                                                                                    .bg(rgb(c.voice_input_wave))
+                                                                                            }),
+                                                                                    ),
+                                                                            )
+                                                                            .child(
+                                                                                div()
+                                                                                    .font_family(crate::theme::MONO_FONT_FAMILY)
+                                                                                    .text_size(px(10.5))
+                                                                                    .font_features(crate::theme::tabular_nums())
+                                                                                    .font_medium()
+                                                                                    .text_color(rgb(c.voice_input_wave))
+                                                                                    .child(timer_text),
+                                                                            )
+                                                                            .child(
+                                                                                div()
+                                                                                    .w(px(8.))
+                                                                                    .h(px(8.))
+                                                                                    .rounded(px(2.))
+                                                                                    .bg(rgb(c.voice_input_wave)),
                                                                             ),
                                                                     )
+                                                                    .into_any_element()
+                                                            } else if voice_transcribing {
+                                                                let trans_label = self
+                                                                    .tr("正在转写语音…", "Transcribing voice input…")
+                                                                    .to_string();
+                                                                composer_toolbar::button("composer-voice-transcribing-pill")
+                                                                    .ghost()
+                                                                    .disabled(true)
+                                                                    .flex_shrink_0()
+                                                                    .tooltip(trans_label.clone())
+                                                                    .accessibility_label(trans_label.clone())
                                                                     .child(
                                                                         div()
-                                                                            .font_family(crate::theme::MONO_FONT_FAMILY)
-                                                                            .text_size(px(10.5))
-                                                                            .font_medium()
-                                                                            .text_color(rgb(c.voice_input_wave))
-                                                                            .child(self.tr("录音中", "REC")),
-                                                                    )
-                                                                    .child(
-                                                                        div()
-                                                                            .w(px(8.))
-                                                                            .h(px(8.))
-                                                                            .rounded(px(2.))
-                                                                            .bg(rgb(c.voice_input_wave)),
+                                                                            .h_flex()
+                                                                            .items_center()
+                                                                            .gap(px(5.))
+                                                                            .text_size(px(11.))
+                                                                            .text_color(rgba(c.foreground_subtle))
+                                                                            .child(trans_label),
                                                                     )
                                                                     .into_any_element()
                                                             } else {
                                                                 composer_toolbar::icon_button("voice-input", voice_icon)
                                                                     .ghost()
-                                                                    .disabled(voice_transcribing || self.aux_ui.audio_transcribing)
+                                                                    .disabled(self.aux_ui.audio_transcribing)
                                                                     .tooltip(voice_label.clone())
                                                                     .accessibility_label(voice_label.clone())
                                                                     .on_click(cx.listener(

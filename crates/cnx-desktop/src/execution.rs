@@ -997,26 +997,32 @@ impl PiDesktopApp {
         };
         run.status_message = working_label;
         let mut should_persist = false;
+        let cache_key = !pending.approval_key.starts_with("outbound:");
         match decision {
-            cnx_runtime::ToolApprovalDecision::AllowForSession => {
+            cnx_runtime::ToolApprovalDecision::AllowForSession if cache_key => {
                 self.session_always_approved_tools
                     .entry(session_id.to_string())
                     .or_default()
                     .insert(pending.approval_key.clone());
             }
+            cnx_runtime::ToolApprovalDecision::AllowForSession => {}
             cnx_runtime::ToolApprovalDecision::AllowAllForSession => {
                 let entry = self
                     .session_always_approved_tools
                     .entry(session_id.to_string())
                     .or_default();
                 entry.insert("*".to_string());
-                entry.insert(pending.approval_key.clone());
+                if cache_key {
+                    entry.insert(pending.approval_key.clone());
+                }
             }
             cnx_runtime::ToolApprovalDecision::AllowWithRule { ref pattern, scope } => {
-                self.session_always_approved_tools
-                    .entry(session_id.to_string())
-                    .or_default()
-                    .insert(pending.approval_key.clone());
+                if cache_key {
+                    self.session_always_approved_tools
+                        .entry(session_id.to_string())
+                        .or_default()
+                        .insert(pending.approval_key.clone());
+                }
                 let target_list = match scope {
                     cnx_runtime::ApprovalRuleScope::Global => &mut self.policy_hooks.approval_rules,
                     cnx_runtime::ApprovalRuleScope::Project => {

@@ -4,7 +4,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 
-pub const CRASH_LOOP_SAFE_MODE_THRESHOLD: u32 = 2;
+pub const CRASH_LOOP_SAFE_MODE_THRESHOLD: u32 = 1;
 pub const MAX_RECENT_UNCLEAN_EXITS: usize = 10;
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -55,15 +55,9 @@ impl CrashSentinelState {
         self.safe_mode_active
     }
 
-    /// Number of prior unclean exits in the current unbroken streak.
-    /// `consecutive_unclean_starts` counts starts since the last clean exit
-    /// (1 on the first start, 2 after one crash, 3 after two consecutive crashes).
+    /// Number of consecutive prior unclean exits in the current unbroken streak.
     pub fn unclean_exit_streak(&self) -> u32 {
-        if self.in_progress {
-            self.consecutive_unclean_starts.saturating_sub(1)
-        } else {
-            self.consecutive_unclean_starts
-        }
+        self.consecutive_unclean_starts
     }
 }
 
@@ -109,12 +103,47 @@ pub fn sentinel_file_path(state_root: &Path) -> PathBuf {
     state_root.join("startup_sentinel.json")
 }
 
+fn normalize_loaded_sentinel(mut state: CrashSentinelState) -> CrashSentinelState {
+    if state.consecutive_unclean_starts > 0 && state.recent_unclean_exits.is_empty() {
+        if state.in_progress
+            && state.consecutive_unclean_starts == 1
+            && !state.safe_mode_recommended
+        {
+            // Migrate legacy 1-based clean-running sentinel counter to 0-based unclean exit count.
+            state.consecutive_unclean_starts = 0;
+        } else {
+            let last_seen = if state.last_heartbeat_epoch_secs >= state.last_started_at_epoch_secs {
+                state.last_heartbeat_epoch_secs
+            } else {
+                state.last_started_at_epoch_secs
+            };
+            let (reason_code, reason_summary) =
+                resolve_unclean_reason(&state, &UncleanExitHint::default());
+            state.recent_unclean_exits.push(UncleanExitRecord {
+                started_at_epoch_secs: state.last_started_at_epoch_secs,
+                detected_at_epoch_secs: last_seen,
+                last_seen_at_epoch_secs: last_seen,
+                pid: state.last_pid,
+                app_version: state.app_version.clone(),
+                workspace: state.active_workspace.clone(),
+                session_id: state.active_session_id.clone(),
+                session_title: state.active_session_title.clone(),
+                was_executing: state.active_turn_running,
+                reason_code,
+                reason_summary,
+            });
+        }
+    }
+    state
+}
+
 pub fn load_crash_sentinel_in_root(state_root: &Path) -> CrashSentinelState {
     let path = sentinel_file_path(state_root);
     let Ok(raw) = fs::read_to_string(&path) else {
         return CrashSentinelState::default();
     };
-    serde_json::from_str::<CrashSentinelState>(&raw).unwrap_or_default()
+    let parsed = serde_json::from_str::<CrashSentinelState>(&raw).unwrap_or_default();
+    normalize_loaded_sentinel(parsed)
 }
 
 fn save_crash_sentinel_in_root(state_root: &Path, state: &CrashSentinelState) {
@@ -140,6 +169,12 @@ fn resolve_unclean_reason(prev: &CrashSentinelState, hint: &UncleanExitHint) -> 
         .as_deref()
         .filter(|s| !s.trim().is_empty())
     {
+        if let Some(rest) = sig.strip_prefix("rust_panic@") {
+            return (
+                "rust_panic".to_string(),
+                format!("Unhandled Rust panic at {rest}"),
+            );
+        }
         return (
             "system_or_console_signal".to_string(),
             format!(
@@ -191,7 +226,7 @@ pub fn mark_startup_begin_with_hint_in_root(
         }
         recorded_incident = Some(incident);
     } else {
-        cur.consecutive_unclean_starts = 1;
+        cur.consecutive_unclean_starts = 0;
     }
 
     cur.in_progress = true;
@@ -353,7 +388,8 @@ mod tests {
     fn crash_sentinel_detects_repeated_unclean_starts_and_recovers_via_safe_mode() {
         let dir = tempfile::tempdir().unwrap();
         let s1 = mark_startup_begin_in_root(dir.path(), 100);
-        assert_eq!(s1.consecutive_unclean_starts, 1);
+        assert_eq!(s1.consecutive_unclean_starts, 0);
+        assert_eq!(s1.unclean_exit_streak(), 0);
         assert!(!s1.safe_mode_recommended);
         assert!(s1.recent_unclean_exits.is_empty());
 
@@ -368,7 +404,7 @@ mod tests {
 
         // Simulate crash (no clean shutdown before next start).
         let s2 = mark_startup_begin_in_root(dir.path(), 200);
-        assert_eq!(s2.consecutive_unclean_starts, 2);
+        assert_eq!(s2.consecutive_unclean_starts, 1);
         assert!(s2.safe_mode_recommended);
         assert_eq!(s2.unclean_exit_streak(), 1);
         assert_eq!(s2.recent_unclean_exits.len(), 1);
@@ -399,7 +435,7 @@ mod tests {
         let hint = UncleanExitHint::default();
         let (first, inc1) =
             ensure_process_startup_marked_in_root(dir.path(), 1_000, 4242, "0.40.17", &hint);
-        assert_eq!(first.consecutive_unclean_starts, 1);
+        assert_eq!(first.consecutive_unclean_starts, 0);
         assert!(!first.safe_mode_recommended);
         assert!(inc1.is_none());
 
@@ -407,7 +443,7 @@ mod tests {
         // treat `in_progress = true` as a crash.
         let (second, inc2) =
             ensure_process_startup_marked_in_root(dir.path(), 1_030, 4242, "0.40.17", &hint);
-        assert_eq!(second.consecutive_unclean_starts, 1);
+        assert_eq!(second.consecutive_unclean_starts, 0);
         assert!(!second.safe_mode_recommended);
         assert!(inc2.is_none());
 
@@ -415,6 +451,34 @@ mod tests {
         let clean = mark_clean_shutdown_in_root(dir.path(), 1_100);
         assert!(!clean.in_progress);
         assert_eq!(clean.consecutive_unclean_starts, 0);
+    }
+
+    #[test]
+    fn legacy_one_based_or_unbackfilled_sentinels_never_expose_nonzero_count_with_empty_exits() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = sentinel_file_path(dir.path());
+
+        fs::write(
+            &path,
+            r#"{"consecutive_unclean_starts":1,"in_progress":true,"last_started_at_epoch_secs":500,"recent_unclean_exits":[]}"#,
+        )
+        .unwrap();
+        let migrated_clean = load_crash_sentinel_in_root(dir.path());
+        assert_eq!(migrated_clean.consecutive_unclean_starts, 0);
+        assert!(migrated_clean.recent_unclean_exits.is_empty());
+
+        fs::write(
+            &path,
+            r#"{"consecutive_unclean_starts":1,"in_progress":false,"last_started_at_epoch_secs":500,"last_heartbeat_epoch_secs":540,"recent_unclean_exits":[]}"#,
+        )
+        .unwrap();
+        let backfilled = load_crash_sentinel_in_root(dir.path());
+        assert_eq!(backfilled.consecutive_unclean_starts, 1);
+        assert_eq!(backfilled.recent_unclean_exits.len(), 1);
+        assert_eq!(
+            backfilled.recent_unclean_exits[0].reason_code,
+            "unlogged_forced_termination"
+        );
     }
 
     #[test]

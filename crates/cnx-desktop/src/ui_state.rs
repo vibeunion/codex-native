@@ -668,6 +668,10 @@ pub(crate) struct OverlayUiState {
     pub(crate) active_side_chat: Option<cnx_app::companion_routing::EphemeralSideChatSession>,
     pub(crate) ci_autofix_loop: Option<cnx_app::github::CiAutofixLoopState>,
     pub(crate) memory_page_index: usize,
+    pub(crate) terminal_detach_confirm_until: Option<std::time::Instant>,
+    pub(crate) voice_recording_started_at: Option<std::time::Instant>,
+    pub(crate) voice_received_transcript: bool,
+    pub(crate) dismissed_triage_keys: HashSet<String>,
 }
 
 pub(crate) struct TranscriptUiState {

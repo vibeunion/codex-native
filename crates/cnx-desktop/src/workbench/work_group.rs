@@ -343,7 +343,7 @@ pub(crate) fn compute_work_groups(
                 reasoning_sum_ms = reasoning_sum_ms.saturating_add(d);
             }
             if let Some(tr) = msg.tool_result.as_ref() {
-                if tr.is_error {
+                if tr.is_error || transcript_ux::looks_like_unflagged_tool_error(&tr.output) {
                     error_count += 1;
                     if first_error_message_id.is_none() {
                         first_error_message_id = Some(msg.id.clone());
@@ -427,7 +427,9 @@ pub(crate) fn compute_work_groups(
 
         let head_msg = all_visible[window_start + head_window_idx];
         let head_mask = message_bucket_mask(head_msg);
-        let head_is_err = head_msg.tool_result.as_ref().is_some_and(|tr| tr.is_error);
+        let head_is_err = head_msg.tool_result.as_ref().is_some_and(|tr| {
+            tr.is_error || transcript_ux::looks_like_unflagged_tool_error(&tr.output)
+        });
         out.insert(
             head_window_idx,
             WorkGroupMembership::Head {
@@ -455,10 +457,9 @@ pub(crate) fn compute_work_groups(
         for w_idx in (head_window_idx + 1)..=end_window_idx {
             let member_msg = all_visible[window_start + w_idx];
             let m_mask = message_bucket_mask(member_msg);
-            let m_is_err = member_msg
-                .tool_result
-                .as_ref()
-                .is_some_and(|tr| tr.is_error);
+            let m_is_err = member_msg.tool_result.as_ref().is_some_and(|tr| {
+                tr.is_error || transcript_ux::looks_like_unflagged_tool_error(&tr.output)
+            });
             out.insert(
                 w_idx,
                 WorkGroupMembership::Member {

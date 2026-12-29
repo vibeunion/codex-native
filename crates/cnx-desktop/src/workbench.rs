@@ -377,7 +377,7 @@ fn header_chrome(content_width: Pixels, compact: bool) -> HeaderChrome {
 
 /// Title cluster: grows into leftover space and shrinks instead of covering
 /// the thread actions. Overflow is clipped so a status pill cannot paint on
-/// top of 目录 / 便签 / the other action labels. Optional pills are also
+/// top of TOC / Notes / the other action labels. Optional pills are also
 /// omitted by [`header_chrome`] before they would be cut in half.
 fn header_title_cluster() -> Div {
     div()
@@ -1874,7 +1874,11 @@ impl Render for PiDesktopApp {
                                     .shadow(crate::theme::stage_frame_shadows(is_dark))
                                     .child(terminal_surface),
                             )
-                        });
+                        })
+                        .when(
+                            self.terminal_ui.terminal_detached && !self.settings_ui.show_settings,
+                            |col| col.child(self.render_detached_terminal_recall_bar(&colors, cx)),
+                        );
 
                     div()
                         .h_flex()

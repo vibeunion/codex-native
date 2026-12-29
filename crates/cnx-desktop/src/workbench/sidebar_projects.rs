@@ -126,8 +126,7 @@ impl PiDesktopApp {
                 archived += 1;
             }
             let running = self.is_session_executing(&entry.id);
-            let has_draft = self.session_has_unsent_draft_payload(&entry.id)
-                || summary.is_some_and(|sum| sum.has_draft);
+            let has_draft = self.session_has_unsent_draft_payload(&entry.id);
             let (initiator, _, is_draft_only) = self.sidebar_session_source_meta(&entry.id);
             let state = self.task_states.get(&entry.id);
             let filter_match = match self.sidebar.task_filter {
@@ -2566,15 +2565,20 @@ impl PiDesktopApp {
         let pop_lbl = self.tr("独立窗口监控", "Pop out live window");
         let is_zh_row = self.language == Language::Chinese;
         let created_badge = sidebar_source_badge(thread.initiator, is_zh_row);
-        let created_tooltip = format!(
-            "{}\n{}",
-            thread.title,
+        let provenance_line = if thread.is_draft_only {
+            if is_zh_row {
+                "状态：未发送草稿".to_string()
+            } else {
+                "Status: Unsent draft".to_string()
+            }
+        } else {
             sidebar_initiator_tooltip_line(
                 thread.initiator,
                 thread.initiator_label.as_deref(),
-                is_zh_row
+                is_zh_row,
             )
-        );
+        };
+        let created_tooltip = format!("{}\n{}", thread.title, provenance_line);
         let id_prefix = if in_pinned_section {
             "pin-ext-thread"
         } else {
@@ -2839,13 +2843,19 @@ impl PiDesktopApp {
                 .drafts
                 .get(&entry.id)
                 .is_some_and(|d| !d.trim().is_empty());
-        let (row_initiator, row_initiator_label, _) = self.sidebar_session_source_meta(&entry.id);
+        let (row_initiator, row_initiator_label, row_is_draft_only) =
+            self.sidebar_session_source_meta(&entry.id);
         let row_source_badge = sidebar_source_badge(row_initiator, is_zh);
-        let created_tooltip = format!(
-            "{}\n{}",
-            entry.title,
+        let provenance_line = if row_is_draft_only {
+            if is_zh {
+                "状态：未发送草稿".to_string()
+            } else {
+                "Status: Unsent draft".to_string()
+            }
+        } else {
             sidebar_initiator_tooltip_line(row_initiator, row_initiator_label.as_deref(), is_zh)
-        );
+        };
+        let created_tooltip = format!("{}\n{}", entry.title, provenance_line);
         if is_renaming {
             return div()
                 .w_full()

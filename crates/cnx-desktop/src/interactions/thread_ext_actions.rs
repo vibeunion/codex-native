@@ -39,6 +39,66 @@ impl PiDesktopApp {
         }
     }
 
+    pub(crate) fn prune_inactive_blank_skeletons(&mut self) -> bool {
+        let active_id = self.session.id.clone();
+        for (id, sum) in &mut self.session_summaries {
+            if sum.message_count == 0 {
+                sum.has_draft = self
+                    .draft_state
+                    .drafts
+                    .get(id)
+                    .is_some_and(|v| !v.trim().is_empty())
+                    || self
+                        .draft_state
+                        .draft_files
+                        .get(id)
+                        .is_some_and(|v| !v.is_empty())
+                    || self
+                        .draft_state
+                        .draft_images
+                        .get(id)
+                        .is_some_and(|v| !v.is_empty())
+                    || self
+                        .draft_state
+                        .draft_pasted_snippets
+                        .get(id)
+                        .is_some_and(|v| !v.is_empty())
+                    || self
+                        .draft_state
+                        .draft_skills
+                        .get(id)
+                        .is_some_and(|v| !v.is_empty());
+            }
+        }
+        let mut stale_ids: Vec<String> = self
+            .ephemeral_blank_ids()
+            .into_iter()
+            .filter(|id| id != &active_id)
+            .collect();
+        for (id, sum) in &self.session_summaries {
+            if id != &active_id
+                && sum.message_count == 0
+                && !sum.pinned
+                && !sum.has_worktree
+                && sum.worktree_branch.is_none()
+                && !sum.has_draft
+                && !self.session_has_unsent_draft_payload(id)
+                && !self.is_session_executing(id)
+                && cnx_protocol::is_default_new_task_title(&sum.title)
+                && !stale_ids.contains(id)
+            {
+                stale_ids.push(id.clone());
+            }
+        }
+        if stale_ids.is_empty() {
+            return false;
+        }
+        for id in stale_ids {
+            self.discard_session_from_sidebar(&id);
+        }
+        true
+    }
+
     pub fn cycle_thread_view_filter_action(&mut self, cx: &mut Context<Self>) {
         self.transcript_ui.thread_view_filter = match self.transcript_ui.thread_view_filter {
             ThreadViewFilter::All => ThreadViewFilter::PinnedOnly,

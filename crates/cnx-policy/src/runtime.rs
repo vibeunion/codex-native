@@ -739,10 +739,19 @@ pub fn evaluate_tool_policy_with_rules(
         sandbox_mode,
     );
 
-    if matches!(base, ToolPolicyVerdict::RequireApproval { .. }) {
-        if let Some(rule) = match_approval_rule(rules, tool_name, arguments) {
-            if rule.action == ApprovalRuleAction::Allow {
-                return ToolPolicyVerdict::Allow;
+    if let ToolPolicyVerdict::RequireApproval {
+        ref approval_key, ..
+    } = base
+    {
+        let is_mandatory_outbound = matches!(
+            approval_key.as_str(),
+            "outbound:issue_submit" | "outbound:comment_submit" | "outbound:pr_submit"
+        );
+        if !is_mandatory_outbound {
+            if let Some(rule) = match_approval_rule(rules, tool_name, arguments) {
+                if rule.action == ApprovalRuleAction::Allow {
+                    return ToolPolicyVerdict::Allow;
+                }
             }
         }
     }
@@ -904,6 +913,21 @@ pub fn evaluate_tool_policy_with_options(
             }
         }
         return ToolPolicyVerdict::Allow;
+    }
+
+    if matches!(tool_name, "bash" | "exec_command" | "execute" | "shell") {
+        if let Some(command_owned) = cnx_sandbox::extract_command_display_string(arguments) {
+            if let Some(outbound) =
+                crate::outbound::detect_outbound_submission_command(command_owned.as_str())
+            {
+                if outbound.kind.always_requires_preview_confirmation() {
+                    return ToolPolicyVerdict::RequireApproval {
+                        reason: outbound.kind.policy_reason().into(),
+                        approval_key: outbound.kind.approval_key().into(),
+                    };
+                }
+            }
+        }
     }
 
     if profile == PolicyProfile::PiUnrestricted {
@@ -1991,14 +2015,24 @@ mod tests {
         let issue_post = json!({
             "command": format!("curl -X POST {remote_ep} -d '{{\"title\":\"Bug\"}}'")
         });
-        for profile in [PolicyProfile::PiBalanced, PolicyProfile::CodexStrict] {
+        for profile in [
+            PolicyProfile::PiBalanced,
+            PolicyProfile::CodexStrict,
+            PolicyProfile::PiUnrestricted,
+        ] {
             assert!(matches!(
                 evaluate_tool_policy(profile, "bash", &issue_post),
                 ToolPolicyVerdict::RequireApproval { ref approval_key, .. } if approval_key == "outbound:issue_submit"
             ));
         }
+        let generic_ep = format!("{}api.example.org/v1/sync", concat!("https", "://"));
+        let generic_post = json!({"command": format!("curl -X POST {generic_ep} -d '{{}}'")});
+        assert!(matches!(
+            evaluate_tool_policy(PolicyProfile::PiBalanced, "bash", &generic_post),
+            ToolPolicyVerdict::RequireApproval { ref approval_key, .. } if approval_key == "outbound:api_mutation"
+        ));
         assert_eq!(
-            evaluate_tool_policy(PolicyProfile::PiUnrestricted, "bash", &issue_post),
+            evaluate_tool_policy(PolicyProfile::PiUnrestricted, "bash", &generic_post),
             ToolPolicyVerdict::Allow
         );
 

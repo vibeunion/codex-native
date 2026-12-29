@@ -243,8 +243,8 @@ fn filter_blank_skeleton_summaries(
         if summary.initiator_label.is_none() {
             summary.initiator_label = eff_label;
         }
-        summary.has_draft = summary.has_draft
-            || drafts_contain_payload(drafts, draft_skills, draft_files, draft_images, id);
+        summary.has_draft =
+            drafts_contain_payload(drafts, draft_skills, draft_files, draft_images, id);
     }
     summaries.retain(|_, summary| !is_blank_skeleton_summary(summary, summary.has_draft));
 }

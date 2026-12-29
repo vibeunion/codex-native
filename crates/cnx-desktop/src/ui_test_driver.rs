@@ -1820,6 +1820,9 @@ fn dispatch_foreground_rpc(
         }
         "ui/chat_new" => {
             app.new_conversation(window, cx);
+            app.session.initiator = cnx_protocol::SessionInitiator::Automation;
+            app.session.initiator_label = Some("UI RPC".into());
+            app.persist_active_session();
             Ok(json!({
                 "ok": true,
                 "session_id": app.session.id,
@@ -1871,6 +1874,14 @@ fn dispatch_foreground_rpc(
                 .map(str::to_string)
                 .unwrap_or_else(|| app.session.id.clone());
 
+            if let Some(target_sess) = app.session_mut(&target_sid) {
+                if !target_sess.messages.iter().any(|m| m.role == Role::User)
+                    && target_sess.initiator == cnx_protocol::SessionInitiator::User
+                {
+                    target_sess.initiator = cnx_protocol::SessionInitiator::Automation;
+                    target_sess.initiator_label = Some("UI RPC".into());
+                }
+            }
             if target_sid == app.session.id {
                 app.submit_prompt_with_attachments(prompt, skills, files, images, cx);
             } else {

@@ -90,7 +90,8 @@ pub fn wrap_tool_approvals_with_auto_reviewer(
     tokio::spawn(async move {
         while let Some(mut req) = rx.recv().await {
             let force_human = req.approval_key.starts_with("unsandboxed:")
-                || req.approval_key.starts_with("danger:");
+                || req.approval_key.starts_with("danger:")
+                || req.approval_key.starts_with("outbound:");
             if !force_human {
                 match cnx_policy::evaluate_auto_approval_review(
                     &req.call.name,
@@ -282,7 +283,16 @@ pub(crate) async fn authorize_tool_call_with(
         }
     }
 
-    let requires_fresh_explicit_approval = dangerous_finding || unsandboxed_bypass;
+    let mandatory_outbound_preview = matches!(
+        &verdict,
+        ToolPolicyVerdict::RequireApproval { approval_key, .. }
+            if matches!(
+                approval_key.as_str(),
+                "outbound:issue_submit" | "outbound:comment_submit" | "outbound:pr_submit"
+            )
+    );
+    let requires_fresh_explicit_approval =
+        dangerous_finding || unsandboxed_bypass || mandatory_outbound_preview;
 
     let Some(approvals_tx) = tool_approvals else {
         if let ToolPolicyVerdict::Deny { reason } = verdict {
@@ -294,6 +304,7 @@ pub(crate) async fn authorize_tool_call_with(
         } = verdict
         {
             let preapproved = !unsandboxed_bypass
+                && !mandatory_outbound_preview
                 && (session_approved_keys.contains(approval_key)
                     || (!requires_fresh_explicit_approval && session_approved_keys.contains("*")));
             if !preapproved {
@@ -319,6 +330,7 @@ pub(crate) async fn authorize_tool_call_with(
             approval_key,
         } => {
             if !unsandboxed_bypass
+                && !mandatory_outbound_preview
                 && (session_approved_keys.contains(&approval_key)
                     || (!requires_fresh_explicit_approval && session_approved_keys.contains("*")))
             {
@@ -341,21 +353,21 @@ pub(crate) async fn authorize_tool_call_with(
                 }
                 Ok(ToolApprovalDecision::AllowForSession) => {
                     record_approval_receipt(tc, "allow_for_session");
-                    if !unsandboxed_bypass {
+                    if !unsandboxed_bypass && !mandatory_outbound_preview {
                         session_approved_keys.insert(approval_key);
                     }
                     Ok(())
                 }
                 Ok(ToolApprovalDecision::AllowAllForSession) => {
                     record_approval_receipt(tc, "allow_all_for_session");
-                    if !unsandboxed_bypass {
+                    if !unsandboxed_bypass && !mandatory_outbound_preview {
                         session_approved_keys.insert("*".to_string());
                         session_approved_keys.insert(approval_key);
                     }
                     Ok(())
                 }
                 Ok(ToolApprovalDecision::AllowWithRule { pattern, scope }) => {
-                    if !unsandboxed_bypass {
+                    if !unsandboxed_bypass && !mandatory_outbound_preview {
                         let new_rule = ApprovalRule {
                             id: format!(
                                 "rule-{:x}",

@@ -588,6 +588,9 @@ pub fn effective_session_initiator(
     ) {
         return (SessionInitiator::Imported, None);
     }
+    if trimmed_title.starts_with("[CLI] ") || trimmed_title.starts_with("[RPC] ") {
+        return (SessionInitiator::Automation, Some("CLI / RPC".into()));
+    }
     (SessionInitiator::User, None)
 }
 

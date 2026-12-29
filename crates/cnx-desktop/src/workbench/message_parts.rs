@@ -624,7 +624,9 @@ impl PiDesktopApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        if self.aux_ui.tool_errors_only_filter && !tool.is_error {
+        let effective_error =
+            tool.is_error || transcript_ux::looks_like_unflagged_tool_error(&tool.output);
+        if self.aux_ui.tool_errors_only_filter && !effective_error {
             return div().into_any_element();
         }
         let id = tool.tool_call_id.clone();
@@ -636,14 +638,18 @@ impl PiDesktopApp {
         let mut copy = tool_summary_copy(
             &tool.name,
             arguments,
-            if tool.is_error {
+            if effective_error {
                 ToolSummaryPhase::Failed
             } else {
                 ToolSummaryPhase::Done
             },
         );
-        // An open terminal row moves the command into the panel.
-        if terminal_summary_hides_detail(&tool.name, expanded, command_text.is_some()) {
+        // An open terminal row or structured error card moves the command into the panel.
+        if terminal_summary_hides_detail(
+            &tool.name,
+            expanded || effective_error,
+            command_text.is_some(),
+        ) {
             copy.detail.clear();
         }
         let (mut summary, label) = self.present_summary(copy, Some(expanded), KindEmphasis::Quiet);
@@ -942,7 +948,20 @@ impl PiDesktopApp {
             .when(!ask_question_rows.is_empty(), |view| {
                 view.child(self.render_ask_question_tool_card(&id, &ask_question_rows, c))
             })
-            .when(expanded, |view| {
+            .when(effective_error && ask_question_rows.is_empty(), |view| {
+                view.child(self.render_structured_tool_error_card(
+                    &message.id,
+                    &id,
+                    &tool.name,
+                    command_text.as_deref(),
+                    &tool.output,
+                    content_width,
+                    c,
+                    window,
+                    cx,
+                ))
+            })
+            .when(expanded && !effective_error, |view| {
                 if !ask_question_rows.is_empty() {
                     return view;
                 }
@@ -960,19 +979,6 @@ impl PiDesktopApp {
                         d_agents,
                         &tool.output,
                         c,
-                        cx,
-                    ));
-                }
-                if tool.is_error {
-                    return view.child(self.render_structured_tool_error_card(
-                        &message.id,
-                        &id,
-                        &tool.name,
-                        command_text.as_deref(),
-                        &tool.output,
-                        content_width,
-                        c,
-                        window,
                         cx,
                     ));
                 }

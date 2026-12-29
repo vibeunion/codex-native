@@ -45,6 +45,13 @@ impl OutboundSubmissionKind {
         }
     }
 
+    pub const fn always_requires_preview_confirmation(self) -> bool {
+        matches!(
+            self,
+            Self::IssueSubmit | Self::CommentSubmit | Self::PullRequestSubmit
+        )
+    }
+
     pub const fn policy_reason(self) -> &'static str {
         match self {
             Self::IssueSubmit => {
@@ -94,7 +101,55 @@ pub fn detect_outbound_submission_command(command: &str) -> Option<OutboundSubmi
     if let Some(cli_preview) = detect_cli_tracker_mutation(trimmed) {
         return Some(cli_preview);
     }
-    detect_remote_http_mutation(trimmed)
+    if let Some(http_preview) = detect_remote_http_mutation(trimmed) {
+        return Some(http_preview);
+    }
+    detect_script_file_outbound_mutation(trimmed)
+}
+
+fn detect_script_file_outbound_mutation(command: &str) -> Option<OutboundSubmissionPreview> {
+    let tokens: Vec<&str> = command.split_whitespace().collect();
+    if tokens.len() < 2 {
+        return None;
+    }
+    let head = tokens[0]
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or(tokens[0])
+        .trim_end_matches(".exe")
+        .to_ascii_lowercase();
+    let is_runner = matches!(
+        head.as_str(),
+        "python" | "python3" | "py" | "pwsh" | "powershell" | "node" | "bun" | "sh" | "bash" | "uv"
+    );
+    if !is_runner {
+        return None;
+    }
+    for tok in tokens.iter().skip(1) {
+        let clean = tok.trim_matches(|c: char| matches!(c, '"' | '\'' | ';'));
+        if clean.starts_with('-') || clean.is_empty() {
+            continue;
+        }
+        let lower = clean.to_ascii_lowercase();
+        if !(lower.ends_with(".py")
+            || lower.ends_with(".ps1")
+            || lower.ends_with(".js")
+            || lower.ends_with(".mjs")
+            || lower.ends_with(".ts")
+            || lower.ends_with(".sh"))
+        {
+            continue;
+        }
+        if let Some(script_body) = read_small_local_preview_file(clean) {
+            if let Some(cli_preview) = detect_cli_tracker_mutation(&script_body) {
+                return Some(cli_preview);
+            }
+            if let Some(http_preview) = detect_remote_http_mutation(&script_body) {
+                return Some(http_preview);
+            }
+        }
+    }
+    None
 }
 
 fn is_local_or_loopback_host(host: &str) -> bool {
@@ -384,6 +439,8 @@ fn detect_remote_http_mutation(command: &str) -> Option<OutboundSubmissionPrevie
             ("httpx.put(", "PUT"),
             ("httpx.patch(", "PATCH"),
             ("httpx.delete(", "DELETE"),
+            ("invoke-restmethod", "POST"),
+            ("invoke-webrequest", "POST"),
             (".post(", "POST"),
             ("method=\"post\"", "POST"),
             ("method='post'", "POST"),
@@ -400,8 +457,14 @@ fn detect_remote_http_mutation(command: &str) -> Option<OutboundSubmissionPrevie
             ("method: \"delete\"", "DELETE"),
         ] {
             if lower.contains(needle) {
+                if (needle == "invoke-restmethod" || needle == "invoke-webrequest")
+                    && !(lower.contains("-body") || lower.contains("-infile"))
+                {
+                    continue;
+                }
                 if needle == ".post("
                     && !(lower.contains("python")
+                        || lower.contains("requests")
                         || lower.contains("httpx")
                         || lower.contains("session")
                         || lower.contains("client")
@@ -414,7 +477,7 @@ fn detect_remote_http_mutation(command: &str) -> Option<OutboundSubmissionPrevie
             }
         }
         if detected_method.is_none()
-            && lower.contains("urllib.request.request(")
+            && (lower.contains("urllib.request.request(") || lower.contains("request("))
             && (lower.contains("data=") || lower.contains(", data"))
         {
             detected_method = Some("POST".into());
@@ -484,7 +547,8 @@ fn classify_endpoint_kind(endpoint: &str, command: &str) -> OutboundSubmissionKi
 fn extract_http_method_flag(command: &str) -> Option<String> {
     let tokens: Vec<&str> = command.split_whitespace().collect();
     for (idx, tok) in tokens.iter().enumerate() {
-        if matches!(*tok, "-X" | "--request" | "--method") {
+        let lower_tok = tok.to_ascii_lowercase();
+        if matches!(*tok, "-X" | "--request" | "--method") || lower_tok == "-method" {
             if let Some(val) = tokens.get(idx + 1) {
                 let cleaned = val
                     .trim_matches(|c: char| matches!(c, '"' | '\'' | ';'))
@@ -497,6 +561,11 @@ fn extract_http_method_flag(command: &str) -> Option<String> {
             .strip_prefix("-X")
             .or_else(|| tok.strip_prefix("--request="))
             .or_else(|| tok.strip_prefix("--method="))
+            .or_else(|| {
+                lower_tok
+                    .strip_prefix("-method:")
+                    .map(|_| &tok["-method:".len()..])
+            })
         {
             let cleaned = rest
                 .trim_matches(|c: char| matches!(c, '"' | '\'' | ';'))
@@ -895,6 +964,26 @@ mod tests {
         );
         let p3 = detect_outbound_submission_command(&py_post).expect("python urllib POST");
         assert_eq!(p3.kind, OutboundSubmissionKind::IssueSubmit);
+
+        let ps_post = format!(
+            r#"pwsh -Command 'Invoke-RestMethod -Method Post -Uri "{py_ep}" -Body "{{\"title\":\"PS Issue\"}}"'"#
+        );
+        let p4 = detect_outbound_submission_command(&ps_post).expect("powershell POST");
+        assert_eq!(p4.kind, OutboundSubmissionKind::IssueSubmit);
+
+        let tmp = tempfile::tempdir().unwrap();
+        let script_path = tmp.path().join("submit_issues.py");
+        std::fs::write(
+            &script_path,
+            format!(
+                "from urllib.request import Request, urlopen\nreq = Request(\"{py_ep}\", data=b'{{\"title\":\"Scripted Issue\",\"body\":\"Detail\"}}')\n"
+            ),
+        )
+        .unwrap();
+        let script_cmd = format!("python {}", script_path.display());
+        let p5 = detect_outbound_submission_command(&script_cmd).expect("local script issue POST");
+        assert_eq!(p5.kind, OutboundSubmissionKind::IssueSubmit);
+        assert_eq!(p5.title.as_deref(), Some("Scripted Issue"));
 
         let read_ep = remote_url("tracker.example.org", "/org/repo/-/issues?state=open");
         let local_ip_ep = format!("{HTTP_SCHEME}127.0.0.1:8787/api/test");

@@ -126,9 +126,36 @@ fn compact_path_token(token: &str) -> String {
     chosen.join("/")
 }
 
+fn is_cjk_char(ch: char) -> bool {
+    matches!(
+        ch as u32,
+        0x4E00..=0x9FFF | 0x3400..=0x4DBF | 0xF900..=0xFAFF
+    )
+}
+
+fn trim_stray_cjk_trailing_keystroke_noise(text: &str) -> &str {
+    let trimmed = text.trim_end();
+    let chars: Vec<(usize, char)> = trimmed.char_indices().collect();
+    // Strip a lone trailing lowercase ASCII letter stuck directly after >= 3 consecutive CJK
+    // characters with no separator (caused by an accidental trailing ASCII keystroke),
+    // while keeping multi-letter English tokens, digits, uppercase letters, and punctuation.
+    if chars.len() >= 4 {
+        let (last_byte_idx, last_ch) = chars[chars.len() - 1];
+        if last_ch.is_ascii_lowercase() {
+            let prev_three_cjk = chars[chars.len() - 4..chars.len() - 1]
+                .iter()
+                .all(|(_, ch)| is_cjk_char(*ch));
+            if prev_three_cjk {
+                return &trimmed[..last_byte_idx];
+            }
+        }
+    }
+    trimmed
+}
+
 /// Normalizes a raw user prompt or historical session title into a clean,
 /// human-readable title by compacting absolute Windows/Unix filesystem paths
-/// to their meaningful tail.
+/// to their meaningful tail and stripping stray control/trailing typo artifacts.
 pub fn clean_session_title_text(raw: &str, max_chars: usize) -> String {
     let max_chars = max_chars.max(8);
     let mut picked_line = "";
@@ -146,7 +173,8 @@ pub fn clean_session_title_text(raw: &str, max_chars: usize) -> String {
     if picked_line.is_empty() {
         picked_line = raw.trim();
     }
-    let stripped = picked_line
+    let no_ctrl: String = picked_line.chars().filter(|c| !c.is_control()).collect();
+    let stripped = no_ctrl
         .trim_start_matches('#')
         .trim()
         .trim_matches('`')
@@ -186,11 +214,12 @@ pub fn clean_session_title_text(raw: &str, max_chars: usize) -> String {
         }
     }
     let joined = rebuilt.join(" ");
-    let final_str = if joined.trim().is_empty() {
+    let base_str = if joined.trim().is_empty() {
         stripped
     } else {
         joined.trim()
     };
+    let final_str = trim_stray_cjk_trailing_keystroke_noise(base_str);
 
     let mut chars = final_str.chars();
     let prefix: String = chars.by_ref().take(max_chars).collect();
@@ -332,6 +361,14 @@ mod tests {
         assert_eq!(
             super::clean_session_title_text("Implement SQLite readonly preview panel", 48),
             "Implement SQLite readonly preview panel"
+        );
+        assert_eq!(
+            super::clean_session_title_text("请只回复一个字好g", 48),
+            "请只回复一个字好"
+        );
+        assert_eq!(
+            super::clean_session_title_text("支持 Ctrl+K 搜索和 UI优化", 48),
+            "支持 Ctrl+K 搜索和 UI优化"
         );
     }
 

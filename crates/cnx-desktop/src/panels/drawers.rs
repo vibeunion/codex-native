@@ -43,6 +43,51 @@ impl PiDesktopApp {
         self.terminal_drawer_surface(colors, Some(height), cx)
     }
 
+    pub(crate) fn render_detached_terminal_recall_bar(
+        &self,
+        colors: &ThemeColors,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        div()
+            .id("workspace-terminal-detached-dock-bar")
+            .mt(px(6.))
+            .h(px(34.))
+            .px_3()
+            .w_full()
+            .flex_shrink_0()
+            .rounded(px(10.))
+            .border_1()
+            .border_color(rgba(colors.card_border))
+            .bg(rgb(colors.card_bg))
+            .h_flex()
+            .items_center()
+            .justify_between()
+            .gap_2()
+            .child(
+                div()
+                    .h_flex()
+                    .items_center()
+                    .gap(px(6.))
+                    .text_size(px(12.))
+                    .text_color(rgba(colors.foreground_subtle))
+                    .child(Icon::new(Glyph::Terminal).size(px(13.)))
+                    .child(self.tr(
+                        "终端已在独立窗口打开",
+                        "Terminal is open in a separate window",
+                    )),
+            )
+            .child(
+                Button::new("workbench-dock-back-terminal")
+                    .secondary()
+                    .xsmall()
+                    .child(self.tr("↙ 收回主窗口", "↙ Dock Back"))
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.dock_back_terminal(cx);
+                    })),
+            )
+            .into_any_element()
+    }
+
     pub(crate) fn terminal_drawer_surface(
         &self,
         colors: &ThemeColors,
@@ -51,7 +96,8 @@ impl PiDesktopApp {
     ) -> AnyElement {
         let dark = Theme::global(cx).is_dark();
         let sky_hex = if dark { 0x38bdf8 } else { 0x0ea5e9 };
-        let show_logs = self.pty_manager.show_agent_logs;
+        let windows_logs_only = cfg!(target_os = "windows") && self.pty_manager.tabs.is_empty();
+        let show_logs = self.pty_manager.show_agent_logs || windows_logs_only;
         let is_detached = self.terminal_ui.terminal_detached;
         let tools_open = self.terminal_ui.terminal_tools_drawer_open
             || self.overlay_ui.terminal_more_open
@@ -321,7 +367,11 @@ impl PiDesktopApp {
                             .text_size(px(12.))
                             .font_semibold()
                             .text_color(rgb(colors.text_primary))
-                            .child(self.tr("终端", "Terminal")),
+                            .child(if windows_logs_only {
+                                self.tr("命令与日志", "Commands & Logs")
+                            } else {
+                                self.tr("终端", "Terminal")
+                            }),
                     )
                     .when(!show_logs, |hdr| {
                         hdr.child(
@@ -560,41 +610,71 @@ impl PiDesktopApp {
                         })),
                 )
             })
-            .child(
-                Button::new("terminal-mode-toggle")
-                    .ghost()
-                    .xsmall()
-                    .selected(show_logs)
-                    .child(if show_logs {
-                        self.tr("PTY", "PTY")
-                    } else {
-                        self.tr("日志", "Logs")
-                    })
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.pty_manager.show_agent_logs = !this.pty_manager.show_agent_logs;
-                        if !this.pty_manager.show_agent_logs {
-                            let cwd = this.active_workspace_dir();
-                            let _ = this.pty_manager.ensure_tab(&cwd);
-                            this.sync_terminal_workspaces(cx);
-                            this.start_pty_poller(cx);
-                        }
-                        this.notify_terminal(cx);
-                    })),
-            )
-            .when(!is_detached, |hdr| {
+            .when(!windows_logs_only, |hdr| {
                 hdr.child(
-                    icon_button(
-                        "terminal-detach-window",
-                        self.tr("撕离为独立窗口", "Tear off to separate window"),
-                        Glyph::ExternalLink,
-                    )
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.detach_terminal_to_window(cx);
-                    })),
+                    Button::new("terminal-mode-toggle")
+                        .ghost()
+                        .xsmall()
+                        .selected(show_logs)
+                        .child(if show_logs {
+                            self.tr("PTY", "PTY")
+                        } else {
+                            self.tr("日志", "Logs")
+                        })
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.pty_manager.show_agent_logs = !this.pty_manager.show_agent_logs;
+                            if !this.pty_manager.show_agent_logs {
+                                let cwd = this.active_workspace_dir();
+                                let _ = this.pty_manager.ensure_tab(&cwd);
+                                this.sync_terminal_workspaces(cx);
+                                this.start_pty_poller(cx);
+                            }
+                            this.notify_terminal(cx);
+                        })),
                 )
-                .child(
-                    icon_button("terminal-close", self.tr("关闭", "Close"), Glyph::X)
-                        .on_click(cx.listener(|this, _, _, cx| this.toggle_terminal(cx))),
+            })
+            .when(!is_detached, |hdr| {
+                let confirm_active = self
+                    .overlay_ui
+                    .terminal_detach_confirm_until
+                    .map(|until| std::time::Instant::now() < until)
+                    .unwrap_or(false);
+                let hdr = if confirm_active {
+                    hdr.child(
+                        Button::new("terminal-detach-confirm")
+                            .secondary()
+                            .xsmall()
+                            .child(self.tr("确认独立窗口 ↗", "Confirm Popout ↗"))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.overlay_ui.terminal_detach_confirm_until = None;
+                                this.detach_terminal_to_window(cx);
+                            })),
+                    )
+                } else {
+                    hdr.child(
+                        icon_button(
+                            "terminal-detach-window",
+                            self.tr(
+                                "独立窗口打开（再次点击确认）",
+                                "Open in separate window (click again to confirm)",
+                            ),
+                            Glyph::ExternalLink,
+                        )
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.overlay_ui.terminal_detach_confirm_until =
+                                Some(std::time::Instant::now() + std::time::Duration::from_secs(4));
+                            this.notify_terminal(cx);
+                            cx.notify();
+                        })),
+                    )
+                };
+                hdr.child(div().w(px(4.))).child(
+                    icon_button("terminal-close", self.tr("关闭", "Close"), Glyph::X).on_click(
+                        cx.listener(|this, _, _, cx| {
+                            this.overlay_ui.terminal_detach_confirm_until = None;
+                            this.toggle_terminal(cx);
+                        }),
+                    ),
                 )
             });
 
