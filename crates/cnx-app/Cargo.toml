@@ -2,6 +2,7 @@
 name = "cnx-app"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 authors.workspace = true
 license.workspace = true
 description = "Application service layer: SQLite stores, FTS search, state, review, GitHub, and failover turn runner (zero UI deps)"

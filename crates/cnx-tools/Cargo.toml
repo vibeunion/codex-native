@@ -2,6 +2,7 @@
 name = "cnx-tools"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 authors.workspace = true
 license.workspace = true
 description = "Native agent tools, skills, workspace context/search, codebase index, LSP, and Codex memory search"

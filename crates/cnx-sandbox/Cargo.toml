@@ -2,6 +2,7 @@
 name = "cnx-sandbox"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 authors.workspace = true
 license.workspace = true
 description = "OS sandbox, container/devcontainer runtime, SSH bridge, remote sandbox client, and process manager"

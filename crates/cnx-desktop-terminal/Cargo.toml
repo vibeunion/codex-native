@@ -2,6 +2,7 @@
 name = "cnx-desktop-terminal"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 authors.workspace = true
 license.workspace = true
 description = "Pure-GPUI terminal PTY backend, recursive pane splits, state slot, and drawer sub-view"

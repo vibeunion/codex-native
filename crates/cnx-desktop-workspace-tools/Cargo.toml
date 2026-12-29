@@ -2,6 +2,7 @@
 name = "cnx-desktop-workspace-tools"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 authors.workspace = true
 license.workspace = true
 description = "Pure-GPUI desktop file browser, workspace search/ops, and CDP browser canvas state slots and host-decoupled dispatchers"

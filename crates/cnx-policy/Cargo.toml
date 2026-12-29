@@ -2,6 +2,7 @@
 name = "cnx-policy"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 authors.workspace = true
 license.workspace = true
 description = "Tool execution policies, Codex approval rules, DLP redaction, lifecycle hooks, audit logging, and output spooling"

@@ -2,6 +2,7 @@
 name = "cnx-desktop-settings"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 authors.workspace = true
 license.workspace = true
 description = "Pure-GPUI desktop settings state slots, motion controls, search catalog, and responsive settings pane sub-view"

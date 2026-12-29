@@ -2,6 +2,7 @@
 name = "cnx-protocol"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 authors.workspace = true
 license.workspace = true
 description = "Shared domain types, protocol DTOs, tool trait, and path primitives for Codex Native"

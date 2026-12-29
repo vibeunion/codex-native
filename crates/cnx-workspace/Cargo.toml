@@ -2,6 +2,7 @@
 name = "cnx-workspace"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 authors.workspace = true
 license.workspace = true
 description = "Workspace file browser, git review/diff engine, and GitHub DevOps integration (zero UI, zero cnx-runtime deps)"

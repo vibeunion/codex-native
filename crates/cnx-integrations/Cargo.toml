@@ -2,6 +2,7 @@
 name = "cnx-integrations"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 authors.workspace = true
 license.workspace = true
 description = "Ecosystem integrations: config sync, automations, import, marketplace, git hooks, updater, and worktree"

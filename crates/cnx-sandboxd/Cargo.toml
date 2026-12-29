@@ -2,6 +2,7 @@
 name = "cnx-sandboxd"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 authors.workspace = true
 license.workspace = true
 description = "Self-hosted remote sandbox container daemon for Codex Native"
