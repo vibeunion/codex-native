@@ -558,6 +558,31 @@ impl PiDesktopApp {
                                         .items_center()
                                         .gap(px(4.))
                                         .child(
+                                            div()
+                                                .text_size(px(10.5))
+                                                .text_color(rgba(c.foreground_subtle))
+                                                .child(self.tr(
+                                                    "Enter 发送 · Shift+Enter 换行",
+                                                    "Enter to send · Shift+Enter for newline",
+                                                )),
+                                        )
+                                        .child(
+                                            Button::new("notes-send-btn")
+                                                .primary()
+                                                .xsmall()
+                                                .disabled(note_val.trim().is_empty())
+                                                .child(
+                                                    if self.is_session_executing(&self.session.id) {
+                                                        self.tr("加入队列", "Queue")
+                                                    } else {
+                                                        self.tr("发送", "Send")
+                                                    },
+                                                )
+                                                .on_click(cx.listener(|this, _, window, cx| {
+                                                    this.send_thread_note_action(window, cx);
+                                                })),
+                                        )
+                                        .child(
                                             Button::new("notes-insert-composer")
                                                 .secondary()
                                                 .xsmall()

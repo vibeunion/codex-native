@@ -1699,6 +1699,10 @@ impl Render for PiDesktopApp {
                     this.close_workflow_pane(window, cx);
                     return;
                 }
+                if this.sidebar.selected_nav != "chat" {
+                    this.return_to_active_chat(window, cx);
+                    return;
+                }
                 this.review_ui.review_visible = false;
                 this.terminal_ui.terminal_visible = false;
                 this.auto_state.automation_form = false;

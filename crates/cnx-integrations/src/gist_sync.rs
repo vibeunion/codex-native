@@ -184,6 +184,7 @@ pub fn resolve_github_token(explicit_token: Option<&str>, proxy: &ProxyConfig) -
         return Ok(tok.to_string());
     }
     let mut cmd = Command::new("gh");
+    cnx_protocol::process::hide_std_console_window(&mut cmd);
     cmd.args(["auth", "token"]);
     proxy.apply_to_command(&mut cmd);
     let out = crate::worktree::run_cmd_bounded(

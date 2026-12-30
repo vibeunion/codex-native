@@ -619,12 +619,12 @@ pub(super) fn init_workspace_ops_state(
         worktree_advanced_open: false,
         wt_setup_script_input: cx.new(|cx| {
             TextareaState::new(window, cx)
-                .auto_grow(5, 14)
+                .auto_grow(4, 9)
                 .placeholder("#!/bin/sh\n...")
         }),
         wt_setup_notice: String::new(),
         wt_hydrate_json_input: cx.new(|cx| {
-            TextareaState::new(window, cx).auto_grow(4, 10).placeholder(
+            TextareaState::new(window, cx).auto_grow(3, 7).placeholder(
                 "{\n  \"copy_default_env\": true,\n  \"copy_files\": [\".env.local\"]\n}",
             )
         }),
@@ -942,7 +942,8 @@ pub(super) fn init_aux_ui_state(
     let thread_notes_input = cx.new(|cx| {
         TextareaState::new(window, cx)
             .auto_grow(3, 8)
-            .placeholder("记录此线程的复现步骤、环境约束或验证清单 (Markdown)...")
+            .submit_on_enter(true)
+            .placeholder("输入便签内容（Enter 发送 / 入队，Shift+Enter 换行）...")
     });
     if let Some(note) = preferences.thread_notes.get(session_id).cloned() {
         if !note.is_empty() {

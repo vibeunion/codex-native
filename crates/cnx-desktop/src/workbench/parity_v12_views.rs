@@ -13,12 +13,37 @@ impl PiDesktopApp {
         c: &ThemeColors,
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
+        if self.session.messages.is_empty() {
+            return None;
+        }
+        let normalize_ws_path = |raw: &str| -> String {
+            let trimmed = raw.trim().trim_start_matches(r"\\?\").replace('\\', "/");
+            let stripped = trimmed.trim_end_matches('/');
+            if cfg!(windows) {
+                stripped.to_lowercase()
+            } else {
+                stripped.to_string()
+            }
+        };
+        let active_ws_norm = normalize_ws_path(&self.active_workspace_dir().to_string_lossy());
         let running_procs: Vec<cnx_runtime::process_manager::ProcessSnapshot> = self
             .dev_preview
             .agent_process_manager
             .list_processes()
             .into_iter()
-            .filter(|p| p.running)
+            .filter(|p| {
+                if !p.running {
+                    return false;
+                }
+                let cwd_norm = normalize_ws_path(&p.cwd);
+                if cwd_norm.is_empty() || active_ws_norm.is_empty() {
+                    return false;
+                }
+                cwd_norm == active_ws_norm
+                    || cwd_norm
+                        .strip_prefix(&active_ws_norm)
+                        .is_some_and(|rest| rest.starts_with('/'))
+            })
             .collect();
         if running_procs.is_empty() {
             return None;

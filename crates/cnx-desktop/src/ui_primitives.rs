@@ -642,6 +642,7 @@ pub(crate) fn icon_button(
 ) -> Button {
     let label = label.into();
     Button::new(id)
+        .flex_shrink_0()
         .ghost()
         .small()
         .h(px(28.))

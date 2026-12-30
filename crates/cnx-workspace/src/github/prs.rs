@@ -837,6 +837,7 @@ pub fn submit_pr_review(
     let endpoint = format!("repos/{{owner}}/{{repo}}/pulls/{pr_number}/reviews");
     let json_bytes = serde_json::to_vec(&payload)?;
     let mut cmd = Command::new("gh");
+    cnx_protocol::process::hide_std_console_window(&mut cmd);
     cmd.args(["api", "--method", "POST", &endpoint, "--input", "-"])
         .current_dir(workspace)
         .stdin(std::process::Stdio::piped())

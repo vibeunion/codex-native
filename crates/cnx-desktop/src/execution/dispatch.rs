@@ -2248,6 +2248,7 @@ impl PiDesktopApp {
                         c.args(["-c", &cmd_str]);
                         c
                     };
+                    cnx_protocol::hide_std_console_window(&mut cmd);
                     cmd.current_dir(&ws);
                     match crate::file_browser::run_std_command_bounded(
                         &mut cmd,

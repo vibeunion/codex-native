@@ -345,8 +345,10 @@ impl PiDesktopApp {
                 )
             });
 
-        let onboarding_wizard: Option<AnyElement> =
-            (!self.preferences.onboarding_completed).then(|| {
+        let is_brand_new_first_run = !self.preferences.onboarding_completed
+            && self.session_summaries.len() <= 1
+            && self.session_history.values().all(|s| s.messages.is_empty());
+        let onboarding_wizard: Option<AnyElement> = is_brand_new_first_run.then(|| {
                 let ws_name = self
                     .workspace_dir
                     .file_name()
@@ -568,6 +570,10 @@ impl PiDesktopApp {
                     .into_any_element()
             });
 
+        let show_default_guide_cards = false;
+        if onboarding_wizard.is_none() && !show_default_guide_cards {
+            return div().into_any_element();
+        }
         div()
             .w_full()
             .max_w(max_w)
@@ -576,16 +582,17 @@ impl PiDesktopApp {
             .items_center()
             .gap_3()
             .when_some(onboarding_wizard, |col, wiz| col.child(wiz))
-            .child(env_picker_bar)
-            .child(
-                div()
-                    .w_full()
-                    .h_flex()
-                    .flex_wrap()
-                    .justify_center()
-                    .gap_2p5()
-                    .children(cards.into_iter().take(3)),
-            )
+            .when(show_default_guide_cards, |col| {
+                col.child(env_picker_bar).child(
+                    div()
+                        .w_full()
+                        .h_flex()
+                        .flex_wrap()
+                        .justify_center()
+                        .gap_2p5()
+                        .children(cards.into_iter().take(3)),
+                )
+            })
             .into_any_element()
     }
 

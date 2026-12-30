@@ -2397,6 +2397,47 @@ impl PiDesktopApp {
         self.notify_composer(cx);
     }
 
+    pub fn send_thread_note_action(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let note = self
+            .aux_ui
+            .thread_notes_input
+            .read(cx)
+            .value()
+            .trim()
+            .to_string();
+        if note.is_empty() {
+            return;
+        }
+        let sid = self.session.id.clone();
+        if self.is_session_executing(&sid) {
+            self.follow_up_queues
+                .entry(sid)
+                .or_default()
+                .push(desktop_state::QueuedPromptItem {
+                    id: desktop_state::new_id(),
+                    text: note,
+                    mode: desktop_state::QueuedPromptMode::AfterTurn,
+                    skills: Vec::new(),
+                    files: Vec::new(),
+                    images: Vec::new(),
+                    enqueued_after_message_id: self.session.messages.last().map(|m| m.id.clone()),
+                });
+            self.clear_thread_note_action(window, cx);
+            let msg = self
+                .tr(
+                    "便签已加入待执行后续指令队列",
+                    "Scratchpad note added to follow-up queue",
+                )
+                .to_string();
+            self.status_message = msg;
+            self.notify_composer(cx);
+            cx.notify();
+            return;
+        }
+        self.clear_thread_note_action(window, cx);
+        self.submit_prompt(note, cx);
+    }
+
     pub fn clear_thread_note_action(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.preferences.thread_notes.remove(&self.session.id);
         self.aux_ui

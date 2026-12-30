@@ -62,10 +62,17 @@ impl Tool for KbListSourcesTool {
         let ws = self.workspace_dir.clone();
         let cache_dir = self.cache_dir.clone();
 
-        let entries = tokio::task::spawn_blocking(move || -> Result<_> {
-            let _ = super::ingest::sync_workspace_wiki_and_docs_manifest(&ws, &cache_dir);
-            let idx = KnowledgeIndex::open_in_cache_dir(&cache_dir)?;
-            Ok(idx.list_sources(Some(&ws)))
+        let (entries, sync_err) = tokio::task::spawn_blocking(move || -> Result<_> {
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| -> Result<_> {
+                let sync_err =
+                    super::ingest::sync_workspace_wiki_and_docs_manifest(&ws, &cache_dir)
+                        .err()
+                        .map(|e| format!("{e:#}"));
+                let idx = KnowledgeIndex::open_in_cache_dir(&cache_dir)
+                    .map_err(|e| anyhow!("Failed to open Reference Docs library index: {e:#}"))?;
+                Ok((idx.list_sources(Some(&ws)), sync_err))
+            }))
+            .map_err(|_| anyhow!("Reference Docs library synchronization panicked"))?
         })
         .await??;
 
@@ -74,6 +81,11 @@ impl Tool for KbListSourcesTool {
             .filter(|e| kind_filter.as_deref().is_none_or(|k| e.kind == k))
             .collect();
         if filtered.is_empty() {
+            if let Some(err) = sync_err {
+                return Ok(format!(
+                    "No Reference Docs or Repo Wiki sources are indexed yet (sync warning: {err})."
+                ));
+            }
             return Ok(
                 "No Reference Docs or Repo Wiki sources are currently indexed for this workspace."
                     .into(),
@@ -97,6 +109,9 @@ impl Tool for KbListSourcesTool {
                 e.char_count,
                 e.url
             ));
+        }
+        if let Some(err) = sync_err {
+            lines.push(format!("\n[Docs sync warning: {err}]"));
         }
         Ok(lines.join("\n"))
     }
@@ -185,11 +200,23 @@ impl Tool for KbSearchTool {
 
         let ws = self.workspace_dir.clone();
         let cache_dir = self.cache_dir.clone();
-        let idx = tokio::task::spawn_blocking(move || -> Result<KnowledgeIndex> {
-            let _ = super::ingest::sync_workspace_wiki_and_docs_manifest(&ws, &cache_dir);
-            KnowledgeIndex::open_in_cache_dir(&cache_dir)
-        })
-        .await??;
+        let (idx, sync_err) =
+            tokio::task::spawn_blocking(move || -> Result<(KnowledgeIndex, Option<String>)> {
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(
+                    || -> Result<(KnowledgeIndex, Option<String>)> {
+                        let sync_err =
+                            super::ingest::sync_workspace_wiki_and_docs_manifest(&ws, &cache_dir)
+                                .err()
+                                .map(|e| format!("{e:#}"));
+                        let idx = KnowledgeIndex::open_in_cache_dir(&cache_dir).map_err(|e| {
+                            anyhow!("Failed to open Reference Docs library index: {e:#}")
+                        })?;
+                        Ok((idx, sync_err))
+                    },
+                ))
+                .map_err(|_| anyhow!("Reference Docs library search panicked"))?
+            })
+            .await??;
 
         let embed_cfg = EmbeddingConfig::from_environment();
         if let Some(cfg) = &embed_cfg {
@@ -209,14 +236,19 @@ impl Tool for KbSearchTool {
         let flywheel_banner =
             super::flywheel::format_flywheel_priority_matches(&self.workspace_dir, &query);
 
+        let sync_note = sync_err
+            .as_ref()
+            .map(|err| format!("\n\n[Docs sync warning: {err}]"))
+            .unwrap_or_default();
+
         if hits.is_empty() {
             if let Some(priority) = flywheel_banner {
                 return Ok(format!(
-                    "{priority}\n\n(No additional fuzzy FTS5/Embedding chunks matched \"{query}\".)"
+                    "{priority}\n\n(No additional fuzzy FTS5/Embedding chunks matched \"{query}\".){sync_note}"
                 ));
             }
             return Ok(format!(
-                "No Reference Docs or Repo Wiki chunks matched query: \"{query}\". Call `kb_list_sources` to check indexed slugs."
+                "No Reference Docs or Repo Wiki chunks matched query: \"{query}\". Call `kb_list_sources` to check indexed slugs.{sync_note}"
             ));
         }
 
@@ -254,7 +286,7 @@ impl Tool for KbSearchTool {
         };
 
         Ok(format!(
-            "{body}\n\nTip: Call `kb_read_section` with `chunk_id` (and `include_neighbors: true` if needed) to read the complete untruncated section."
+            "{body}{sync_note}\n\nTip: Call `kb_read_section` with `chunk_id` (and `include_neighbors: true` if needed) to read the complete untruncated section."
         ))
     }
 }
@@ -333,14 +365,18 @@ impl Tool for KbReadSectionTool {
         let ws = self.workspace_dir.clone();
         let cache_dir = self.cache_dir.clone();
         let view = tokio::task::spawn_blocking(move || -> Result<_> {
-            let idx = KnowledgeIndex::open_in_cache_dir(&cache_dir)?;
-            idx.read_section(
-                chunk_id,
-                source.as_deref(),
-                section.as_deref(),
-                Some(&ws),
-                include_neighbors,
-            )
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| -> Result<_> {
+                let idx = KnowledgeIndex::open_in_cache_dir(&cache_dir)
+                    .map_err(|e| anyhow!("Failed to open Reference Docs library index: {e:#}"))?;
+                idx.read_section(
+                    chunk_id,
+                    source.as_deref(),
+                    section.as_deref(),
+                    Some(&ws),
+                    include_neighbors,
+                )
+            }))
+            .map_err(|_| anyhow!("Reference Docs library read_section panicked"))?
         })
         .await??;
 

@@ -1858,6 +1858,7 @@ impl PiDesktopApp {
                         if check_ws_probes {
                             if has_git_commit_auto {
                                 let mut cmd = std::process::Command::new("git");
+                                cnx_protocol::hide_std_console_window(&mut cmd);
                                 cmd.args(["rev-parse", "HEAD"]).current_dir(&ws_poll);
                                 git_head = crate::file_browser::run_std_command_bounded(
                                     &mut cmd,

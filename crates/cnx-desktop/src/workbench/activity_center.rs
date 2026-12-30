@@ -926,15 +926,18 @@ impl PiDesktopApp {
                             .child(
                                 div().h_flex().flex_wrap().items_center().gap_1().children(
                                     filter_specs.into_iter().map(|(code, lbl)| {
-                                        Button::new(("act-status-filter", code as usize))
-                                            .ghost()
-                                            .xsmall()
-                                            .selected(status_filter == code)
-                                            .child(lbl)
-                                            .on_click(cx.listener(move |this, _, _, cx| {
-                                                this.activity.activity_status_filter = code;
-                                                cx.notify();
-                                            }))
+                                        Button::new(SharedString::from(format!(
+                                            "act-status-filter-{code}"
+                                        )))
+                                        .ghost()
+                                        .xsmall()
+                                        .flex_shrink_0()
+                                        .selected(status_filter == code)
+                                        .child(lbl)
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.activity.activity_status_filter = code;
+                                            cx.notify();
+                                        }))
                                     }),
                                 ),
                             )
@@ -1347,22 +1350,39 @@ impl PiDesktopApp {
                 .child(
                     div()
                         .h_flex()
+                        .flex_wrap()
                         .items_center()
                         .justify_between()
                         .gap_2()
                         .child(
                             div()
-                                .text_size(self.ui_text(13.))
-                                .font_semibold()
-                                .text_color(rgb(c.text_primary))
-                                .child(self.tr(
-                                    "跨项目紧急度待处理队列（待我决策 → 待审阅变更 → 执行异常 → 后台定时产出）",
-                                    "Cross-Project Urgency Triage (Decision → Review → Failed → Scheduled)",
-                                )),
+                                .v_flex()
+                                .min_w_0()
+                                .flex_1()
+                                .gap(px(2.))
+                                .child(
+                                    div()
+                                        .truncate()
+                                        .text_size(self.ui_text(13.))
+                                        .font_semibold()
+                                        .text_color(rgb(c.text_primary))
+                                        .child(self.tr("跨项目待处理队列", "Cross-Project Triage")),
+                                )
+                                .child(
+                                    div()
+                                        .truncate()
+                                        .text_size(px(11.))
+                                        .text_color(rgba(c.foreground_subtle))
+                                        .child(self.tr(
+                                            "排序：待我决策 → 待审阅变更 → 执行异常 → 后台定时产出",
+                                            "Order: Decision → Review → Failed → Scheduled",
+                                        )),
+                                ),
                         )
                         .child(
                             div()
                                 .h_flex()
+                                .flex_shrink_0()
                                 .items_center()
                                 .gap_2()
                                 .when(has_clearable, |row| {
@@ -1480,6 +1500,7 @@ impl PiDesktopApp {
                         .child(
                             div()
                                 .h_flex()
+                                .flex_shrink_0()
                                 .items_center()
                                 .gap_1()
                                 .child(

@@ -21,8 +21,8 @@ pub use document::{extract_office_document_text, is_supported_office_document_pa
 pub use docx::DocxReader;
 pub use docx_writer::{DocxWriteOptions, DocxWriter};
 pub use pdf::{
-    extract_pdf_page_range, extract_pdf_preview, locate_in_pdf, PdfPageExtract, PdfPageMatch,
-    PdfPreview,
+    extract_pdf_page_range, extract_pdf_preview, extract_pdf_preview_background_safe,
+    locate_in_pdf, PdfPageExtract, PdfPageMatch, PdfPreview,
 };
 pub use pptx::{
     PptxDeckPreview, PptxReader, PptxSlideContent, PptxSlideInput, PptxSlideLayout,

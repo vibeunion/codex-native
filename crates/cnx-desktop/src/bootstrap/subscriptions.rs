@@ -52,10 +52,14 @@ impl PiDesktopApp {
             cx.subscribe_in(
                 &self.aux_ui.thread_notes_input,
                 window,
-                |this, _, event, _, cx| {
-                    if matches!(event, InputEvent::Change) {
+                |this, _, event, window, cx| match event {
+                    InputEvent::PressEnter { shift: false, .. } => {
+                        this.send_thread_note_action(window, cx);
+                    }
+                    InputEvent::Change => {
                         this.sync_current_thread_note_from_input(cx);
                     }
+                    _ => {}
                 },
             ),
         ];

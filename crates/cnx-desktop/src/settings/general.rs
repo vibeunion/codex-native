@@ -2591,6 +2591,9 @@ impl PiDesktopApp {
                 .w_full()
                 .max_h(px(260.))
                 .overflow_y_scroll()
+                .on_scroll(|_, _, cx| {
+                    cx.stop_propagation();
+                })
                 .gap(px(4.))
                 .p(px(4.))
                 .rounded(px(8.))

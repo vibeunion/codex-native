@@ -134,6 +134,7 @@ fn resolve_whisper_model(explicit: Option<&Path>) -> Option<PathBuf> {
 
 fn check_binary_version(bin: &str, args: &[&str]) -> Option<String> {
     let mut cmd = Command::new(bin);
+    cnx_protocol::process::hide_std_console_window(&mut cmd);
     cmd.args(args);
     let output = crate::worktree::run_cmd_bounded(
         &mut cmd,
@@ -578,6 +579,7 @@ pub fn run_environment_doctor_full(
     match check_binary_version("gh", &["--version"]) {
         Some(ver) => {
             let mut gh_cmd = Command::new("gh");
+            cnx_protocol::process::hide_std_console_window(&mut gh_cmd);
             gh_cmd.args(["auth", "status"]);
             let auth_ok = crate::worktree::run_cmd_bounded(
                 &mut gh_cmd,
@@ -694,6 +696,7 @@ pub fn run_environment_doctor_full(
     if let Some(ws) = workspace {
         let is_git = ws.join(".git").exists() || {
             let mut git_cmd = Command::new("git");
+            cnx_protocol::process::hide_std_console_window(&mut git_cmd);
             git_cmd.args([
                 "-C",
                 &ws.to_string_lossy(),

@@ -51,10 +51,13 @@ pub struct OcrLinesOutput {
 pub fn is_available() -> bool {
     static AVAILABLE: OnceLock<bool> = OnceLock::new();
     *AVAILABLE.get_or_init(|| {
-        let native = rightkit_ocr::Ocr::new(rightkit_ocr::OcrOptions::new(
-            rightkit_ocr::BackendPreference::Native,
-        ))
-        .probe_native()
+        let native = std::panic::catch_unwind(|| {
+            rightkit_ocr::Ocr::new(rightkit_ocr::OcrOptions::new(
+                rightkit_ocr::BackendPreference::Native,
+            ))
+            .probe_native()
+            .unwrap_or(false)
+        })
         .unwrap_or(false);
         native || command_available("tesseract")
     })
@@ -95,7 +98,24 @@ pub fn ocr_image_attachment(image: &ImageAttachment) -> Result<OcrOutput> {
 
 /// Recognize text from all (bounded) pages of a PDF using system OCR.
 pub fn ocr_pdf_file(path: &Path, max_chars: usize) -> Result<OcrOutput> {
-    let pages = rasterize_pdf_pages(path, MAX_OCR_PDF_PAGES)?;
+    ocr_pdf_file_with_options(path, max_chars, true)
+}
+
+/// Runs PDF OCR while skipping in-process Windows WinRT native OCR on background workers
+/// (preserving external `tesseract` CLI OCR on Windows and native Vision OCR on macOS).
+pub fn ocr_pdf_file_background_safe(path: &Path, max_chars: usize) -> Result<OcrOutput> {
+    ocr_pdf_file_with_options(path, max_chars, !cfg!(target_os = "windows"))
+}
+
+fn ocr_pdf_file_with_options(
+    path: &Path,
+    max_chars: usize,
+    allow_native_backend: bool,
+) -> Result<OcrOutput> {
+    let pages = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        rasterize_pdf_pages(path, MAX_OCR_PDF_PAGES)
+    }))
+    .map_err(|_| anyhow::anyhow!("PDF rasterizer panicked on {}", path.display()))??;
     if pages.is_empty() {
         bail!("PDF produced no raster pages for OCR: {}", path.display());
     }
@@ -107,7 +127,7 @@ pub fn ocr_pdf_file(path: &Path, max_chars: usize) -> Result<OcrOutput> {
         if char_count >= cap {
             break;
         }
-        let page_ocr = ocr_rgb_image_with_fallback(page, None)
+        let page_ocr = ocr_rgb_image_with_options(page, None, allow_native_backend)
             .with_context(|| format!("OCR failed on PDF page {} of {}", idx + 1, path.display()))?;
         if !backends.contains(&page_ocr.backend) {
             backends.push(page_ocr.backend.clone());
@@ -163,8 +183,12 @@ fn decode_image_for_ocr(bytes: &[u8]) -> Result<RgbImage> {
     Ok(decoded.into_rgb8())
 }
 
-fn ocr_rgb_image_with_fallback(rgb: &RgbImage, encoded: Option<&[u8]>) -> Result<OcrOutput> {
-    let out = ocr_rgb_lines_with_fallback(rgb, encoded)?;
+fn ocr_rgb_image_with_options(
+    rgb: &RgbImage,
+    encoded: Option<&[u8]>,
+    allow_native_backend: bool,
+) -> Result<OcrOutput> {
+    let out = ocr_rgb_lines_with_options(rgb, encoded, allow_native_backend)?;
     Ok(OcrOutput {
         text: out.text,
         backend: out.backend,
@@ -172,10 +196,26 @@ fn ocr_rgb_image_with_fallback(rgb: &RgbImage, encoded: Option<&[u8]>) -> Result
 }
 
 fn ocr_rgb_lines_with_fallback(rgb: &RgbImage, encoded: Option<&[u8]>) -> Result<OcrLinesOutput> {
-    let mut engine = rightkit_ocr::Ocr::new(rightkit_ocr::OcrOptions::new(
-        rightkit_ocr::BackendPreference::Native,
-    ));
-    let native_error = match engine.recognize(rgb) {
+    ocr_rgb_lines_with_options(rgb, encoded, true)
+}
+
+fn ocr_rgb_lines_with_options(
+    rgb: &RgbImage,
+    encoded: Option<&[u8]>,
+    allow_native_backend: bool,
+) -> Result<OcrLinesOutput> {
+    let recognize_outcome = if allow_native_backend {
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let mut engine = rightkit_ocr::Ocr::new(rightkit_ocr::OcrOptions::new(
+                rightkit_ocr::BackendPreference::Native,
+            ));
+            engine.recognize(rgb).map_err(|err| err.to_string())
+        }))
+        .unwrap_or_else(|_| Err("native OCR backend panicked".to_string()))
+    } else {
+        Err("in-process native OCR skipped for background worker safety".to_string())
+    };
+    let native_error = match recognize_outcome {
         Ok(result) => {
             let backend = match result.backend {
                 rightkit_ocr::OcrBackend::Vision => "macos-vision",
@@ -207,7 +247,7 @@ fn ocr_rgb_lines_with_fallback(rgb: &RgbImage, encoded: Option<&[u8]>) -> Result
                 lines,
             });
         }
-        Err(err) => err.to_string(),
+        Err(err) => err,
     };
 
     if let Some(bytes) = encoded {

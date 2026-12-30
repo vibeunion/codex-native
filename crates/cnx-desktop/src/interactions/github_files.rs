@@ -1985,9 +1985,19 @@ impl PiDesktopApp {
                         } else {
                             String::new()
                         };
-                        this.aux_ui.export_notice =
-                            format!("Exported Markdown: {}{suffix}", dest.display());
-                        this.status_message = this.aux_ui.export_notice.clone();
+                        let notice = if this.language == Language::Chinese {
+                            format!("已导出 Markdown：{dir}{suffix}", dir = dest.display())
+                        } else {
+                            format!("Exported Markdown: {}{suffix}", dest.display())
+                        };
+                        this.aux_ui.export_notice = notice.clone();
+                        this.status_message = notice.clone();
+                        this.push_toast(
+                            crate::toast_stack::ToastKind::Success,
+                            this.tr("已导出 Markdown", "Markdown exported").to_string(),
+                            Some(notice),
+                            cx,
+                        );
                     }
                     Err(err) => {
                         this.aux_ui.export_notice = err.clone();
@@ -3098,6 +3108,7 @@ impl PiDesktopApp {
                 Some(r) => r,
                 None => tokio::task::spawn_blocking(move || {
                     let mut cmd = std::process::Command::new("git");
+                    cnx_protocol::hide_std_console_window(&mut cmd);
                     cmd.args(["remote", "get-url", "origin"]).current_dir(&ws);
                     crate::file_browser::run_std_command_bounded(
                         &mut cmd,

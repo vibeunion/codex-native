@@ -16,6 +16,7 @@ pub fn format_pr_feedback_prompt(pr: &PrStatusSummary) -> String {
 
 pub async fn fetch_pr_status(workspace: &Path) -> Option<PrStatusSummary> {
     let mut cmd = Command::new("gh");
+    cnx_protocol::process::hide_tokio_console_window(&mut cmd);
     cmd.args([
         "pr",
         "view",
@@ -362,6 +363,7 @@ pub async fn explain_git_ignore(
         .ok_or_else(|| anyhow::anyhow!("Invalid relative workspace path"))?;
     anyhow::ensure!(!clean_rel.starts_with('-'), "Invalid path");
     let mut cmd = Command::new("git");
+    cnx_protocol::process::hide_tokio_console_window(&mut cmd);
     cmd.args(["check-ignore", "-v", "--", &clean_rel])
         .current_dir(workspace)
         .env("GIT_OPTIONAL_LOCKS", "0");

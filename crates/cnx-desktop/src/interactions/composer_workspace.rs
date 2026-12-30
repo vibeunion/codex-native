@@ -490,6 +490,25 @@ pub(crate) fn format_attachment_feedback(
 }
 
 impl PiDesktopApp {
+    pub(crate) fn return_to_active_chat(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let mut changed = false;
+        if self.sidebar.selected_nav != "chat" {
+            self.sidebar.selected_nav = "chat";
+            self.skill_prompt.skill_add_drawer_open = false;
+            self.skill_prompt.skill_record_open = false;
+            changed = true;
+        }
+        if self.settings_ui.show_settings {
+            self.settings_ui.show_settings = false;
+            changed = true;
+        }
+        if changed {
+            self.notify_sidebar(cx);
+            self.focus_composer(window, cx);
+            cx.notify();
+        }
+    }
+
     pub fn focus_composer(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.settings_ui.show_settings = false;
         self.sidebar.selected_nav = "chat";
@@ -2514,6 +2533,7 @@ impl PiDesktopApp {
                             return None;
                         }
                         let mut cmd = std::process::Command::new("git");
+                        cnx_protocol::hide_std_console_window(&mut cmd);
                         cmd.args(["remote", "get-url", "origin"]).current_dir(&dir);
                         crate::file_browser::run_std_command_bounded(
                             &mut cmd,

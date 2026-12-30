@@ -1683,6 +1683,7 @@ impl PiDesktopApp {
                                                                             .background_executor()
                                                                             .spawn(async move {
                                                                                 let mut cmd = std::process::Command::new("git");
+                                                                                cnx_protocol::hide_std_console_window(&mut cmd);
                                                                                 cmd.args(["remote", "get-url", "origin"])
                                                                                     .current_dir(&dir);
                                                                                 crate::file_browser::run_std_command_bounded(
@@ -2926,8 +2927,16 @@ impl PiDesktopApp {
                             .rounded(SIDEBAR_NAV_RADIUS)
                             .justify_start()
                             .px(px(8.))
-                            .selected(entry.is_active)
-                            .toggled(entry.is_active)
+                            .selected(
+                                entry.is_active
+                                    && self.sidebar.selected_nav == "chat"
+                                    && !self.settings_ui.show_settings,
+                            )
+                            .toggled(
+                                entry.is_active
+                                    && self.sidebar.selected_nav == "chat"
+                                    && !self.settings_ui.show_settings,
+                            )
                             .flex_1()
                             .min_w_0()
                             .child(

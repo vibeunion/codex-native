@@ -590,12 +590,14 @@ pub fn run_worktree_setup_script(repo_dir: &Path, worktree_dir: &Path) -> Result
             #[cfg(windows)]
             let mut cmd = {
                 let mut c = Command::new("cmd");
+                cnx_protocol::process::hide_std_console_window(&mut c);
                 c.arg("/C").arg(&inline_setup);
                 c
             };
             #[cfg(not(windows))]
             let mut cmd = {
                 let mut c = Command::new("sh");
+                cnx_protocol::process::hide_std_console_window(&mut c);
                 c.arg("-c").arg(&inline_setup);
                 c
             };
@@ -619,6 +621,7 @@ pub fn run_worktree_setup_script(repo_dir: &Path, worktree_dir: &Path) -> Result
         return Ok(None);
     };
     let mut cmd = Command::new("sh");
+    cnx_protocol::process::hide_std_console_window(&mut cmd);
     cmd.arg(&script)
         .current_dir(worktree_dir)
         .env("CODEX_REPO_ROOT", repo_dir)
@@ -652,6 +655,7 @@ pub fn run_worktree_setup_script(repo_dir: &Path, worktree_dir: &Path) -> Result
 fn run_git_raw(dir: &Path, args: &[&str]) -> Result<Vec<u8>> {
     const MAX_GIT_RAW_BYTES: usize = 16 * 1024 * 1024;
     let mut cmd = Command::new("git");
+    cnx_protocol::process::hide_std_console_window(&mut cmd);
     cmd.args(args)
         .current_dir(dir)
         .env("GIT_TERMINAL_PROMPT", "0");
@@ -880,6 +884,7 @@ pub fn create_worktree_with_local_changes(repo_dir: &Path, label: &str) -> Resul
 
     if !tracked_patch.is_empty() {
         let mut cmd = Command::new("git");
+        cnx_protocol::process::hide_std_console_window(&mut cmd);
         cmd.args(["apply", "--whitespace=nowarn", "-"])
             .current_dir(&info.path)
             .env("GIT_TERMINAL_PROMPT", "0");
@@ -976,6 +981,7 @@ fn run_git_bounded_with_timeout(
     max_bytes: usize,
 ) -> Result<(std::process::ExitStatus, Vec<u8>, Vec<u8>)> {
     let mut cmd = Command::new("git");
+    cnx_protocol::process::hide_std_console_window(&mut cmd);
     cmd.args(args)
         .current_dir(worktree_dir)
         .env("GIT_TERMINAL_PROMPT", "0")
@@ -1095,6 +1101,7 @@ pub fn apply_worktree_with_conflict_detection(
                 run_git_raw(worktree_dir, &["diff", "--binary", base_branch]).unwrap_or_default();
             if !patch.is_empty() {
                 let mut cmd3 = Command::new("git");
+                cnx_protocol::process::hide_std_console_window(&mut cmd3);
                 cmd3.args(["apply", "--3way", "--whitespace=nowarn", "-"])
                     .current_dir(base_dir)
                     .env("GIT_TERMINAL_PROMPT", "0");
@@ -1183,6 +1190,7 @@ pub fn apply_worktree_to_base(
     }
 
     let mut apply_cmd = Command::new("git");
+    cnx_protocol::process::hide_std_console_window(&mut apply_cmd);
     apply_cmd
         .args(["apply", "--whitespace=nowarn", "-"])
         .current_dir(base_dir)
@@ -1265,6 +1273,7 @@ pub fn merge_worktree_to_base(
     };
 
     let mut merge_cmd = Command::new("git");
+    cnx_protocol::process::hide_std_console_window(&mut merge_cmd);
     merge_cmd
         .args([
             "-c",
@@ -2207,6 +2216,7 @@ pub fn preview_worktree_handoff(
         (conflicting_target_files.is_empty(), None)
     } else {
         let mut cmd = Command::new("git");
+        cnx_protocol::process::hide_std_console_window(&mut cmd);
         cmd.args(["apply", "--check", "--3way", "--whitespace=nowarn", "-"])
             .current_dir(target_dir)
             .env("GIT_TERMINAL_PROMPT", "0");
@@ -2332,6 +2342,7 @@ pub fn handoff_worktree_changes_to_local(
 
     if !tracked_patch.is_empty() {
         let mut cmd = Command::new("git");
+        cnx_protocol::process::hide_std_console_window(&mut cmd);
         cmd.args(["apply", "--3way", "--whitespace=nowarn", "-"])
             .current_dir(&root)
             .env("GIT_TERMINAL_PROMPT", "0");
@@ -2542,6 +2553,7 @@ pub fn restore_worktree_from_snapshot(
     if let Ok(patch_bytes) = std::fs::read(&snapshot.patch_path) {
         if !patch_bytes.is_empty() {
             let mut cmd = Command::new("git");
+            cnx_protocol::process::hide_std_console_window(&mut cmd);
             cmd.args(["apply", "--3way", "--whitespace=nowarn", "-"])
                 .current_dir(&canonical)
                 .env("GIT_TERMINAL_PROMPT", "0");

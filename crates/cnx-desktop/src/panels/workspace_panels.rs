@@ -17,11 +17,13 @@ impl PiDesktopApp {
             .child(
                 div()
                     .h_flex()
+                    .flex_wrap()
                     .items_center()
                     .justify_between()
                     .gap(px(6.))
                     .child(
                         div()
+                            .flex_shrink_0()
                             .text_size(self.ui_text(13.))
                             .font_semibold()
                             .child(self.tr("Git Worktree 控制台", "Git Worktrees")),
@@ -29,6 +31,8 @@ impl PiDesktopApp {
                     .child(
                         div()
                             .h_flex()
+                            .flex_wrap()
+                            .items_center()
                             .gap(px(4.))
                             .child(
                                 Button::new("wt-create-local-btn")
@@ -186,18 +190,23 @@ impl PiDesktopApp {
                         )
                         .child(
                             div()
-                                .h(px(120.))
                                 .w_full()
-                                .child(Textarea::new(&self.ws_ops.wt_setup_script_input).h_full()),
+                                .min_w_0()
+                                .overflow_hidden()
+                                .child(Textarea::new(&self.ws_ops.wt_setup_script_input)),
                         )
                         .child(
                             div()
                                 .h_flex()
+                                .flex_wrap()
                                 .items_center()
                                 .justify_between()
                                 .gap(px(6.))
                                 .child(
                                     div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .truncate()
                                         .text_size(px(10.))
                                         .text_color(rgba(colors.foreground_subtle))
                                         .child(self.ws_ops.wt_setup_notice.clone()),
@@ -205,6 +214,7 @@ impl PiDesktopApp {
                                 .child(
                                     div()
                                         .h_flex()
+                                        .flex_shrink_0()
                                         .gap(px(4.))
                                         .child(
                                             Button::new("wt-setup-save-btn")
@@ -235,18 +245,23 @@ impl PiDesktopApp {
                         )
                         .child(
                             div()
-                                .h(px(95.))
                                 .w_full()
-                                .child(Textarea::new(&self.ws_ops.wt_hydrate_json_input).h_full()),
+                                .min_w_0()
+                                .overflow_hidden()
+                                .child(Textarea::new(&self.ws_ops.wt_hydrate_json_input)),
                         )
                         .child(
                             div()
                                 .h_flex()
+                                .flex_wrap()
                                 .items_center()
                                 .justify_between()
                                 .gap(px(6.))
                                 .child(
                                     div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .truncate()
                                         .text_size(px(10.))
                                         .text_color(rgba(colors.foreground_subtle))
                                         .child(self.ws_ops.wt_hydrate_json_notice.clone()),
@@ -255,6 +270,7 @@ impl PiDesktopApp {
                                     Button::new("wt-hydrate-save-btn")
                                         .outline()
                                         .xsmall()
+                                        .flex_shrink_0()
                                         .child(self.tr("保存 worktree.json", "Save worktree.json"))
                                         .on_click(cx.listener(|this, _, _, cx| {
                                             this.save_wt_hydrate_json_action(cx);

@@ -1116,7 +1116,22 @@ impl PiDesktopApp {
                                             .ghost()
                                             .xsmall()
                                             .selected(is_steer)
-                                            .child(if is_steer { "Steer" } else { "Next" })
+                                            .tooltip(if is_steer {
+                                                self.tr(
+                                                    "当前为引导模式：在运行中轮次注入补充指令（点击切换为下一条）",
+                                                    "Steer mode: inject into current running turn (click to switch to Next)",
+                                                )
+                                            } else {
+                                                self.tr(
+                                                    "当前为排队模式：等待本轮结束后作为下一条发送（点击切换为引导）",
+                                                    "Next mode: send after current turn finishes (click to switch to Steer)",
+                                                )
+                                            })
+                                            .child(if is_steer {
+                                                self.tr("引导", "Steer")
+                                            } else {
+                                                self.tr("下一条", "Next")
+                                            })
                                             .on_click(cx.listener(move |this, _, _, cx| {
                                                 this.toggle_queue_item_mode(&id_mode, cx);
                                             })),
@@ -1164,10 +1179,18 @@ impl PiDesktopApp {
                                         Button::new(format!("q-run-{}", item.id))
                                             .ghost()
                                             .xsmall()
-                                            .child(if self.is_executing {
-                                                "Steer ▶"
+                                            .tooltip(if self.is_executing {
+                                                self.tr(
+                                                    "立即作为引导指令注入当前运行任务",
+                                                    "Steer into the active turn immediately",
+                                                )
                                             } else {
-                                                "▶"
+                                                self.tr("立即发送此条指令", "Run this queued prompt now")
+                                            })
+                                            .child(if self.is_executing {
+                                                self.tr("立即引导 ▶", "Steer ▶")
+                                            } else {
+                                                self.tr("发送 ▶", "Run ▶")
                                             })
                                             .on_click(cx.listener(move |this, _, _, cx| {
                                                 this.run_queue_item_now(&id_run, cx);

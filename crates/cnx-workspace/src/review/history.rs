@@ -774,6 +774,7 @@ async fn run_git_bisect_cmd_raw(
     timeout: Duration,
 ) -> Result<String> {
     let mut cmd = Command::new("git");
+    cnx_protocol::process::hide_tokio_console_window(&mut cmd);
     cmd.args(["--no-pager", "-c", "color.ui=false"])
         .args(args)
         .current_dir(workspace)

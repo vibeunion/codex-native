@@ -257,6 +257,7 @@ pub fn set_github_repo_secret(
     let clean_val = secret_value.trim();
     anyhow::ensure!(!clean_val.is_empty(), "Secret value must not be empty");
     let mut cmd = Command::new("gh");
+    cnx_protocol::process::hide_std_console_window(&mut cmd);
     cmd.args(["secret", "set", clean_name])
         .current_dir(workspace);
     proxy.apply_to_command(&mut cmd);

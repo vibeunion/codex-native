@@ -448,6 +448,9 @@ impl PiDesktopApp {
                                 .py(px(8.))
                                 .max_h(px(240.))
                                 .overflow_y_scroll()
+                                .on_scroll(|_, _, cx| {
+                                    cx.stop_propagation();
+                                })
                                 .v_flex()
                                 .gap(px(4.))
                                 .child(

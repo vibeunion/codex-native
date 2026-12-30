@@ -271,6 +271,18 @@ fn run_pdftotext_with_timeout(path: &Path, timeout: Duration, max_bytes: usize) 
 /// Extracts a safe local preview (page count + text) from a PDF file using `pdftotext` when available
 /// and a pure-Rust content/FlateDecode fallback otherwise.
 pub fn extract_pdf_preview(path: &Path, max_chars: usize) -> Result<PdfPreview> {
+    extract_pdf_preview_with_options(path, max_chars, false)
+}
+
+pub fn extract_pdf_preview_background_safe(path: &Path, max_chars: usize) -> Result<PdfPreview> {
+    extract_pdf_preview_with_options(path, max_chars, true)
+}
+
+fn extract_pdf_preview_with_options(
+    path: &Path,
+    max_chars: usize,
+    background_safe_ocr: bool,
+) -> Result<PdfPreview> {
     let mut file =
         File::open(path).with_context(|| format!("PDF file is unavailable: {}", path.display()))?;
     let meta = file
@@ -313,7 +325,14 @@ pub fn extract_pdf_preview(path: &Path, max_chars: usize) -> Result<PdfPreview> 
 
     let fallback = extract_pdf_text_pure_rust(&bytes, max_chars.saturating_add(16));
     if fallback.trim().chars().count() < 16 {
-        if let Ok(ocr) = crate::tools::ocr::ocr_pdf_file(path, max_chars) {
+        let ocr_attempt = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            if background_safe_ocr {
+                crate::tools::ocr::ocr_pdf_file_background_safe(path, max_chars)
+            } else {
+                crate::tools::ocr::ocr_pdf_file(path, max_chars)
+            }
+        }));
+        if let Ok(Ok(ocr)) = ocr_attempt {
             if !ocr.text.trim().is_empty() {
                 let (text, truncated) = clamp_chars(ocr.text, max_chars);
                 return Ok(PdfPreview {

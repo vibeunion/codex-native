@@ -1005,7 +1005,6 @@ impl PiDesktopApp {
                                     Button::new("composer-vision-clear-imgs")
                                         .ghost()
                                         .xsmall()
-                                        .disabled(composer_busy)
                                         .child(self.tr("移除图片", "Remove images"))
                                         .on_click(cx.listener(|this, _, _, cx| {
                                             this.draft_state.draft_images.remove(&this.session.id);
@@ -1140,7 +1139,6 @@ impl PiDesktopApp {
                                                         .rounded_full()
                                                         .flex_shrink_0()
                                                         .tooltip(composer_remove_token_label)
-                                                        .disabled(composer_busy)
                                                         .child(
                                                             Icon::new(Glyph::X)
                                                                 .size(px(11.))
@@ -1269,7 +1267,6 @@ impl PiDesktopApp {
                                                     .flex_shrink_0()
                                                     .tooltip(composer_remove_label)
                                                     .accessibility_label(composer_remove_label)
-                                                    .disabled(composer_busy)
                                                     .child(
                                                         Icon::new(Glyph::X)
                                                             .size(px(12.))
@@ -1347,7 +1344,6 @@ impl PiDesktopApp {
                                                         .accessibility_label(
                                                             composer_remove_file_label,
                                                         )
-                                                        .disabled(composer_busy)
                                                         .child(
                                                             Icon::new(Glyph::X)
                                                                 .size(px(12.))
@@ -1422,7 +1418,6 @@ impl PiDesktopApp {
                                                             .top(px(2.))
                                                             .right(px(2.))
                                                             .tooltip(composer_remove_image_label)
-                                                            .disabled(composer_busy)
                                                             .child(
                                                                 Icon::new(Glyph::X)
                                                                     .size(px(10.))
@@ -1499,7 +1494,6 @@ impl PiDesktopApp {
                                                         .rounded_full()
                                                         .flex_shrink_0()
                                                         .tooltip(rm_tip)
-                                                        .disabled(composer_busy)
                                                         .child(
                                                             Icon::new(Glyph::X)
                                                                 .size(px(11.))
@@ -1547,7 +1541,9 @@ impl PiDesktopApp {
                                                             .small()
                                                             .h(px(20.))
                                                             .p_0()
+                                                            .flex_1()
                                                             .min_w_0()
+                                                            .overflow_hidden()
                                                             .child(
                                                                 div()
                                                                     .h_flex()
@@ -1591,7 +1587,6 @@ impl PiDesktopApp {
                                                                 .rounded_full()
                                                                 .tooltip(expand_tip)
                                                                 .accessibility_label(expand_tip)
-                                                                .disabled(composer_busy)
                                                                 .child(
                                                                     div()
                                                                         .text_size(px(10.))
@@ -1615,7 +1610,7 @@ impl PiDesktopApp {
                                                             .w(px(18.))
                                                             .p_0()
                                                             .rounded_full()
-                                                            .disabled(composer_busy)
+                                                            .flex_shrink_0()
                                                             .child(
                                                                 Icon::new(Glyph::X)
                                                                     .size(px(12.))

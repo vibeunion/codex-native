@@ -1077,6 +1077,7 @@ async fn run_single_hook(
     #[cfg(target_os = "windows")]
     let mut cmd = {
         let mut c = Command::new("cmd.exe");
+        cnx_protocol::process::hide_tokio_console_window(&mut c);
         cnx_sandbox::sandbox::apply_windows_cmd_invocation(c.as_std_mut(), shell_cmd);
         c
     };

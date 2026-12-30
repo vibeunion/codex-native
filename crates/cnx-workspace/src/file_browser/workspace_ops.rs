@@ -761,6 +761,7 @@ pub async fn run_command_repeatedly(
             #[cfg(target_os = "windows")]
             {
                 let mut c = tokio::process::Command::new("cmd.exe");
+                cnx_protocol::process::hide_tokio_console_window(&mut c);
                 cnx_sandbox::sandbox::apply_windows_cmd_invocation(c.as_std_mut(), &cmd_str);
                 c
             }

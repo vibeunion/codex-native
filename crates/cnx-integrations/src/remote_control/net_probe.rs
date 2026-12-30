@@ -222,6 +222,7 @@ fn enumerate_os_ipv4_interfaces() -> Vec<(String, Ipv4Addr)> {
 #[cfg(windows)]
 fn enumerate_os_ipv4_interfaces() -> Vec<(String, Ipv4Addr)> {
     let mut cmd = Command::new("ipconfig");
+    cnx_protocol::process::hide_std_console_window(&mut cmd);
     let Ok(output) = crate::worktree::run_cmd_bounded(
         &mut cmd,
         "ipconfig",
@@ -448,6 +449,7 @@ pub fn probe_network_interfaces_now() -> NetworkProbeSnapshot {
 
     if let Some(bin) = ts_cli {
         let mut cmd = Command::new(&bin);
+        cnx_protocol::process::hide_std_console_window(&mut cmd);
         cmd.args(["status", "--json"]);
         if let Ok(output) = crate::worktree::run_cmd_bounded(
             &mut cmd,

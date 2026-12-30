@@ -27,7 +27,8 @@ pub use identity::AppIdentity;
 pub use paths::{default_managed_data_dir, resolve_managed_data_dir, user_home_dir};
 pub use process::{
     classify_subprocess_exit_code, configure_isolated_companion_command,
-    format_subprocess_exit_diagnostic, SubprocessCrashKind,
+    format_subprocess_exit_diagnostic, hide_std_console_window, hide_tokio_console_window,
+    SubprocessCrashKind,
 };
 pub use relay_api::{
     format_relay_bytes, parse_cnxp_license_key, IssueLicenseRequest, IssueLicenseResponse,

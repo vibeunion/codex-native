@@ -171,7 +171,7 @@ impl PiDesktopApp {
                     )
                     .child(
                         icon_button("close-review", self.tr("关闭", "Close"), Glyph::X).on_click(
-                            cx.listener(|this, _, window, cx| this.toggle_review(window, cx)),
+                            cx.listener(|this, _, window, cx| this.close_side_pane(window, cx)),
                         ),
                     )
             })

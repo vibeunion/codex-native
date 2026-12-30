@@ -23,6 +23,7 @@ async fn run_git_output_bounded(
 ) -> Option<String> {
     const MAX_MCP_GIT_BYTES: usize = 256 * 1024;
     let mut cmd = tokio::process::Command::new("git");
+    cnx_protocol::process::hide_tokio_console_window(&mut cmd);
     cmd.args(args)
         .current_dir(workspace)
         .stdin(std::process::Stdio::null())

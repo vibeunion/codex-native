@@ -238,6 +238,7 @@ fn sync_git_marketplace_into_cache_dir(
     for clone_url in &clone_candidates {
         let _ = fs::remove_dir_all(&tmp_dir);
         let mut cmd = Command::new("git");
+        cnx_protocol::process::hide_std_console_window(&mut cmd);
         cmd.args(["-c", "protocol.ext.allow=never"]);
         if clone_url.starts_with("https://") {
             cmd.args(["-c", "protocol.allow=https"]);
@@ -293,6 +294,7 @@ fn sync_git_marketplace_into_cache_dir(
 
     if !mp.sparse_paths.is_empty() {
         let mut sp_cmd = Command::new("git");
+        cnx_protocol::process::hide_std_console_window(&mut sp_cmd);
         sp_cmd
             .current_dir(&tmp_dir)
             .arg("sparse-checkout")
@@ -312,6 +314,7 @@ fn sync_git_marketplace_into_cache_dir(
     }
 
     let mut rev_cmd = Command::new("git");
+    cnx_protocol::process::hide_std_console_window(&mut rev_cmd);
     rev_cmd.current_dir(&tmp_dir).args(["rev-parse", "HEAD"]);
     let rev_out = crate::worktree::run_cmd_bounded(
         &mut rev_cmd,

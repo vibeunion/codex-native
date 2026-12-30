@@ -337,6 +337,7 @@ pub fn apply_windows_cmd_invocation(cmd: &mut std::process::Command, command_str
 #[cfg(target_os = "windows")]
 pub fn build_windows_cmd_command(command_str: &str) -> tokio::process::Command {
     let mut cmd = tokio::process::Command::new("cmd.exe");
+    cnx_protocol::process::hide_tokio_console_window(&mut cmd);
     apply_windows_cmd_invocation(cmd.as_std_mut(), command_str);
     cmd
 }

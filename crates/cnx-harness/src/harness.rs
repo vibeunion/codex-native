@@ -1627,6 +1627,7 @@ impl HarnessServerCore {
     ) -> Result<Vec<u8>> {
         use tokio::io::AsyncReadExt;
         let mut cmd = tokio::process::Command::new("git");
+        cnx_protocol::process::hide_tokio_console_window(&mut cmd);
         cmd.args(args)
             .current_dir(workspace)
             .kill_on_drop(true)

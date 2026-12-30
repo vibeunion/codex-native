@@ -115,6 +115,7 @@ pub fn send_desktop_notification(title: &str, body: &str) {
              $n.Visible = $true; \
              $n.ShowBalloonTip(4000, $env:CN_NOTIFY_TITLE, $env:CN_NOTIFY_BODY, [System.Windows.Forms.ToolTipIcon]::Info)";
         let mut cmd = Command::new("powershell");
+        cnx_protocol::hide_std_console_window(&mut cmd);
         cmd.env("CN_NOTIFY_TITLE", &clean_title)
             .env("CN_NOTIFY_BODY", &clean_body)
             .args(["-NoProfile", "-WindowStyle", "Hidden", "-Command", script]);
@@ -182,6 +183,7 @@ fn speak_text_aloud_bounded(text: &str, max_chars: usize, timeout: std::time::Du
     {
         let script = "Add-Type -AssemblyName System.Speech; (New-Object System.Speech.Synthesis.SpeechSynthesizer).Speak($env:CN_SPEAK_TEXT)";
         let mut cmd = Command::new("powershell");
+        cnx_protocol::hide_std_console_window(&mut cmd);
         cmd.env("CN_SPEAK_TEXT", &clean).args([
             "-NoProfile",
             "-WindowStyle",
@@ -237,6 +239,7 @@ pub fn play_notification_chime(kind: NotificationSoundKind) {
         };
         let cmd_arg = format!("[System.Media.SystemSounds]::{ps_sound}.Play()");
         let mut cmd = Command::new("powershell");
+        cnx_protocol::hide_std_console_window(&mut cmd);
         cmd.args(["-NoProfile", "-WindowStyle", "Hidden", "-Command", &cmd_arg]);
         spawn_reaped(cmd);
     }

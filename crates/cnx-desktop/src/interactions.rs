@@ -80,6 +80,7 @@ pub(super) async fn run_tokio_command_bounded(
     timeout: Duration,
     max_stream_bytes: usize,
 ) -> anyhow::Result<(std::process::ExitStatus, Vec<u8>, Vec<u8>)> {
+    cnx_protocol::hide_tokio_console_window(cmd);
     cmd.stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
@@ -737,6 +738,7 @@ impl PiDesktopApp {
 
     pub fn activate_conversation(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
         if self.session.id == id {
+            self.return_to_active_chat(window, cx);
             return;
         }
         if !self.session_summaries.contains_key(id) && !self.session_history.contains_key(id) {

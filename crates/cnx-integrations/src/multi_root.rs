@@ -16,6 +16,7 @@ fn run_git_multi_root(
     timeout_secs: u64,
 ) -> Result<crate::worktree::BoundedCmdOutput, String> {
     let mut cmd = Command::new("git");
+    cnx_protocol::process::hide_std_console_window(&mut cmd);
     cmd.args(args)
         .current_dir(root)
         .env("GIT_TERMINAL_PROMPT", "0");

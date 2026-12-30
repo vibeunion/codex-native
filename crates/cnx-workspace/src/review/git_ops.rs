@@ -774,6 +774,7 @@ pub async fn create_pull_request(workspace: &Path, title: &str, body: &str) -> R
         args.extend(["--title", title_trimmed, "--body", body.trim()]);
     }
     let mut cmd = Command::new("gh");
+    cnx_protocol::process::hide_tokio_console_window(&mut cmd);
     cmd.args(&args).current_dir(workspace);
     let (status, stdout, stderr) = run_command_bounded(
         &mut cmd,
@@ -1103,6 +1104,7 @@ pub async fn rebase_autosquash(workspace: &Path, base_ref: &str) -> Result<Strin
     let base = base_ref.trim();
     anyhow::ensure!(is_safe_git_ref(base), "Invalid rebase base ref");
     let mut cmd = Command::new("git");
+    cnx_protocol::process::hide_tokio_console_window(&mut cmd);
     cmd.args([
         "--no-pager",
         "-c",

@@ -7,7 +7,9 @@
 
 use super::chunker::{extract_html_title, extract_same_prefix_links, html_to_structured_markdown};
 use super::{sanitize_doc_slug, CachedDocEntry, KnowledgeDocumentInput, KnowledgeIndex};
-use crate::tools::office::{extract_pdf_preview, DocxReader, PptxReader, XlsxReader};
+use crate::tools::office::{
+    extract_pdf_preview_background_safe, DocxReader, PptxReader, XlsxReader,
+};
 use anyhow::{bail, Context, Result};
 use cnx_providers::proxy::{read_response_text_bounded, ProxyConfig};
 use std::collections::{HashSet, VecDeque};
@@ -399,6 +401,18 @@ fn read_bounded_utf8(path: &Path, max_bytes: u64) -> Result<String> {
 }
 
 fn extract_local_file_markdown(path: &Path) -> Result<String> {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        extract_local_file_markdown_inner(path)
+    }))
+    .map_err(|_| {
+        anyhow::anyhow!(
+            "Document parser panicked while reading '{}'",
+            path.display()
+        )
+    })?
+}
+
+fn extract_local_file_markdown_inner(path: &Path) -> Result<String> {
     let ext = path
         .extension()
         .and_then(|e| e.to_str())
@@ -406,7 +420,7 @@ fn extract_local_file_markdown(path: &Path) -> Result<String> {
         .to_ascii_lowercase();
     match ext.as_str() {
         "pdf" => {
-            let preview = extract_pdf_preview(path, MAX_SINGLE_PAGE_CHARS)?;
+            let preview = extract_pdf_preview_background_safe(path, MAX_SINGLE_PAGE_CHARS)?;
             if preview.text.trim().chars().count() < 16 {
                 bail!(
                     "PDF '{}' has no extractable text layer and system OCR fallback produced no text",

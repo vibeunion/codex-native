@@ -66,6 +66,7 @@ pub fn shell_command(command: &str) -> Command {
     {
         let shell = std::env::var("SHELL").unwrap_or_else(|_| "/bin/sh".to_string());
         let mut cmd = Command::new(shell);
+        cnx_protocol::process::hide_std_console_window(&mut cmd);
         cmd.arg("-c").arg(command);
         cmd
     }

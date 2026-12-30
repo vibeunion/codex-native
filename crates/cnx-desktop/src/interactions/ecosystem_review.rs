@@ -1810,6 +1810,7 @@ impl PiDesktopApp {
         };
         let worker = self.runtime.spawn(async move {
             let mut cmd = tokio::process::Command::new("sh");
+            cnx_protocol::hide_tokio_console_window(&mut cmd);
             cmd.arg(&script_path).current_dir(&root);
             let (status, stdout_b, stderr_b) = run_tokio_command_bounded(
                 &mut cmd,
@@ -3086,6 +3087,7 @@ impl PiDesktopApp {
         let worker = self.runtime.spawn_blocking(move || {
             let run_git = |args: &[&str]| -> String {
                 let mut cmd = std::process::Command::new("git");
+                cnx_protocol::hide_std_console_window(&mut cmd);
                 cmd.args(args).current_dir(&ws);
                 crate::file_browser::run_std_command_bounded(
                     &mut cmd,

@@ -215,28 +215,64 @@ impl PiDesktopApp {
                             ))
                             .child(".csv ↗")
                             .on_click(cx.listener(move |this, _, _, cx| {
-                                if let Some(csv_text) =
+                                let Some(csv_text) =
                                     cnx_runtime::office_region::markdown_table_to_csv(
                                         &export_csv_src,
                                     )
                                     .or_else(|| {
                                         extract_first_markdown_table_delimited(&export_csv_src, ',')
                                     })
-                                {
-                                    let out_dir =
-                                        this.active_workspace_dir().join(".codex").join("exports");
-                                    let _ = std::fs::create_dir_all(&out_dir);
-                                    let short_id: String = export_msg_id.chars().take(8).collect();
-                                    let out_path = out_dir.join(format!("table-{short_id}.csv"));
-                                    if std::fs::write(&out_path, csv_text).is_ok() {
-                                        this.status_message = format!(
+                                else {
+                                    let msg = this
+                                        .tr(
+                                            "未解析到可导出的 Markdown 表格",
+                                            "No exportable Markdown table found",
+                                        )
+                                        .to_string();
+                                    this.status_message = msg.clone();
+                                    this.push_toast(
+                                        crate::toast_stack::ToastKind::Error,
+                                        this.tr("导出 CSV 失败", "CSV export failed").to_string(),
+                                        Some(msg),
+                                        cx,
+                                    );
+                                    cx.notify();
+                                    return;
+                                };
+                                let out_dir =
+                                    this.active_workspace_dir().join(".codex").join("exports");
+                                let short_id: String = export_msg_id.chars().take(8).collect();
+                                let out_path = out_dir.join(format!("table-{short_id}.csv"));
+                                let write_res = std::fs::create_dir_all(&out_dir)
+                                    .and_then(|_| std::fs::write(&out_path, csv_text));
+                                match write_res {
+                                    Ok(()) => {
+                                        let notice = format!(
                                             "{}: {}",
                                             this.tr("已导出 CSV", "Exported CSV"),
                                             out_path.display()
                                         );
-                                        cx.notify();
+                                        this.status_message = notice.clone();
+                                        this.push_toast(
+                                            crate::toast_stack::ToastKind::Success,
+                                            this.tr("已导出 CSV", "CSV exported").to_string(),
+                                            Some(notice),
+                                            cx,
+                                        );
+                                    }
+                                    Err(err) => {
+                                        let err_s = err.to_string();
+                                        this.status_message = err_s.clone();
+                                        this.push_toast(
+                                            crate::toast_stack::ToastKind::Error,
+                                            this.tr("导出 CSV 失败", "CSV export failed")
+                                                .to_string(),
+                                            Some(err_s),
+                                            cx,
+                                        );
                                     }
                                 }
+                                cx.notify();
                             })),
                     );
             }

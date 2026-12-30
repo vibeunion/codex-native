@@ -363,6 +363,7 @@ fn expand_sync_virtual_mentions(input: MentionExpansionInput, prompt: &str) -> V
         match tok {
             "@diff" => {
                 let mut cmd = std::process::Command::new("git");
+                cnx_protocol::hide_std_console_window(&mut cmd);
                 cmd.args(["diff", "HEAD"]).current_dir(ws);
                 let diff_out = run_mention_command(&mut cmd, "git diff", 5)
                     .ok()
@@ -380,6 +381,7 @@ fn expand_sync_virtual_mentions(input: MentionExpansionInput, prompt: &str) -> V
             }
             "@staged" => {
                 let mut cmd = std::process::Command::new("git");
+                cnx_protocol::hide_std_console_window(&mut cmd);
                 cmd.args(["diff", "--cached"]).current_dir(ws);
                 let diff_out = run_mention_command(&mut cmd, "git diff --cached", 5)
                     .ok()
@@ -397,12 +399,14 @@ fn expand_sync_virtual_mentions(input: MentionExpansionInput, prompt: &str) -> V
             }
             "@branch" => {
                 let mut status_cmd = std::process::Command::new("git");
+                cnx_protocol::hide_std_console_window(&mut status_cmd);
                 status_cmd.args(["status", "-sb"]).current_dir(ws);
                 let status_out = run_mention_command(&mut status_cmd, "git status", 5)
                     .ok()
                     .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
                     .unwrap_or_default();
                 let mut commits_cmd = std::process::Command::new("git");
+                cnx_protocol::hide_std_console_window(&mut commits_cmd);
                 commits_cmd
                     .args(["log", "-n", "12", "--oneline"])
                     .current_dir(ws);
@@ -411,6 +415,7 @@ fn expand_sync_virtual_mentions(input: MentionExpansionInput, prompt: &str) -> V
                     .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
                     .unwrap_or_default();
                 let mut stat_cmd = std::process::Command::new("git");
+                cnx_protocol::hide_std_console_window(&mut stat_cmd);
                 stat_cmd
                     .args(["diff", "--stat", "HEAD~5..HEAD"])
                     .current_dir(ws);
@@ -457,6 +462,7 @@ fn expand_sync_virtual_mentions(input: MentionExpansionInput, prompt: &str) -> V
             }
             "@commit" => {
                 let mut cmd = std::process::Command::new("git");
+                cnx_protocol::hide_std_console_window(&mut cmd);
                 cmd.args(["log", "-n", "8", "--stat"]).current_dir(ws);
                 let log_out = run_mention_command(&mut cmd, "git log", 5)
                     .ok()
@@ -679,6 +685,7 @@ fn expand_sync_virtual_mentions(input: MentionExpansionInput, prompt: &str) -> V
 
     for cref in crate::workbench::mentions::extract_targeted_commit_refs(prompt) {
         let mut cmd = std::process::Command::new("git");
+        cnx_protocol::hide_std_console_window(&mut cmd);
         cmd.args(["show", "--stat", "--patch", &cref, "--"])
             .current_dir(ws);
         let out = run_mention_command(&mut cmd, "git show", 5);
@@ -711,6 +718,7 @@ fn expand_sync_virtual_mentions(input: MentionExpansionInput, prompt: &str) -> V
     for pr_num in crate::workbench::mentions::extract_targeted_pr_numbers(prompt) {
         let num_str = pr_num.to_string();
         let mut view_cmd = std::process::Command::new("gh");
+        cnx_protocol::hide_std_console_window(&mut view_cmd);
         view_cmd
             .args([
                 "pr",
@@ -722,6 +730,7 @@ fn expand_sync_virtual_mentions(input: MentionExpansionInput, prompt: &str) -> V
             .current_dir(ws);
         input.proxy.apply_to_command(&mut view_cmd);
         let mut diff_cmd = std::process::Command::new("gh");
+        cnx_protocol::hide_std_console_window(&mut diff_cmd);
         diff_cmd.args(["pr", "diff", &num_str]).current_dir(ws);
         input.proxy.apply_to_command(&mut diff_cmd);
         let view_txt = match run_mention_command(&mut view_cmd, "gh pr view", 10) {
@@ -754,6 +763,7 @@ fn expand_sync_virtual_mentions(input: MentionExpansionInput, prompt: &str) -> V
     for issue_num in crate::workbench::mentions::extract_targeted_issue_numbers(prompt) {
         let num_str = issue_num.to_string();
         let mut view_cmd = std::process::Command::new("gh");
+        cnx_protocol::hide_std_console_window(&mut view_cmd);
         view_cmd
             .args([
                 "issue",

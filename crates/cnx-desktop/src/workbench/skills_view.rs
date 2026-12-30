@@ -117,7 +117,7 @@ impl PiDesktopApp {
             .v_flex()
             .p_6()
             .gap_4()
-            // Top Header: Title + Segmented Tabs + "+ 添加/录制" Drawer + "+ 新建技能"
+            // Top Header: Title + Segmented Tabs + "+ Add/Record" Drawer + "+ New Skill"
             .child(
                 div()
                     .h_flex()
@@ -252,11 +252,21 @@ impl PiDesktopApp {
                                         this.skill_prompt.skills_tab = 0;
                                         this.open_new_skill_editor(window, cx);
                                     })),
+                            )
+                            .child(
+                                Button::new("skills-back-to-chat")
+                                    .ghost()
+                                    .small()
+                                    .icon(Glyph::X)
+                                    .tooltip(self.tr("返回会话", "Back to thread"))
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.return_to_active_chat(window, cx);
+                                    })),
                             ),
                     ),
             )
             .child(self.render_skills_workspace_recommender_and_mcp_cache(c, cx))
-            // Collapsible "+ 添加 / 录制" Drawer
+            // Collapsible "+ Add / Record" Drawer
             .when(
                 self.skill_prompt.skill_add_drawer_open || self.skill_prompt.skill_record_open,
                 |col| {

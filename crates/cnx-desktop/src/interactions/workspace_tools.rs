@@ -770,17 +770,60 @@ impl PiDesktopApp {
         let ws = self.active_workspace_dir();
         let dir = cnx_runtime::default_docs_cache_dir();
         let worker = self.runtime.spawn_blocking(move || {
-            let _ = cnx_runtime::sync_workspace_wiki_and_docs_manifest(&ws, &dir);
-            cnx_runtime::list_cached_docs_for_workspace(&dir, Some(&ws))
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let sync_err = cnx_runtime::sync_workspace_wiki_and_docs_manifest(&ws, &dir)
+                    .err()
+                    .map(|e| format!("{e:#}"));
+                let entries = cnx_runtime::list_cached_docs_for_workspace(&dir, Some(&ws));
+                (entries, sync_err)
+            }))
+            .map_err(|_| "Docs cache refresh panicked".to_string())
         });
         cx.spawn(async move |this, cx| {
-            if let Ok(entries) = worker.await {
-                let _ = this.update(cx, |this, cx| {
-                    this.sync_remote.cached_docs = entries;
-                    *this.caches.context_xray_cache.borrow_mut() = None;
-                    cx.notify();
-                });
-            }
+            let joined = worker.await;
+            let _ = this.update(cx, |this, cx| {
+                match joined {
+                    Ok(Ok((entries, sync_err))) => {
+                        this.sync_remote.cached_docs = entries;
+                        *this.caches.context_xray_cache.borrow_mut() = None;
+                        if let Some(err) = sync_err {
+                            tracing::warn!("refresh_cached_docs_async sync warning: {err}");
+                            this.status_message = err.clone();
+                            this.push_toast(
+                                crate::toast_stack::ToastKind::Warning,
+                                this.tr("资料库同步部分失败", "Docs library sync warning")
+                                    .to_string(),
+                                Some(err),
+                                cx,
+                            );
+                        }
+                    }
+                    Ok(Err(err)) => {
+                        tracing::error!("refresh_cached_docs_async failed: {err}");
+                        this.status_message = err.clone();
+                        this.push_toast(
+                            crate::toast_stack::ToastKind::Error,
+                            this.tr("打开或刷新资料库失败", "Failed to refresh docs library")
+                                .to_string(),
+                            Some(err),
+                            cx,
+                        );
+                    }
+                    Err(join_err) => {
+                        let msg = join_err.to_string();
+                        tracing::error!("refresh_cached_docs_async task join error: {msg}");
+                        this.status_message = msg.clone();
+                        this.push_toast(
+                            crate::toast_stack::ToastKind::Error,
+                            this.tr("资料库后台任务异常退出", "Docs library task crashed")
+                                .to_string(),
+                            Some(msg),
+                            cx,
+                        );
+                    }
+                }
+                cx.notify();
+            });
         })
         .detach();
     }
@@ -3344,6 +3387,7 @@ impl PiDesktopApp {
                 None
             };
             let mut cmd = tokio::process::Command::new("git");
+            cnx_protocol::hide_tokio_console_window(&mut cmd);
             cmd.arg("-c")
                 .arg("core.quotePath=false")
                 .arg("diff")

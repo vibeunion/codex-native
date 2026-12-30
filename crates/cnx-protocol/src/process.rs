@@ -159,6 +159,16 @@ pub fn hide_std_console_window(cmd: &mut std::process::Command) -> &mut std::pro
     cmd
 }
 
+/// Suppress visible console window allocation on Windows for background
+/// `tokio::process::Command` invocations (no-op on Unix).
+#[inline]
+pub fn hide_tokio_console_window(
+    cmd: &mut tokio::process::Command,
+) -> &mut tokio::process::Command {
+    hide_std_console_window(cmd.as_std_mut());
+    cmd
+}
+
 /// Prepares an external companion binary (`whisper-cli`, `coreutils`, etc.) so
 /// Windows console windows stay hidden and sibling `.dll` libraries next to the
 /// executable always resolve first regardless of the user's ambient `PATH`.

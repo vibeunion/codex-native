@@ -627,6 +627,7 @@ pub async fn apply_hunk_patch(
     args.push("-");
 
     let mut cmd = Command::new("git");
+    cnx_protocol::process::hide_tokio_console_window(&mut cmd);
     cmd.args(&args)
         .current_dir(workspace)
         .env("GIT_OPTIONAL_LOCKS", "0");

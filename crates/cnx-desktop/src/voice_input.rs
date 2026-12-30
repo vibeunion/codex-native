@@ -893,6 +893,7 @@ fn transcribe_with_whisper(config: &VoiceInputConfig, samples: &[f32]) -> anyhow
         .unwrap_or_else(|| config.binary_path.clone());
     let result = (|| {
         let mut cmd = Command::new(&whisper_bin);
+        cnx_protocol::process::hide_std_console_window(&mut cmd);
         cmd.arg("--model")
             .arg(model)
             .arg("--file")
@@ -1015,6 +1016,7 @@ fn configure_whisper_command(cmd: &mut Command, whisper_bin: &Path) {
     }
 
     let mut rebuilt = Command::new(program);
+    cnx_protocol::process::hide_std_console_window(&mut rebuilt);
     rebuilt.args(rewritten);
     if let Some(bin_dir) = whisper_bin
         .parent()
@@ -1471,6 +1473,7 @@ pub fn transcribe_audio_file(
         }
 
         let mut whisper_cmd = Command::new(&whisper_bin);
+        cnx_protocol::process::hide_std_console_window(&mut whisper_cmd);
         whisper_cmd
             .arg("--model")
             .arg(&model)

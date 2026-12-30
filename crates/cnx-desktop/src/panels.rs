@@ -439,21 +439,33 @@ impl PiDesktopApp {
         }));
     }
 
+    pub fn close_side_pane(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.workflow_pane.is_some() {
+            self.close_workflow_pane(window, cx);
+        }
+        self.artifact_visible = false;
+        self.review_ui.review_visible = false;
+        self.scroll_ui.root_focus.focus(window, cx);
+        self.schedule_save(cx);
+        self.notify_domains(crate::ui_state::DOMAIN_REVIEW, cx);
+        cx.notify();
+    }
+
     pub fn toggle_review(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.review_ui.side_pane_detached {
             self.dock_back_side_pane(cx);
             return;
         }
-        if self.workflow_pane.is_some() {
-            self.close_workflow_pane(window, cx);
+        if self.is_side_pane_logically_open() {
+            self.close_side_pane(window, cx);
+            return;
         }
-        self.review_ui.review_visible = !self.review_ui.review_visible;
+        self.review_ui.review_visible = true;
         // The old side-pane control may unmount in the single-column layout.
         self.scroll_ui.root_focus.focus(window, cx);
-        if self.review_ui.review_visible {
-            self.refresh_review(cx);
-        }
+        self.refresh_review(cx);
         self.schedule_save(cx);
+        self.notify_domains(crate::ui_state::DOMAIN_REVIEW, cx);
         cx.notify();
     }
 

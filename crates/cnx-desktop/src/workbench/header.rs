@@ -2408,6 +2408,41 @@ impl PiDesktopApp {
             .copied()
             .collect();
         selected.sort_unstable();
+        if self.session.messages.is_empty() {
+            let msg = self
+                .tr(
+                    "当前会话暂无可导出的对话记录，请先切换到包含消息的会话后再导出分享包。",
+                    "No messages in the active thread to export. Open a conversation with messages first.",
+                )
+                .to_string();
+            self.overlay_ui.share_last_notice = msg.clone();
+            self.aux_ui.export_notice = msg.clone();
+            self.status_message = msg.clone();
+            self.push_toast(
+                crate::toast_stack::ToastKind::Warning,
+                self.tr("无法导出空会话分享包", "Cannot export empty thread")
+                    .to_string(),
+                Some(msg),
+                cx,
+            );
+            cx.notify();
+            return;
+        }
+        let is_forkable = matches!(
+            access_mode,
+            cnx_app::github::ShareAccessMode::ForkAndContinue
+        );
+        self.status_message = if is_forkable {
+            self.tr(
+                "正在生成可复刻续聊分享包…",
+                "Generating forkable redacted share bundle…",
+            )
+            .to_string()
+        } else {
+            self.tr("正在生成脱敏分享包…", "Generating redacted share bundle…")
+                .to_string()
+        };
+        cx.notify();
         let session = self.session.clone();
         let custom_patterns = self.preferences.dlp_custom_patterns.clone();
         cx.spawn(async move |this, cx| {
@@ -2439,16 +2474,26 @@ impl PiDesktopApp {
                 match res {
                     Ok((report, out_path)) => {
                         cx.write_to_clipboard(gpui::ClipboardItem::new_string(report.bundle_json));
+                        let bundle_label_zh = if is_forkable {
+                            "可复刻续聊分享包"
+                        } else {
+                            "只读脱敏分享包"
+                        };
+                        let bundle_label_en = if is_forkable {
+                            "forkable DLP share bundle"
+                        } else {
+                            "view-only DLP share bundle"
+                        };
                         let notice = if this.language == Language::Chinese {
                             format!(
-                                "已导出并复制脱敏分享包（{} 轮对话，自动脱敏 {} 处敏感凭证）：{}",
+                                "已导出并复制{bundle_label_zh}（{} 轮对话，自动脱敏 {} 处敏感凭证）：{}",
                                 report.turns_included,
                                 report.dlp_redactions_applied,
                                 out_path.display()
                             )
                         } else {
                             format!(
-                                "Exported & copied DLP share bundle ({} turns, {} secrets redacted): {}",
+                                "Exported & copied {bundle_label_en} ({} turns, {} secrets redacted): {}",
                                 report.turns_included,
                                 report.dlp_redactions_applied,
                                 out_path.display()
@@ -2456,7 +2501,19 @@ impl PiDesktopApp {
                         };
                         this.overlay_ui.share_last_notice = notice.clone();
                         this.aux_ui.export_notice = notice.clone();
-                        this.status_message = notice;
+                        this.status_message = notice.clone();
+                        this.push_toast(
+                            crate::toast_stack::ToastKind::Success,
+                            if is_forkable {
+                                this.tr("已导出可复刻续聊分享包", "Forkable share bundle exported")
+                                    .to_string()
+                            } else {
+                                this.tr("已导出脱敏分享包", "Redacted share bundle exported")
+                                    .to_string()
+                            },
+                            Some(notice),
+                            cx,
+                        );
                     }
                     Err(err) => {
                         this.overlay_ui.share_last_notice = err.clone();
