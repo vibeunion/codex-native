@@ -1871,6 +1871,7 @@ impl PiDesktopApp {
                         )
                     })
                     .when_some(report, |box_el, rep| {
+                        let is_zh = self.language == Language::Chinese;
                         box_el.children(rep.items.iter().map(|item| {
                             let (badge, color) = match item.status {
                                 cnx_runtime::doctor::DoctorCheckStatus::Ok => {
@@ -1883,44 +1884,129 @@ impl PiDesktopApp {
                                     ("ERR", c.workflow_error)
                                 }
                             };
+                            let is_missing_git = item.id == "git"
+                                && item.status != cnx_runtime::doctor::DoctorCheckStatus::Ok;
+                            let localized_remediation = if is_missing_git && is_zh {
+                                Some(cnx_protocol::git_env::git_remediation_zh())
+                            } else {
+                                item.remediation.clone()
+                            };
                             div()
-                                .h_flex()
-                                .items_center()
-                                .justify_between()
-                                .gap_2()
-                                .py(px(2.))
+                                .v_flex()
+                                .gap_1()
+                                .py(px(3.))
                                 .child(
                                     div()
                                         .h_flex()
                                         .items_center()
+                                        .justify_between()
                                         .gap_2()
-                                        .min_w_0()
-                                        .flex_1()
                                         .child(
                                             div()
-                                                .px(px(5.))
-                                                .py(px(1.))
-                                                .rounded(px(4.))
-                                                .text_size(px(10.5))
-                                                .font_semibold()
-                                                .text_color(rgb(color))
-                                                .child(badge),
-                                        )
-                                        .child(
-                                            div()
-                                                .text_size(px(12.))
-                                                .text_color(rgb(c.text_primary))
-                                                .child(item.label.clone()),
-                                        )
-                                        .child(
-                                            div()
+                                                .h_flex()
+                                                .items_center()
+                                                .gap_2()
                                                 .min_w_0()
                                                 .flex_1()
-                                                .truncate()
-                                                .text_size(px(11.5))
-                                                .text_color(rgba(c.foreground_subtle))
-                                                .child(item.detail.clone()),
-                                        ),
+                                                .child(
+                                                    div()
+                                                        .px(px(5.))
+                                                        .py(px(1.))
+                                                        .rounded(px(4.))
+                                                        .text_size(px(10.5))
+                                                        .font_semibold()
+                                                        .text_color(rgb(color))
+                                                        .child(badge),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .text_size(px(12.))
+                                                        .text_color(rgb(c.text_primary))
+                                                        .child(item.label.clone()),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .min_w_0()
+                                                        .flex_1()
+                                                        .truncate()
+                                                        .text_size(px(11.5))
+                                                        .text_color(rgba(c.foreground_subtle))
+                                                        .child(item.detail.clone()),
+                                                ),
+                                        )
+                                        .when(is_missing_git, |row| {
+                                            let install_cmd =
+                                                cnx_protocol::git_env::git_install_command_for_current_os()
+                                                    .to_string();
+                                            let download_url =
+                                                cnx_protocol::git_env::git_download_url_for_current_os()
+                                                    .to_string();
+                                            row.child(
+                                                div()
+                                                    .h_flex()
+                                                    .items_center()
+                                                    .gap_1p5()
+                                                    .child(
+                                                        Button::new("doctor-copy-git-install-cmd")
+                                                            .secondary()
+                                                            .xsmall()
+                                                            .child(self.tr(
+                                                                "复制安装命令",
+                                                                "Copy Install Cmd",
+                                                            ))
+                                                            .on_click(cx.listener(
+                                                                move |this, _, _, cx| {
+                                                                    cx.write_to_clipboard(
+                                                                        gpui::ClipboardItem::new_string(
+                                                                            install_cmd.clone(),
+                                                                        ),
+                                                                    );
+                                                                    this.status_message = this
+                                                                        .tr(
+                                                                            "已复制 Git 安装命令，请在终端粘贴执行",
+                                                                            "Copied Git install command to clipboard",
+                                                                        )
+                                                                        .into();
+                                                                    cx.notify();
+                                                                },
+                                                            )),
+                                                    )
+                                                    .child(
+                                                        Button::new("doctor-open-git-download")
+                                                            .secondary()
+                                                            .xsmall()
+                                                            .child(self.tr("下载 Git", "Download Git"))
+                                                            .on_click(cx.listener(
+                                                                move |this, _, _, cx| {
+                                                                    if let Err(err) =
+                                                                        crate::open_external::open_external_url(
+                                                                            &download_url,
+                                                                        )
+                                                                    {
+                                                                        this.status_message = format!(
+                                                                            "Failed to open browser: {err}"
+                                                                        );
+                                                                        cx.notify();
+                                                                    }
+                                                                },
+                                                            )),
+                                                    ),
+                                            )
+                                        }),
+                                )
+                                .when(
+                                    item.status != cnx_runtime::doctor::DoctorCheckStatus::Ok,
+                                    |col| {
+                                        col.when_some(localized_remediation, |col, rem| {
+                                            col.child(
+                                                div()
+                                                    .pl(px(36.))
+                                                    .text_size(px(11.))
+                                                    .text_color(rgba(c.foreground_subtle))
+                                                    .child(rem),
+                                            )
+                                        })
+                                    },
                                 )
                         }))
                     })

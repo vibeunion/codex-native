@@ -167,6 +167,7 @@ pub fn prepend_bundled_windows_coreutils_to_process_path(extra_install_dirs: &[P
             unsafe { std::env::set_var("PATH", joined) };
         }
     }
+    let _ = cnx_protocol::git_env::ensure_host_git_in_process_path(extra_install_dirs);
 }
 
 fn run_embedded_brush_helper_from_env() -> i32 {

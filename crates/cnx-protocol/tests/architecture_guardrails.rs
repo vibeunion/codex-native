@@ -3,6 +3,23 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 fn workspace_root() -> PathBuf {
+    if let Some(runtime_manifest) = std::env::var_os("CARGO_MANIFEST_DIR") {
+        if let Some(root) = Path::new(&runtime_manifest).parent().and_then(Path::parent) {
+            if root.join("Cargo.toml").is_file() {
+                return root.to_path_buf();
+            }
+        }
+    }
+    if let Ok(mut dir) = std::env::current_dir() {
+        loop {
+            if dir.join("architecture-policy.toml").is_file() && dir.join("Cargo.toml").is_file() {
+                return dir;
+            }
+            if !dir.pop() {
+                break;
+            }
+        }
+    }
     Path::new(env!("CARGO_MANIFEST_DIR"))
         .parent()
         .expect("crates dir")

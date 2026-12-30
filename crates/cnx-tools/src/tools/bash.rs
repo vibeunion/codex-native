@@ -95,12 +95,84 @@ impl BashTool {
         }
     }
 
+    fn summarize_parsed_command(parsed: &cnx_sandbox::ShellOrDirectCommand) -> String {
+        match parsed {
+            cnx_sandbox::ShellOrDirectCommand::Shell(cmd) => cmd.clone(),
+            cnx_sandbox::ShellOrDirectCommand::Direct(direct) => {
+                if direct.args.is_empty() {
+                    direct.program.clone()
+                } else {
+                    format!("{} {}", direct.program, direct.args.join(" "))
+                }
+            }
+        }
+    }
+
+    fn read_referenced_script_body(
+        workspace_dir: &std::path::Path,
+        parsed: &cnx_sandbox::ShellOrDirectCommand,
+    ) -> Option<String> {
+        use std::io::Read;
+        const SCRIPT_EXTS: &[&str] = &[".py", ".ps1", ".sh", ".mjs", ".js", ".cmd", ".bat"];
+        let tokens: Vec<String> = match parsed {
+            cnx_sandbox::ShellOrDirectCommand::Direct(direct) => direct.args.clone(),
+            cnx_sandbox::ShellOrDirectCommand::Shell(cmd) => cmd
+                .split_whitespace()
+                .map(|t| t.trim_matches('"').trim_matches('\'').to_string())
+                .collect(),
+        };
+        for tok in tokens {
+            let lower = tok.to_ascii_lowercase();
+            if !SCRIPT_EXTS.iter().any(|ext| lower.ends_with(ext)) {
+                continue;
+            }
+            let candidate = std::path::Path::new(&tok);
+            let resolved = if candidate.is_absolute() {
+                candidate.to_path_buf()
+            } else {
+                workspace_dir.join(candidate)
+            };
+            if let Ok(file) = std::fs::File::open(&resolved) {
+                let mut body = String::new();
+                if file.take(65_536).read_to_string(&mut body).is_ok() && !body.is_empty() {
+                    return Some(body);
+                }
+            }
+        }
+        None
+    }
+
     async fn run_command_inner(
         &self,
         arguments: Value,
         stream_tx: Option<tokio::sync::mpsc::Sender<String>>,
     ) -> Result<String> {
         let parsed = cnx_sandbox::parse_shell_or_direct_arguments(&arguments)?;
+
+        match &parsed {
+            cnx_sandbox::ShellOrDirectCommand::Direct(direct)
+                if cnx_protocol::git_env::is_direct_git_program(&direct.program)
+                    && !std::path::Path::new(&direct.program).is_file()
+                    && !cnx_protocol::git_env::probe_host_git_status().is_installed() =>
+            {
+                bail!(
+                    "{}",
+                    cnx_protocol::git_env::format_missing_git_preflight_error(
+                        &Self::summarize_parsed_command(&parsed)
+                    )
+                );
+            }
+            cnx_sandbox::ShellOrDirectCommand::Shell(command_str)
+                if cnx_protocol::git_env::shell_command_directly_invokes_git(command_str)
+                    && !cnx_protocol::git_env::probe_host_git_status().is_installed() =>
+            {
+                bail!(
+                    "{}",
+                    cnx_protocol::git_env::format_missing_git_preflight_error(command_str)
+                );
+            }
+            _ => {}
+        }
 
         let timeout_secs = arguments
             .get("timeout_secs")
@@ -159,7 +231,26 @@ impl BashTool {
         #[cfg(unix)]
         cmd.process_group(0);
 
-        let mut child = cmd.spawn()?;
+        let mut child = match cmd.spawn() {
+            Ok(child) => child,
+            Err(err) => {
+                let summary = Self::summarize_parsed_command(&parsed);
+                if err.kind() == std::io::ErrorKind::NotFound
+                    && cnx_protocol::git_env::looks_like_missing_git_failure(
+                        &summary,
+                        None,
+                        &err.to_string(),
+                        cnx_protocol::git_env::probe_host_git_status().is_installed(),
+                    )
+                {
+                    bail!(
+                        "{err}\n{}",
+                        cnx_protocol::git_env::format_missing_git_hint_line()
+                    );
+                }
+                return Err(err.into());
+            }
+        };
         let _proxy_keepalive = proxy_guard;
         #[cfg(any(unix, windows))]
         let mut group = ProcessGroup {
@@ -291,6 +382,17 @@ impl BashTool {
                 } else if cnx_protocol::paths::is_current_process_low_integrity() {
                     res.push_str("\n[hint: host process token is running at Windows Low Integrity (S-1-16-4096 MIC No-Write-Up); fixing the application install directory integrity label `(OI)(CI)M` from an elevated Administrator prompt is required]");
                 }
+            }
+            let cmd_summary = Self::summarize_parsed_command(&parsed);
+            let script_body = Self::read_referenced_script_body(&self.workspace_dir, &parsed);
+            if cnx_protocol::git_env::looks_like_missing_git_failure(
+                &cmd_summary,
+                script_body.as_deref(),
+                &res,
+                cnx_protocol::git_env::probe_host_git_status().is_installed(),
+            ) {
+                res.push('\n');
+                res.push_str(&cnx_protocol::git_env::format_missing_git_hint_line());
             }
             bail!("{}\n[process exited with code {}]", res, code);
         }
@@ -493,5 +595,29 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(err.starts_with("Command timed out after 1 seconds\n[hint:"));
+    }
+
+    #[test]
+    fn reads_referenced_python_script_and_classifies_missing_git_winerror2() {
+        let directory = tempfile::tempdir().unwrap();
+        let script_path = directory.path().join("status_check6.py");
+        std::fs::write(
+            &script_path,
+            "import subprocess\nGIT = 'git'\nsubprocess.run([GIT, '-C', '.', 'log', '-1', 'FETCH_HEAD'])\n",
+        )
+        .unwrap();
+        let parsed = cnx_sandbox::parse_shell_or_direct_arguments(&serde_json::json!({
+            "program": "python",
+            "args": ["status_check6.py"]
+        }))
+        .unwrap();
+        let body = BashTool::read_referenced_script_body(directory.path(), &parsed)
+            .expect("should load referenced workspace script");
+        assert!(cnx_protocol::git_env::looks_like_missing_git_failure(
+            &BashTool::summarize_parsed_command(&parsed),
+            Some(&body),
+            "FileNotFoundError: [WinError 2] The system cannot find the file specified.",
+            false,
+        ));
     }
 }

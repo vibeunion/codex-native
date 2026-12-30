@@ -594,7 +594,13 @@ pub fn collect_local_environment_report(
     active_branch: &str,
     last_error: Option<&str>,
 ) -> String {
-    let git_ver = probe_tool_version("git", "--version");
+    let git_ver = match cnx_protocol::git_env::probe_host_git_status() {
+        cnx_protocol::git_env::HostGitStatus::Installed { version, .. } => version,
+        cnx_protocol::git_env::HostGitStatus::NotInstalled => format!(
+            "not installed (install: `{}`)",
+            cnx_protocol::git_env::git_install_command_for_current_os()
+        ),
+    };
     let gh_ver = probe_tool_version("gh", "--version");
     let rust_ver = probe_tool_version("rustc", "--version");
     let node_ver = probe_tool_version("node", "--version");

@@ -824,6 +824,13 @@ pub(crate) struct ParsedToolErrorOutput {
 fn localize_application_hint(raw_hint: &str, is_zh: bool) -> String {
     let trimmed = raw_hint.trim();
     let lower = trimmed.to_ascii_lowercase();
+    if lower.contains(cnx_protocol::git_env::HOST_GIT_NOT_INSTALLED_HINT) {
+        return if is_zh {
+            cnx_protocol::git_env::git_remediation_zh()
+        } else {
+            cnx_protocol::git_env::git_remediation_en()
+        };
+    }
     if !is_zh {
         return trimmed.to_string();
     }
@@ -950,10 +957,17 @@ pub(crate) fn parse_structured_tool_error(
     let mut exit_code: Option<i32> = None;
     let mut app_hints: Vec<String> = Vec::new();
     let mut kept_lines: Vec<String> = Vec::new();
+    let mut has_missing_git_hint = false;
 
     for line in cleaned.lines() {
         let t = line.trim();
         if let Some(inner) = t.strip_prefix("[hint:").and_then(|s| s.strip_suffix(']')) {
+            if inner
+                .to_ascii_lowercase()
+                .contains(cnx_protocol::git_env::HOST_GIT_NOT_INSTALLED_HINT)
+            {
+                has_missing_git_hint = true;
+            }
             let hint = localize_application_hint(inner, is_zh);
             if !hint.is_empty() && !app_hints.contains(&hint) {
                 app_hints.push(hint);
@@ -1054,6 +1068,44 @@ pub(crate) fn parse_structured_tool_error(
                     .into(),
                 None,
             ),
+        }
+    } else if has_missing_git_hint
+        || ((lower_diag.contains("git") || lower_diag.contains("fetch_head"))
+            && cnx_protocol::git_env::looks_like_missing_git_failure("", None, diag_source, false))
+    {
+        let fallback_hint = if is_zh {
+            cnx_protocol::git_env::git_remediation_zh()
+        } else {
+            cnx_protocol::git_env::git_remediation_en()
+        };
+        if !app_hints.contains(&fallback_hint) {
+            app_hints.push(fallback_hint);
+        }
+        let key_line = py_exc.or_else(|| {
+            diag_source
+                .lines()
+                .rev()
+                .find(|l| !l.trim().is_empty())
+                .map(|l| truncate_chars(l.trim(), 120))
+        });
+        if is_zh {
+            (
+                "本机未安装 Git（无法执行 git 命令或脚本子进程）".into(),
+                format!(
+                    "当前系统未检测到 Git 可执行程序，依赖 git 的命令或辅助脚本无法运行；请先执行 `{}` 安装 Git，安装后无需重启应用即可自动识别。",
+                    cnx_protocol::git_env::git_install_command_for_current_os()
+                ),
+                key_line,
+            )
+        } else {
+            (
+                "Git is not installed on this machine".into(),
+                format!(
+                    "No Git executable was found on this host, so git commands and scripts spawning git cannot run; install Git via `{}` and retry without restarting.",
+                    cnx_protocol::git_env::git_install_command_for_current_os()
+                ),
+                key_line,
+            )
         }
     } else if let Some(exc) = py_exc {
         let exc_type = exc.split(':').next().unwrap_or("Python Error").trim();
@@ -1845,5 +1897,28 @@ mod tests {
         );
         assert!(!disp.inline_display.contains(r"\\?\"));
         assert!(!disp.readable_full_path.contains(r"\\?\"));
+    }
+
+    #[std::prelude::v1::test]
+    fn missing_git_python_winerror2_renders_install_guidance_instead_of_generic_script_retry() {
+        let ws = Path::new(r"D:\AppData\Codex Native");
+        let raw = format!(
+            "[stderr]: Traceback (most recent call last):\n  File \"D:\\AppData\\Codex Native\\status_check6.py\", line 34, in <module>\n    r2 = subprocess.run([GIT, '-C', REPO, 'log', '-1', '--format=%ci %s', 'FETCH_HEAD'], capture_output=True)\nFileNotFoundError: [WinError 2] 系统找不到指定的文件。\n{}\n[process exited with code 1]",
+            cnx_protocol::git_env::format_missing_git_hint_line()
+        );
+        let parsed_zh = parse_structured_tool_error("bash", &raw, ws, true);
+        assert_eq!(
+            parsed_zh.headline,
+            "本机未安装 Git（无法执行 git 命令或脚本子进程）"
+        );
+        assert!(
+            parsed_zh
+                .impact_note
+                .contains(cnx_protocol::git_env::git_install_command_for_current_os()),
+            "impact_note missing install command: {}",
+            parsed_zh.impact_note
+        );
+        assert!(!parsed_zh.app_hints.is_empty());
+        assert_eq!(parsed_zh.exit_code, Some(1));
     }
 }

@@ -215,8 +215,13 @@ pub fn detect_coreutils_status(install_dir: &Path) -> CoreutilsStatus {
 }
 
 /// On Windows, prepend the bundled `coreutils\bin` directory to this process's `PATH`
-/// so child commands spawned by the app prefer bundled GNU-style utilities.
+/// so child commands spawned by the app prefer bundled GNU-style utilities, and ensure
+/// bundled portable MinGit or standard host Git installations are discoverable on `PATH`.
 pub fn prepend_bundled_coreutils_to_process_path() {
+    let mut extra_install_dirs = Vec::new();
+    if let Ok(info) = super::InstallInfo::new() {
+        extra_install_dirs.push(info.install_dir.clone());
+    }
     #[cfg(windows)]
     {
         let mut candidates = Vec::new();
@@ -225,42 +230,36 @@ pub fn prepend_bundled_coreutils_to_process_path() {
                 candidates.push(parent.join(COREUTILS_DIR_NAME).join(COREUTILS_BIN_DIR));
             }
         }
-        if let Ok(info) = super::InstallInfo::new() {
-            candidates.push(
-                info.install_dir
-                    .join(COREUTILS_DIR_NAME)
-                    .join(COREUTILS_BIN_DIR),
-            );
+        for dir in &extra_install_dirs {
+            candidates.push(dir.join(COREUTILS_DIR_NAME).join(COREUTILS_BIN_DIR));
         }
 
-        let Some(bin_dir) = candidates
+        if let Some(bin_dir) = candidates
             .into_iter()
             .find(|dir| dir_has_coreutils_bin(dir))
-        else {
-            return;
-        };
-
-        let current_path = std::env::var_os("PATH").unwrap_or_default();
-        let existing: Vec<PathBuf> = std::env::split_paths(&current_path).collect();
-        let bin_str = bin_dir.to_string_lossy().into_owned();
-        if existing
-            .first()
-            .is_some_and(|first| first.to_string_lossy().eq_ignore_ascii_case(&bin_str))
         {
-            return;
-        }
-        let mut updated = Vec::with_capacity(existing.len() + 1);
-        updated.push(bin_dir);
-        for entry in existing {
-            if !entry.to_string_lossy().eq_ignore_ascii_case(&bin_str) {
-                updated.push(entry);
+            let current_path = std::env::var_os("PATH").unwrap_or_default();
+            let existing: Vec<PathBuf> = std::env::split_paths(&current_path).collect();
+            let bin_str = bin_dir.to_string_lossy().into_owned();
+            let already_first = existing
+                .first()
+                .is_some_and(|first| first.to_string_lossy().eq_ignore_ascii_case(&bin_str));
+            if !already_first {
+                let mut updated = Vec::with_capacity(existing.len() + 1);
+                updated.push(bin_dir);
+                for entry in existing {
+                    if !entry.to_string_lossy().eq_ignore_ascii_case(&bin_str) {
+                        updated.push(entry);
+                    }
+                }
+                if let Ok(joined) = std::env::join_paths(updated) {
+                    // SAFETY: Called once during single-threaded startup in `main()` before spawning workers.
+                    unsafe { std::env::set_var("PATH", joined) };
+                }
             }
         }
-        if let Ok(joined) = std::env::join_paths(updated) {
-            // SAFETY: Called once during single-threaded startup in `main()` before spawning workers.
-            unsafe { std::env::set_var("PATH", joined) };
-        }
     }
+    let _ = cnx_protocol::git_env::ensure_host_git_in_process_path(&extra_install_dirs);
 }
 
 #[cfg(test)]

@@ -769,6 +769,10 @@ async fn run_worker_wave(
             Some(p) => format!("{}\n\n{base_role_hint}", p.system_prompt),
             None => base_role_hint.to_string(),
         };
+        if !cnx_protocol::git_env::probe_host_git_status().is_installed() {
+            system_prompt
+                .push_str(&cnx_protocol::git_env::git_missing_agent_system_prompt_notice());
+        }
         let sub_start_hooks = parent.effective_hooks();
         if !sub_start_hooks.is_empty() {
             let agent_type = profile

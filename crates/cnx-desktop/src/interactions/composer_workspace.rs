@@ -874,7 +874,8 @@ impl PiDesktopApp {
                         )
                     };
                     if post_to_chat {
-                        let md = cnx_runtime::doctor::format_doctor_markdown(&report);
+                        let md =
+                            cnx_runtime::doctor::format_doctor_markdown_localized(&report, is_zh);
                         this.session.messages.push(Message::assistant(md));
                         this.persist_active_session();
                     }

@@ -551,20 +551,26 @@ pub fn run_environment_doctor_full(
     });
 
     // 2. Git CLI
-    match check_binary_version("git", &["--version"]) {
-        Some(ver) => items.push(DoctorCheckItem {
-            id: "git".to_string(),
-            label: "Git CLI".to_string(),
-            status: DoctorCheckStatus::Ok,
-            detail: ver,
-            remediation: None,
-        }),
-        None => items.push(DoctorCheckItem {
+    cnx_protocol::git_env::invalidate_host_git_status_cache();
+    match cnx_protocol::git_env::probe_host_git_status() {
+        cnx_protocol::git_env::HostGitStatus::Installed { version, .. } => {
+            items.push(DoctorCheckItem {
+                id: "git".to_string(),
+                label: "Git CLI".to_string(),
+                status: DoctorCheckStatus::Ok,
+                detail: version,
+                remediation: None,
+            })
+        }
+        cnx_protocol::git_env::HostGitStatus::NotInstalled => items.push(DoctorCheckItem {
             id: "git".to_string(),
             label: "Git CLI".to_string(),
             status: DoctorCheckStatus::Error,
-            detail: "git not found on PATH".to_string(),
-            remediation: Some("Install Git and ensure `git` is in PATH.".to_string()),
+            detail: format!(
+                "not installed (install via `{}`)",
+                cnx_protocol::git_env::git_install_command_for_current_os()
+            ),
+            remediation: Some(cnx_protocol::git_env::git_remediation_en()),
         }),
     }
 
@@ -754,27 +760,64 @@ pub fn run_environment_doctor_full(
 }
 
 pub fn format_doctor_markdown(report: &DoctorReport) -> String {
+    format_doctor_markdown_localized(report, false)
+}
+
+pub fn format_doctor_markdown_localized(report: &DoctorReport, is_zh: bool) -> String {
     let mut out = String::new();
-    out.push_str(&format!(
-        "### Environment Doctor ({} OK, {} warnings, {} errors)\n\n",
-        report.ok_count, report.warn_count, report.error_count
-    ));
+    if is_zh {
+        out.push_str(&format!(
+            "### 环境健康体检 (/doctor)（{} 项正常，{} 项警告，{} 项异常）\n\n",
+            report.ok_count, report.warn_count, report.error_count
+        ));
+    } else {
+        out.push_str(&format!(
+            "### Environment Doctor ({} OK, {} warnings, {} errors)\n\n",
+            report.ok_count, report.warn_count, report.error_count
+        ));
+    }
     for item in &report.items {
         let icon = match item.status {
             DoctorCheckStatus::Ok => "[OK]",
             DoctorCheckStatus::Warn => "[WARN]",
             DoctorCheckStatus::Error => "[ERR]",
         };
-        out.push_str(&format!("- **{icon} {}**: {}\n", item.label, item.detail));
-        if let Some(rem) = &item.remediation {
-            out.push_str(&format!("  - Remediation: {rem}\n"));
+        let is_missing_git = item.id == "git" && item.status != DoctorCheckStatus::Ok;
+        let detail = if is_zh && is_missing_git {
+            format!(
+                "未安装（推荐执行 `{}`）",
+                cnx_protocol::git_env::git_install_command_for_current_os()
+            )
+        } else {
+            item.detail.clone()
+        };
+        out.push_str(&format!("- **{icon} {}**: {}\n", item.label, detail));
+        let rem = if is_zh && is_missing_git {
+            Some(cnx_protocol::git_env::git_remediation_zh())
+        } else {
+            item.remediation.clone()
+        };
+        if let Some(rem_text) = rem {
+            if is_zh {
+                out.push_str(&format!("  - 修复引导: {rem_text}\n"));
+            } else {
+                out.push_str(&format!("  - Remediation: {rem_text}\n"));
+            }
         }
     }
-    out.push_str(&format!(
-        "\nManaged caches: {} files ({:.2} MB). Use Settings -> Security & Environment or `cnx-cli doctor --clean` to prune old caches.",
-        report.cache_files,
-        report.cache_bytes as f64 / (1024.0 * 1024.0)
-    ));
+    if is_zh {
+        out.push_str(&format!(
+            "\n托管缓存：{} 个文件（{:.2} MB）。可前往「设置 -> 扩展与能力 -> 环境健康体检」一键清理过期缓存。",
+            report.cache_files,
+            report.cache_bytes as f64 / (1024.0 * 1024.0)
+        ));
+    } else {
+        out.push_str(&format!(
+            "\nManaged caches: {} files ({:.2} MB). Use Settings -> Security & Environment or `cnx-cli doctor --clean` to prune old caches.",
+            report.cache_files,
+            report.cache_bytes as f64 / (1024.0 * 1024.0)
+        ));
+    }
     out
 }
 
@@ -878,5 +921,30 @@ mod tests {
             .expect("remote_control check");
         assert_eq!(rc_ok.status, DoctorCheckStatus::Ok);
         assert!(rc_ok.detail.contains("macbook-pro.local:8788"));
+    }
+
+    #[test]
+    fn missing_git_doctor_markdown_includes_localized_install_guidance() {
+        let report = DoctorReport {
+            items: vec![DoctorCheckItem {
+                id: "git".into(),
+                label: "Git CLI".into(),
+                status: DoctorCheckStatus::Error,
+                detail: format!(
+                    "not installed (install via `{}`)",
+                    cnx_protocol::git_env::git_install_command_for_current_os()
+                ),
+                remediation: Some(cnx_protocol::git_env::git_remediation_en()),
+            }],
+            cache_bytes: 0,
+            cache_files: 0,
+            ok_count: 0,
+            warn_count: 0,
+            error_count: 1,
+        };
+        let zh = format_doctor_markdown_localized(&report, true);
+        assert!(zh.contains("未安装"));
+        assert!(zh.contains("修复引导:"));
+        assert!(zh.contains(cnx_protocol::git_env::git_install_command_for_current_os()));
     }
 }
