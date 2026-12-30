@@ -107,22 +107,32 @@ impl PiDesktopApp {
         card(c)
             .child(
                 div()
+                    .w_full()
+                    .min_w_0()
                     .px(px(16.))
-                    .py(px(14.))
+                    .py(px(16.))
                     .v_flex()
                     .gap(px(8.))
                     .child(
                         div()
+                            .w_full()
+                            .min_w_0()
                             .h_flex()
-                            .items_center()
+                            .items_start()
                             .justify_between()
                             .gap(px(12.))
                             .child(
                                 div()
+                                    .flex_1()
+                                    .min_w_0()
                                     .v_flex()
-                                    .gap(px(2.))
+                                    .gap(px(4.))
                                     .child(
                                         div()
+                                            .w_full()
+                                            .min_w_0()
+                                            .whitespace_normal()
+                                            .line_height(relative(1.45))
                                             .text_size(self.ui_text(14.))
                                             .font_semibold()
                                             .child(self.tr(
@@ -132,6 +142,10 @@ impl PiDesktopApp {
                                     )
                                     .child(
                                         div()
+                                            .w_full()
+                                            .min_w_0()
+                                            .whitespace_normal()
+                                            .line_height(relative(1.5))
                                             .text_size(self.ui_text(12.))
                                             .text_color(rgba(c.foreground_subtle))
                                             .child(detail),
@@ -139,6 +153,7 @@ impl PiDesktopApp {
                             )
                             .child(
                                 div()
+                                    .flex_shrink_0()
                                     .h_flex()
                                     .items_center()
                                     .gap(px(8.))
@@ -159,6 +174,10 @@ impl PiDesktopApp {
                     .when(!network_summary.is_empty(), |col| {
                         col.child(
                             div()
+                                .w_full()
+                                .min_w_0()
+                                .whitespace_normal()
+                                .line_height(relative(1.5))
                                 .text_size(self.ui_text(11.))
                                 .text_color(rgba(c.foreground_subtle))
                                 .child(network_summary),
@@ -167,6 +186,10 @@ impl PiDesktopApp {
                     .when(!policy.managed, |col| {
                         col.child(
                             div()
+                                .w_full()
+                                .min_w_0()
+                                .whitespace_normal()
+                                .line_height(relative(1.5))
                                 .text_size(self.ui_text(11.))
                                 .text_color(rgba(c.foreground_subtle))
                                 .child(self.tr(

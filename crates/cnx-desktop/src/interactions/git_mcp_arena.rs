@@ -1182,7 +1182,8 @@ impl PiDesktopApp {
         let mut candidates = Vec::new();
 
         for i in 0..count {
-            let sid = format!("arena-{}-{i}", &arena_id[..arena_id.len().min(10)]);
+            let short_arena: String = arena_id.chars().take(10).collect();
+            let sid = format!("arena-{short_arena}-{i}");
             let label = format!("Agent #{}", i + 1);
             let model_id = raw_models
                 .get(i)

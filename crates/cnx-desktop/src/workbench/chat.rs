@@ -1149,7 +1149,7 @@ impl PiDesktopApp {
                             Some(work_group::WorkGroupMembership::Head {
                                 cluster,
                                 bucket_mask,
-                                is_error_row,
+                                ..
                             }) => {
                                 let full = this
                                     .transcript_ui
@@ -1157,23 +1157,19 @@ impl PiDesktopApp {
                                     .contains(&cluster.group_key)
                                     || this.aux_ui.tool_errors_only_filter
                                     || is_find_hit;
-                                let item = full
-                                    || *is_error_row
-                                    || bucket_matches_expanded(&cluster.group_key, *bucket_mask);
+                                let item =
+                                    full || bucket_matches_expanded(&cluster.group_key, *bucket_mask);
                                 (full, item)
                             }
                             Some(work_group::WorkGroupMembership::Member {
                                 group_key,
                                 bucket_mask,
-                                is_error_row,
                                 ..
                             }) => {
                                 let full = this.transcript_ui.expanded_tools.contains(group_key)
                                     || this.aux_ui.tool_errors_only_filter
                                     || is_find_hit;
-                                let item = full
-                                    || *is_error_row
-                                    || bucket_matches_expanded(group_key, *bucket_mask);
+                                let item = full || bucket_matches_expanded(group_key, *bucket_mask);
                                 (full, item)
                             }
                             None => (true, true),

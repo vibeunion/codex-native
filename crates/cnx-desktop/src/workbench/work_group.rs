@@ -222,25 +222,29 @@ pub(crate) fn format_stage_group_summary_label(
     let steps = step_count.max(1);
     let dur_opt = transcript_ux::format_optional_reasoning_duration(duration_ms, chinese);
     if chinese {
-        let prefix = if is_live_prefix {
-            "已完成阶段"
+        if is_live_prefix {
+            match dur_opt {
+                Some(dur) => format!("正在处理任务 · 已执行 {steps} 步 · 用时 {dur}"),
+                None => format!("正在处理任务 · 已执行 {steps} 步"),
+            }
         } else {
-            "执行过程"
-        };
-        match dur_opt {
-            Some(dur) => format!("{prefix} · {steps} 个步骤（耗时 {dur}）"),
-            None => format!("{prefix} · {steps} 个步骤"),
+            match dur_opt {
+                Some(dur) => format!("执行过程 · {steps} 个步骤（耗时 {dur}）"),
+                None => format!("执行过程 · {steps} 个步骤"),
+            }
         }
     } else {
         let step_word = if steps == 1 { "step" } else { "steps" };
-        let prefix = if is_live_prefix {
-            "Completed stages"
+        if is_live_prefix {
+            match dur_opt {
+                Some(dur) => format!("Working on task · {steps} {step_word} · {dur}"),
+                None => format!("Working on task · {steps} {step_word}"),
+            }
         } else {
-            "Execution stages"
-        };
-        match dur_opt {
-            Some(dur) => format!("{prefix} · {steps} {step_word} ({dur})"),
-            None => format!("{prefix} · {steps} {step_word}"),
+            match dur_opt {
+                Some(dur) => format!("Execution stages · {steps} {step_word} ({dur})"),
+                None => format!("Execution stages · {steps} {step_word}"),
+            }
         }
     }
 }
@@ -516,8 +520,9 @@ impl PiDesktopApp {
         let explore_active = self.transcript_ui.expanded_tools.contains(&explore_bkey);
         let terminal_active = self.transcript_ui.expanded_tools.contains(&terminal_bkey);
         let desktop_active = self.transcript_ui.expanded_tools.contains(&desktop_bkey);
+        let details_open = expanded || explore_active || terminal_active || desktop_active;
 
-        let stage_trail = if !cluster.stages.is_empty() {
+        let stage_trail = if details_open && !cluster.stages.is_empty() {
             let joined = cluster
                 .stages
                 .iter()
@@ -538,19 +543,24 @@ impl PiDesktopApp {
         let chg_frac = (cluster.change_count as f32 / denom).max(0.0);
         let trm_frac = (cluster.terminal_count as f32 / denom).max(0.0);
         let dsk_frac = (cluster.desktop_count as f32 / denom).max(0.0);
+        let group_key_hint_toggle = cluster.group_key.clone();
+        let collapsed_retry_hint = (!details_open && cluster.error_count > 0).then(|| {
+            if is_zh {
+                format!("含 {} 次自动重试", cluster.error_count)
+            } else {
+                format!("{} auto-retried", cluster.error_count)
+            }
+        });
+        let expand_affordance_lbl = self.tr("查看执行详情", "View details");
 
         div()
             .w_full()
             .min_w_0()
             .px(px(10.))
-            .py(px(7.))
-            .rounded(px(10.))
+            .py(px(if details_open { 7. } else { 5.5 }))
+            .rounded(px(9.))
             .border_1()
-            .border_color(if cluster.error_count > 0 {
-                rgba(c.destructive_border)
-            } else {
-                rgba(c.card_border)
-            })
+            .border_color(rgba(c.card_border))
             .bg(rgba(c.card_user_bg))
             .v_flex()
             .gap(px(5.))
@@ -573,12 +583,13 @@ impl PiDesktopApp {
                             .aria_expanded(expanded)
                             .aria_label(label.clone())
                             .min_w_0()
+                            .flex_1()
                             .h_flex()
                             .items_center()
                             .gap(px(6.))
                             .cursor_pointer()
                             .rounded(px(6.))
-                            .text_size(self.ui_text(13.))
+                            .text_size(self.ui_text(12.5))
                             .text_color(rgb(c.text_primary))
                             .hover(|s| s.text_color(rgb(c.link)))
                             .on_click(cx.listener(move |this, _, _, cx| {
@@ -587,7 +598,7 @@ impl PiDesktopApp {
                             }))
                             .child(
                                 Icon::new(Glyph::Sparkles)
-                                    .size(px(14.5))
+                                    .size(px(14.))
                                     .flex_shrink_0()
                                     .text_color(if cluster.is_live_prefix {
                                         rgb(c.workflow_active)
@@ -598,32 +609,61 @@ impl PiDesktopApp {
                             .child(div().min_w_0().truncate().font_medium().child(label))
                             .child(
                                 Icon::new(Glyph::ChevronRight)
-                                    .size(px(14.5))
+                                    .size(px(14.))
                                     .flex_shrink_0()
                                     .text_color(muted)
                                     .rotate(gpui::radians(chevron_radians)),
                             ),
                     )
-                    .child(
-                        div()
-                            .h_flex()
-                            .flex_wrap()
-                            .items_center()
-                            .gap(px(5.))
-                            .when_some(
-                                cluster
-                                    .first_error_message_id
-                                    .clone()
-                                    .filter(|_| cluster.error_count > 0),
-                                |row, err_mid| {
-                                    let txt = if is_zh {
-                                        format!("失败 {} 处 · 定位", cluster.error_count)
-                                    } else {
-                                        format!("{} failed · Jump", cluster.error_count)
-                                    };
-                                    let gkey_err = cluster.group_key.clone();
-                                    row.child(
-                                        Button::new(format!("wg-err-jump-{}", cluster.group_key))
+                    .when(!details_open, |hdr| {
+                        hdr.child(
+                            div()
+                                .id(ElementId::Name(
+                                    format!("wg-hint-toggle-{}", cluster.group_key).into(),
+                                ))
+                                .flex_shrink_0()
+                                .h_flex()
+                                .items_center()
+                                .gap(px(6.))
+                                .cursor_pointer()
+                                .text_size(self.ui_text(11.5))
+                                .text_color(muted)
+                                .hover(|s| s.text_color(rgb(c.link)))
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.toggle_tool_expansion(&group_key_hint_toggle);
+                                    this.notify_transcript(cx);
+                                }))
+                                .when_some(collapsed_retry_hint, |row, retry_txt| {
+                                    row.child(div().text_color(subtle).child(retry_txt))
+                                        .child(div().text_color(muted).child("·"))
+                                })
+                                .child(expand_affordance_lbl),
+                        )
+                    })
+                    .when(details_open, |hdr| {
+                        hdr.child(
+                            div()
+                                .h_flex()
+                                .flex_wrap()
+                                .items_center()
+                                .gap(px(5.))
+                                .when_some(
+                                    cluster
+                                        .first_error_message_id
+                                        .clone()
+                                        .filter(|_| cluster.error_count > 0),
+                                    |row, err_mid| {
+                                        let txt = if is_zh {
+                                            format!("失败 {} 处 · 定位", cluster.error_count)
+                                        } else {
+                                            format!("{} failed · Jump", cluster.error_count)
+                                        };
+                                        let gkey_err = cluster.group_key.clone();
+                                        row.child(
+                                            Button::new(format!(
+                                                "wg-err-jump-{}",
+                                                cluster.group_key
+                                            ))
                                             .ghost()
                                             .xsmall()
                                             .rounded_full()
@@ -647,18 +687,21 @@ impl PiDesktopApp {
                                                     .insert(gkey_err.clone());
                                                 this.scroll_to_message_id(&err_mid, cx);
                                             })),
-                                    )
-                                },
-                            )
-                            .when(cluster.explore_count > 0, |row| {
-                                let txt = if is_zh {
-                                    format!("检索 {}", cluster.explore_count)
-                                } else {
-                                    format!("Explore {}", cluster.explore_count)
-                                };
-                                let bkey = explore_bkey.clone();
-                                row.child(
-                                    Button::new(format!("wg-bucket-explore-{}", cluster.group_key))
+                                        )
+                                    },
+                                )
+                                .when(cluster.explore_count > 0, |row| {
+                                    let txt = if is_zh {
+                                        format!("检索 {}", cluster.explore_count)
+                                    } else {
+                                        format!("Explore {}", cluster.explore_count)
+                                    };
+                                    let bkey = explore_bkey.clone();
+                                    row.child(
+                                        Button::new(format!(
+                                            "wg-bucket-explore-{}",
+                                            cluster.group_key
+                                        ))
                                         .ghost()
                                         .xsmall()
                                         .rounded_full()
@@ -675,56 +718,62 @@ impl PiDesktopApp {
                                                 .text_color(subtle)
                                                 .child(txt),
                                         )
-                                        .on_click(cx.listener(move |this, _, _, cx| {
-                                            this.toggle_tool_expansion(&bkey);
-                                            this.notify_transcript(cx);
-                                        })),
-                                )
-                            })
-                            .when(cluster.change_count > 0, |row| {
-                                let txt = if is_zh {
-                                    format!("变更 {} ↗", cluster.change_count)
-                                } else {
-                                    format!("Changes {} ↗", cluster.change_count)
-                                };
-                                row.child(
-                                    Button::new(format!("wg-diff-jump-{}", cluster.group_key))
-                                        .ghost()
-                                        .xsmall()
-                                        .rounded_full()
-                                        .border_1()
-                                        .border_color(rgba(c.card_border))
-                                        .tooltip(self.tr(
-                                            "点击直跳右侧 Diff 代码审阅面板",
-                                            "Open changed file in Code Review Diff pane",
+                                        .on_click(
+                                            cx.listener(move |this, _, _, cx| {
+                                                this.toggle_tool_expansion(&bkey);
+                                                this.notify_transcript(cx);
+                                            }),
+                                        ),
+                                    )
+                                })
+                                .when(cluster.change_count > 0, |row| {
+                                    let txt = if is_zh {
+                                        format!("变更 {} ↗", cluster.change_count)
+                                    } else {
+                                        format!("Changes {} ↗", cluster.change_count)
+                                    };
+                                    row.child(
+                                        Button::new(format!("wg-diff-jump-{}", cluster.group_key))
+                                            .ghost()
+                                            .xsmall()
+                                            .rounded_full()
+                                            .border_1()
+                                            .border_color(rgba(c.card_border))
+                                            .tooltip(self.tr(
+                                                "点击直跳右侧 Diff 代码审阅面板",
+                                                "Open changed file in Code Review Diff pane",
+                                            ))
+                                            .child(
+                                                div()
+                                                    .text_size(self.ui_text(11.))
+                                                    .text_color(rgb(c.accent_green))
+                                                    .child(txt),
+                                            )
+                                            .on_click(cx.listener(move |this, _, window, cx| {
+                                                this.overlay_ui.right_panel_tab =
+                                                    RightPanelTab::Diff;
+                                                if let Some(ref rel) = first_changed {
+                                                    this.open_review_file(rel.clone(), window, cx);
+                                                } else {
+                                                    this.review_ui.review_visible = true;
+                                                    this.refresh_review(cx);
+                                                    cx.notify();
+                                                }
+                                            })),
+                                    )
+                                })
+                                .when(cluster.terminal_count > 0, |row| {
+                                    let txt = if is_zh {
+                                        format!("命令 {}", cluster.terminal_count)
+                                    } else {
+                                        format!("Commands {}", cluster.terminal_count)
+                                    };
+                                    let bkey = terminal_bkey.clone();
+                                    row.child(
+                                        Button::new(format!(
+                                            "wg-bucket-term-{}",
+                                            cluster.group_key
                                         ))
-                                        .child(
-                                            div()
-                                                .text_size(self.ui_text(11.))
-                                                .text_color(rgb(c.accent_green))
-                                                .child(txt),
-                                        )
-                                        .on_click(cx.listener(move |this, _, window, cx| {
-                                            this.overlay_ui.right_panel_tab = RightPanelTab::Diff;
-                                            if let Some(ref rel) = first_changed {
-                                                this.open_review_file(rel.clone(), window, cx);
-                                            } else {
-                                                this.review_ui.review_visible = true;
-                                                this.refresh_review(cx);
-                                                cx.notify();
-                                            }
-                                        })),
-                                )
-                            })
-                            .when(cluster.terminal_count > 0, |row| {
-                                let txt = if is_zh {
-                                    format!("命令 {}", cluster.terminal_count)
-                                } else {
-                                    format!("Commands {}", cluster.terminal_count)
-                                };
-                                let bkey = terminal_bkey.clone();
-                                row.child(
-                                    Button::new(format!("wg-bucket-term-{}", cluster.group_key))
                                         .ghost()
                                         .xsmall()
                                         .rounded_full()
@@ -741,21 +790,26 @@ impl PiDesktopApp {
                                                 .text_color(subtle)
                                                 .child(txt),
                                         )
-                                        .on_click(cx.listener(move |this, _, _, cx| {
-                                            this.toggle_tool_expansion(&bkey);
-                                            this.notify_transcript(cx);
-                                        })),
-                                )
-                            })
-                            .when(cluster.desktop_count > 0, |row| {
-                                let txt = if is_zh {
-                                    format!("界面 {}", cluster.desktop_count)
-                                } else {
-                                    format!("GUI {}", cluster.desktop_count)
-                                };
-                                let bkey = desktop_bkey.clone();
-                                row.child(
-                                    Button::new(format!("wg-bucket-desk-{}", cluster.group_key))
+                                        .on_click(
+                                            cx.listener(move |this, _, _, cx| {
+                                                this.toggle_tool_expansion(&bkey);
+                                                this.notify_transcript(cx);
+                                            }),
+                                        ),
+                                    )
+                                })
+                                .when(cluster.desktop_count > 0, |row| {
+                                    let txt = if is_zh {
+                                        format!("界面 {}", cluster.desktop_count)
+                                    } else {
+                                        format!("GUI {}", cluster.desktop_count)
+                                    };
+                                    let bkey = desktop_bkey.clone();
+                                    row.child(
+                                        Button::new(format!(
+                                            "wg-bucket-desk-{}",
+                                            cluster.group_key
+                                        ))
                                         .ghost()
                                         .xsmall()
                                         .rounded_full()
@@ -772,13 +826,16 @@ impl PiDesktopApp {
                                                 .text_color(rgb(c.link))
                                                 .child(txt),
                                         )
-                                        .on_click(cx.listener(move |this, _, _, cx| {
-                                            this.toggle_tool_expansion(&bkey);
-                                            this.notify_transcript(cx);
-                                        })),
-                                )
-                            }),
-                    ),
+                                        .on_click(
+                                            cx.listener(move |this, _, _, cx| {
+                                                this.toggle_tool_expansion(&bkey);
+                                                this.notify_transcript(cx);
+                                            }),
+                                        ),
+                                    )
+                                }),
+                        )
+                    }),
             )
             .when_some(stage_trail, |card, trail| {
                 card.child(
@@ -791,39 +848,41 @@ impl PiDesktopApp {
                         .child(trail),
                 )
             })
-            .child(
-                div()
-                    .w_full()
-                    .h(px(3.5))
-                    .rounded_full()
-                    .overflow_hidden()
-                    .bg(rgba(c.settings_border))
-                    .h_flex()
-                    .gap(px(1.))
-                    .when(exp_frac > 0.0, |bar| {
-                        bar.child(
-                            div()
-                                .h_full()
-                                .w(relative(exp_frac))
-                                .bg(rgba(c.foreground_subtle)),
-                        )
-                    })
-                    .when(trm_frac > 0.0, |bar| {
-                        bar.child(div().h_full().w(relative(trm_frac)).bg(rgb(
-                            if cluster.error_count > 0 {
-                                c.workflow_error
-                            } else {
-                                c.workflow_active
-                            },
-                        )))
-                    })
-                    .when(chg_frac > 0.0, |bar| {
-                        bar.child(div().h_full().w(relative(chg_frac)).bg(rgb(c.accent_green)))
-                    })
-                    .when(dsk_frac > 0.0, |bar| {
-                        bar.child(div().h_full().w(relative(dsk_frac)).bg(rgb(c.link)))
-                    }),
-            )
+            .when(details_open, |card| {
+                card.child(
+                    div()
+                        .w_full()
+                        .h(px(3.))
+                        .rounded_full()
+                        .overflow_hidden()
+                        .bg(rgba(c.settings_border))
+                        .h_flex()
+                        .gap(px(1.))
+                        .when(exp_frac > 0.0, |bar| {
+                            bar.child(
+                                div()
+                                    .h_full()
+                                    .w(relative(exp_frac))
+                                    .bg(rgba(c.foreground_subtle)),
+                            )
+                        })
+                        .when(trm_frac > 0.0, |bar| {
+                            bar.child(div().h_full().w(relative(trm_frac)).bg(rgb(
+                                if cluster.error_count > 0 {
+                                    c.workflow_error
+                                } else {
+                                    c.workflow_active
+                                },
+                            )))
+                        })
+                        .when(chg_frac > 0.0, |bar| {
+                            bar.child(div().h_full().w(relative(chg_frac)).bg(rgb(c.accent_green)))
+                        })
+                        .when(dsk_frac > 0.0, |bar| {
+                            bar.child(div().h_full().w(relative(dsk_frac)).bg(rgb(c.link)))
+                        }),
+                )
+            })
             .into_any_element()
     }
 }
@@ -924,6 +983,14 @@ mod tests {
                 assert_eq!(
                     format_worked_summary_label(cluster.duration_ms, cluster.step_count, true),
                     "执行过程 · 4 个步骤（耗时 12 秒）"
+                );
+                assert_eq!(
+                    super::format_stage_group_summary_label(Some(135_000), 49, true, true),
+                    "正在处理任务 · 已执行 49 步 · 用时 2 分 15 秒"
+                );
+                assert_eq!(
+                    super::format_stage_group_summary_label(Some(135_000), 49, true, false),
+                    "Working on task · 49 steps · 2m 15s"
                 );
             }
             other => panic!("expected Head at index 1, got {other:?}"),

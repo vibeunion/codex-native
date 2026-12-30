@@ -854,6 +854,7 @@ impl PiDesktopApp {
     }
 
     pub(crate) fn apply_reasoning_effort_for_model(&mut self, model_id: &str) {
+        let prev = self.preferences.reasoning_effort;
         let managed = self
             .provider_ui
             .provider_registry
@@ -864,13 +865,35 @@ impl PiDesktopApp {
             self.preferences.reasoning_effort = cnx_runtime::ReasoningEffort::Default;
             return;
         }
-        if let Some(&remembered) = self.preferences.model_reasoning_efforts.get(model_id) {
-            self.preferences.reasoning_effort = caps.clamp_effort(remembered);
-        } else if let Some(default_effort) = caps.default_reasoning_effort {
-            self.preferences.reasoning_effort = default_effort;
-        } else {
-            self.preferences.reasoning_effort =
-                caps.clamp_effort(self.preferences.reasoning_effort);
+        let candidate =
+            if let Some(&remembered) = self.preferences.model_reasoning_efforts.get(model_id) {
+                remembered
+            } else if prev != cnx_runtime::ReasoningEffort::Default {
+                prev
+            } else if let Some(default_effort) = caps.default_reasoning_effort {
+                default_effort
+            } else {
+                prev
+            };
+        let next = caps.clamp_effort(candidate);
+        self.preferences.reasoning_effort = next;
+        if candidate != cnx_runtime::ReasoningEffort::Default
+            && !caps.supported_reasoning_efforts.contains(&candidate)
+            && next != candidate
+        {
+            self.status_message = if self.language == Language::Chinese {
+                format!(
+                    "当前模型不支持「{}」推理强度，已自动调整为「{}」",
+                    candidate.label_zh(),
+                    next.label_zh()
+                )
+            } else {
+                format!(
+                    "Model does not support '{}' reasoning effort; adjusted to '{}'",
+                    candidate.label_en(),
+                    next.label_en()
+                )
+            };
         }
     }
 

@@ -1076,16 +1076,29 @@ impl Store {
                             .file_name()
                             .is_some_and(|name| name == OsStr::new(filename.as_str()));
                         if is_safe_name {
-                            match Self::load_external_session_by_name(
-                                &self.sessions_dir(),
-                                &id,
-                                filename,
-                            )? {
-                                Some(sess) => Some(sess),
-                                None => {
+                            let sessions_dir = self.sessions_dir();
+                            match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                                Self::load_external_session_by_name(&sessions_dir, &id, filename)
+                            })) {
+                                Ok(Ok(Some(sess))) => Some(sess),
+                                Ok(Ok(None)) => {
                                     tracing::warn!(
                                         "Missing active session file {}",
-                                        self.sessions_dir().join(filename).display()
+                                        sessions_dir.join(filename).display()
+                                    );
+                                    None
+                                }
+                                Ok(Err(err)) => {
+                                    tracing::warn!(
+                                        "Corrupt active session file {} ({err:#}); falling back to fresh session while preserving history files",
+                                        sessions_dir.join(filename).display()
+                                    );
+                                    None
+                                }
+                                Err(_) => {
+                                    tracing::error!(
+                                        "Panicked while restoring active session file {}; falling back to fresh session while preserving history files",
+                                        sessions_dir.join(filename).display()
                                     );
                                     None
                                 }
@@ -2303,5 +2316,43 @@ mod lock_recovery_tests {
             .unwrap();
         assert!(!meta2.session_summaries.contains_key("blank-skel"));
         assert_eq!(active_opt2.unwrap().id, "auto-old");
+    }
+
+    #[test]
+    fn corrupt_active_session_file_degrades_gracefully_while_preserving_other_sessions() {
+        use cnx_runtime::{Message, Session};
+
+        let dir = tempdir().unwrap();
+        let ws = dir.path().join("ai-test");
+        let store = Store::for_workspace_in_root(dir.path(), &ws);
+
+        let mut state = SavedDesktop::default();
+        let mut s_good = Session::new("good-sess", "保留会话");
+        s_good.messages.push(Message::user("D:/工作记录/report.md"));
+        let mut s_bad = Session::new("bad-active", "损坏会话");
+        s_bad.messages.push(Message::user("broken payload"));
+        state.active_id = "bad-active".into();
+        state.preferences.model = "deepseek-v4-flash".into();
+        state.sessions.insert(s_good.id.clone(), s_good);
+        state.sessions.insert(s_bad.id.clone(), s_bad);
+        store.save(&state).unwrap();
+
+        let bad_file = store
+            .sessions_dir()
+            .join(Store::session_filename("bad-active"));
+        let good_file = store
+            .sessions_dir()
+            .join(Store::session_filename("good-sess"));
+        std::fs::write(&bad_file, b"{corrupt_json_payload").unwrap();
+
+        let (meta, active_opt, _, externalized) = store
+            .load_metadata_and_active()
+            .expect("corrupt active session file must not abort startup");
+        assert!(active_opt.is_none());
+        assert_eq!(meta.preferences.model, "deepseek-v4-flash");
+        assert!(meta.session_summaries.contains_key("good-sess"));
+        assert!(externalized.contains("good-sess"));
+        assert!(good_file.is_file());
+        assert!(bad_file.is_file());
     }
 }

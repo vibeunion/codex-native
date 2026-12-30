@@ -189,6 +189,11 @@ pub fn builtin_model_capabilities(model_id: &str) -> ModelCapabilities {
         ReasoningEffort::Medium,
         ReasoningEffort::High,
     ];
+    const L_H_XH: &[ReasoningEffort] = &[
+        ReasoningEffort::Low,
+        ReasoningEffort::High,
+        ReasoningEffort::XHigh,
+    ];
     const L_M_H_XH: &[ReasoningEffort] = &[
         ReasoningEffort::Low,
         ReasoningEffort::Medium,
@@ -362,6 +367,15 @@ pub fn builtin_model_capabilities(model_id: &str) -> ModelCapabilities {
     }
 
     // DeepSeek
+    if id.contains("deepseek-v4") {
+        return caps(
+            VisionSupport::Supported,
+            L_H_XH,
+            Some(ReasoningEffort::High),
+            Some(1_048_576),
+            Some(65_536),
+        );
+    }
     if contains_any(&id, &["deepseek-vl", "deepseek-flash"]) {
         return caps(
             VisionSupport::Supported,
@@ -771,5 +785,30 @@ mod tests {
             from_cat.clamp_effort(ReasoningEffort::Low),
             ReasoningEffort::Medium
         );
+
+        for slug in [
+            "deepseek-v4-flash",
+            "deepseek-v4.1-flash",
+            "deepseek/deepseek-v4",
+        ] {
+            let ds_v4 = builtin_model_capabilities(slug);
+            assert_eq!(
+                ds_v4.supported_reasoning_efforts,
+                vec![
+                    ReasoningEffort::Low,
+                    ReasoningEffort::High,
+                    ReasoningEffort::XHigh,
+                ]
+            );
+            assert_eq!(ds_v4.default_reasoning_effort, Some(ReasoningEffort::High));
+            assert_eq!(
+                ds_v4.clamp_effort(ReasoningEffort::Medium),
+                ReasoningEffort::High
+            );
+            assert_eq!(
+                ds_v4.clamp_effort(ReasoningEffort::Default),
+                ReasoningEffort::High
+            );
+        }
     }
 }

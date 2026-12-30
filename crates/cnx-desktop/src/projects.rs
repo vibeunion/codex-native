@@ -1,8 +1,8 @@
 use super::*;
 use gpui_kit::assets::IconName as Glyph;
-use gpui_kit::component::button::{Button, ButtonVariants};
-use gpui_kit::component::list::{List, ListDelegate, ListItem, ListState};
-use gpui_kit::component::popover::Popover;
+use gpui_kit::component::button::Button;
+use gpui_kit::component::list::{ListDelegate, ListItem, ListState};
+use gpui_kit::component::menu::{DropdownMenu, PopupMenuItem};
 use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::prelude::FluentBuilder;
 use std::path::Path;
@@ -437,200 +437,120 @@ impl PiDesktopApp {
 
     pub(super) fn project_menu(&self, trigger: Button, cx: &mut Context<Self>) -> impl IntoElement {
         let weak = cx.entity().downgrade();
-        let list = self.project_nav.project_menu.clone();
-        let standalone_owner = weak.clone();
-        let footer_owner = weak.clone();
-        let clone_owner = weak.clone();
-        let import_owner = weak.clone();
         let standalone_label = self.tr("无项目独立会话", "Standalone Chat (No Project)");
         let footer_label = self.tr("打开文件夹...", "Open Folder...");
         let clone_label = self.tr("从 GitHub 克隆...", "Clone from GitHub...");
         let import_label = self.tr("从 Codex 导入...", "Import from Codex...");
         let clone_prefix_label = self.tr("从 GitHub 克隆：", "Clone from GitHub: ");
-        let placeholder = self.tr("搜索项目...", "Search projects...");
         let error = self.project_nav.project_error.clone();
-        let busy = self.project_nav.project_selecting || self.any_session_executing();
+        let busy = self.project_nav.project_selecting || self.is_executing;
         let import_disabled = busy || self.codex_import.codex_import_running;
         let clone_busy = self.ws_ops.clone_repo_busy;
         let empty_label = self.tr("未找到项目", "No matching projects");
         let current_label = self.tr("当前项目", "Current project");
-        let font_size = self.ui_text(14.);
         self.project_nav.project_menu.update(cx, |list, _| {
             list.delegate_mut().empty_label = empty_label;
             list.delegate_mut().current_label = current_label;
             list.delegate_mut().clone_prefix_label = clone_prefix_label;
         });
-        Popover::new("composer-project-menu")
-            .p_0()
-            .w(px(288.))
-            .anchor(Anchor::BottomLeft)
-            .offset(px(4.))
-            .open(self.project_nav.project_menu_open)
-            .track_focus(&self.project_nav.project_menu.focus_handle(cx))
-            .on_open_change(move |open, window, cx| {
-                let _ = weak.update(cx, |this, cx| {
-                    this.project_nav.project_menu_open = *open;
-                    if *open {
-                        this.project_nav.project_menu.update(cx, |list, cx| {
-                            list.set_query("", window, cx);
-                            list.focus(window, cx);
-                        });
-                    }
-                    cx.notify();
-                });
-            })
-            .trigger(
-                trigger
-                    .track_focus(&self.project_nav.project_trigger_focus)
-                    .disabled(busy),
-            )
-            .content(move |_, _, cx| {
-                v_flex()
-                    .w_full()
-                    .min_w_0()
-                    .when(!error.is_empty(), |panel| {
-                        panel.child(
-                            div()
-                                .px(px(8.))
-                                .py(px(4.))
-                                .text_color(cx.theme().danger)
-                                .child(error.clone()),
-                        )
-                    })
-                    .child(
-                        List::new(&list)
-                            .search_placeholder(placeholder)
-                            .max_h(px(240.))
-                            .p(px(4.)),
-                    )
-                    .child(
-                        div()
-                            .v_flex()
-                            .gap(px(2.))
-                            .border_t_1()
-                            .border_color(cx.theme().border)
-                            .p(px(4.))
-                            .child(
-                                Button::new("project-standalone-chat")
-                                    .ghost()
-                                    .h((font_size * 1.625 + px(8.)).max(px(28.)))
-                                    .px(px(8.))
-                                    .py(px(4.))
-                                    .rounded(px(6.))
-                                    .w_full()
-                                    .child(
-                                        h_flex()
-                                            .w_full()
-                                            .gap(px(8.))
-                                            .text_size(font_size)
-                                            .line_height(relative(1.625))
-                                            .child(Icon::new(Glyph::MessageSquare).size(px(16.)))
-                                            .child(standalone_label),
-                                    )
-                                    .accessibility_label(standalone_label)
-                                    .disabled(busy)
-                                    .on_click({
-                                        let owner = standalone_owner.clone();
-                                        move |_, _, cx| {
-                                            let _ = owner.update(cx, |this, cx| {
-                                                this.project_nav.project_menu_open = false;
-                                                this.start_standalone_conversation(cx);
-                                            });
-                                        }
-                                    }),
-                            )
-                            .child(
-                                Button::new("project-open-folder")
-                                    .ghost()
-                                    .h((font_size * 1.625 + px(8.)).max(px(28.)))
-                                    .px(px(8.))
-                                    .py(px(4.))
-                                    .rounded(px(6.))
-                                    .w_full()
-                                    .child(
-                                        h_flex()
-                                            .w_full()
-                                            .gap(px(8.))
-                                            .text_size(font_size)
-                                            .line_height(relative(1.625))
-                                            .child(Icon::new(Glyph::FolderPlus).size(px(16.)))
-                                            .child(footer_label),
-                                    )
-                                    .accessibility_label(footer_label)
-                                    .disabled(busy)
-                                    .on_click({
-                                        let owner = footer_owner.clone();
-                                        move |_, window, cx| {
-                                            let _ = owner.update(cx, |this, cx| {
-                                                this.select_project(None, window, cx);
-                                            });
-                                        }
-                                    }),
-                            )
-                            .child(
-                                Button::new("project-clone-github")
-                                    .ghost()
-                                    .h((font_size * 1.625 + px(8.)).max(px(28.)))
-                                    .px(px(8.))
-                                    .py(px(4.))
-                                    .rounded(px(6.))
-                                    .w_full()
-                                    .child(
-                                        h_flex()
-                                            .w_full()
-                                            .gap(px(8.))
-                                            .text_size(font_size)
-                                            .line_height(relative(1.625))
-                                            .child(Icon::new(Glyph::GitBranch).size(px(16.)))
-                                            .child(clone_label),
-                                    )
-                                    .accessibility_label(clone_label)
-                                    .disabled(clone_busy)
-                                    .on_click({
-                                        let owner = clone_owner.clone();
-                                        move |_, window, cx| {
-                                            let _ = owner.update(cx, |this, cx| {
-                                                this.project_nav.project_menu_open = false;
-                                                this.open_clone_repo_modal(None, window, cx);
-                                            });
-                                        }
-                                    }),
-                            )
-                            .child(
-                                Button::new("project-import-codex")
-                                    .ghost()
-                                    .h((font_size * 1.625 + px(8.)).max(px(28.)))
-                                    .px(px(8.))
-                                    .py(px(4.))
-                                    .rounded(px(6.))
-                                    .w_full()
-                                    .child(
-                                        h_flex()
-                                            .w_full()
-                                            .gap(px(8.))
-                                            .text_size(font_size)
-                                            .line_height(relative(1.625))
-                                            .child(Icon::new(Glyph::Download).size(px(16.)))
-                                            .child(import_label),
-                                    )
-                                    .accessibility_label(import_label)
-                                    .disabled(import_disabled)
-                                    .on_click({
-                                        let owner = import_owner.clone();
-                                        move |_, window, cx| {
-                                            let _ = owner.update(cx, |this, cx| {
-                                                this.open_codex_import_wizard(window, cx);
-                                            });
-                                        }
-                                    }),
-                            ),
-                    )
+        let delegate_roots = self
+            .project_nav
+            .project_menu
+            .read(cx)
+            .delegate()
+            .roots
+            .clone();
+        let active_ws = self.workspace_dir.clone();
+        let is_standalone = is_standalone_workspace(&active_ws);
+        let project_items = collect_composer_project_menu_items(
+            &delegate_roots,
+            &self.project_nav.project_tree_groups,
+            &active_ws,
+        );
+        trigger
+            .track_focus(&self.project_nav.project_trigger_focus)
+            .disabled(busy)
+            .dropdown_menu_with_anchor(Anchor::BottomLeft, move |mut menu, _, _| {
+                if !error.is_empty() {
+                    menu = menu.item(PopupMenuItem::label(error.clone())).separator();
+                }
+                for (root, name) in &project_items {
+                    let is_current = !is_standalone && *root == active_ws;
+                    let target_root = root.clone();
+                    let owner = weak.clone();
+                    menu = menu.item(
+                        PopupMenuItem::new(name.clone())
+                            .icon(Icon::new(Glyph::Folder))
+                            .checked(is_current)
+                            .disabled(busy)
+                            .on_click(move |_, window, cx| {
+                                let _ = owner.update(cx, |this, cx| {
+                                    this.project_nav.project_menu_open = false;
+                                    this.select_project(Some(target_root.clone()), window, cx);
+                                });
+                            }),
+                    );
+                }
+                if !project_items.is_empty() {
+                    menu = menu.separator();
+                }
+                let standalone_owner = weak.clone();
+                let footer_owner = weak.clone();
+                let clone_owner = weak.clone();
+                let import_owner = weak.clone();
+                menu.item(
+                    PopupMenuItem::new(standalone_label)
+                        .icon(Icon::new(Glyph::MessageSquare))
+                        .checked(is_standalone)
+                        .disabled(busy)
+                        .on_click(move |_, _, cx| {
+                            let _ = standalone_owner.update(cx, |this, cx| {
+                                this.project_nav.project_menu_open = false;
+                                this.start_standalone_conversation(cx);
+                            });
+                        }),
+                )
+                .separator()
+                .item(
+                    PopupMenuItem::new(footer_label)
+                        .icon(Icon::new(Glyph::FolderPlus))
+                        .disabled(busy)
+                        .on_click(move |_, window, cx| {
+                            let _ = footer_owner.update(cx, |this, cx| {
+                                this.project_nav.project_menu_open = false;
+                                this.select_project(None, window, cx);
+                            });
+                        }),
+                )
+                .item(
+                    PopupMenuItem::new(clone_label)
+                        .icon(Icon::new(Glyph::GitBranch))
+                        .disabled(clone_busy)
+                        .on_click(move |_, window, cx| {
+                            let _ = clone_owner.update(cx, |this, cx| {
+                                this.project_nav.project_menu_open = false;
+                                this.open_clone_repo_modal(None, window, cx);
+                            });
+                        }),
+                )
+                .item(
+                    PopupMenuItem::new(import_label)
+                        .icon(Icon::new(Glyph::Download))
+                        .disabled(import_disabled)
+                        .on_click(move |_, window, cx| {
+                            let _ = import_owner.update(cx, |this, cx| {
+                                this.project_nav.project_menu_open = false;
+                                this.open_codex_import_wizard(window, cx);
+                            });
+                        }),
+                )
             })
     }
 
     fn project_failure(&mut self, message: String, cx: &mut Context<Self>) {
         self.project_nav.project_error = message;
         self.project_nav.project_menu_open = true;
+        self.notify_composer(cx);
         cx.notify();
     }
 
@@ -712,9 +632,11 @@ impl PiDesktopApp {
                         cx,
                     ),
                 }
+                this.notify_composer(cx);
                 cx.notify();
             });
         }));
+        self.notify_composer(cx);
         cx.notify();
     }
 
@@ -794,6 +716,41 @@ pub(super) struct DesktopShell {
     project_tree_cache:
         HashMap<PathBuf, (bool, Option<std::time::SystemTime>, Vec<ProjectThreadItem>)>,
     tree_refresh_in_flight: bool,
+}
+
+fn collect_composer_project_menu_items(
+    delegate_roots: &[PathBuf],
+    tree_groups: &[ProjectTreeGroup],
+    active_ws: &Path,
+) -> Vec<(PathBuf, String)> {
+    let mut out: Vec<(PathBuf, String)> = Vec::new();
+    let mut push_unique = |path: &Path, preferred_name: Option<&str>| {
+        if is_standalone_workspace(path) || out.iter().any(|(existing, _)| existing == path) {
+            return;
+        }
+        let label = preferred_name
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .or_else(|| {
+                tree_groups
+                    .iter()
+                    .find(|g| g.root == path)
+                    .map(|g| g.name.trim())
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string)
+            })
+            .unwrap_or_else(|| project_name(path));
+        out.push((path.to_path_buf(), label));
+    };
+    for root in delegate_roots {
+        push_unique(root, None);
+    }
+    for group in tree_groups {
+        push_unique(&group.root, Some(&group.name));
+    }
+    push_unique(active_ws, None);
+    out
 }
 
 fn filter_visible_roots(registry: &desktop_state::ProjectRegistry, current: &Path) -> Vec<PathBuf> {
@@ -1173,6 +1130,7 @@ impl DesktopShell {
                 *list.delegate_mut() = ProjectList::new(roots, current_dir);
                 cx.notify();
             });
+            app.notify_composer(cx);
             cx.notify();
         });
     }
@@ -1882,5 +1840,40 @@ mod tests {
             &install_dir,
             Some(&install_dir)
         ));
+    }
+
+    #[test]
+    fn composer_project_menu_collects_deduped_project_roots_and_excludes_standalone() {
+        let ai_test = PathBuf::from("/workspace/AI-test");
+        let fa = PathBuf::from("/workspace/failure-analysis");
+        let standalone = PathBuf::from("/Users/dev/.codex-native/standalone");
+        let groups = vec![
+            super::ProjectTreeGroup {
+                root: ai_test.clone(),
+                name: "AI-test".into(),
+                is_active: true,
+                exists_on_disk: true,
+                threads: Vec::new(),
+            },
+            super::ProjectTreeGroup {
+                root: fa.clone(),
+                name: "失效分析平台".into(),
+                is_active: false,
+                exists_on_disk: true,
+                threads: Vec::new(),
+            },
+        ];
+        let items = super::collect_composer_project_menu_items(
+            &[ai_test.clone(), standalone.clone()],
+            &groups,
+            &standalone,
+        );
+        assert_eq!(
+            items,
+            vec![
+                (ai_test, "AI-test".to_string()),
+                (fa, "失效分析平台".to_string()),
+            ]
+        );
     }
 }

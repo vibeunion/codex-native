@@ -78,6 +78,13 @@ pub(crate) fn try_wrap_selection_with_pasted_url(
     {
         return None;
     }
+    if selection.start > selection.end
+        || selection.end > current.len()
+        || !current.is_char_boundary(selection.start)
+        || !current.is_char_boundary(selection.end)
+    {
+        return None;
+    }
     let replacement = format!("[{selected}]({url})");
     let cursor = selection.start + replacement.len();
     let mut out = String::with_capacity(current.len() - selection.len() + replacement.len());
@@ -2236,6 +2243,7 @@ impl PiDesktopApp {
             start_new: true,
             start_worktree: false,
         });
+        self.notify_composer(cx);
     }
 
     pub(crate) fn move_session_to_project_action(

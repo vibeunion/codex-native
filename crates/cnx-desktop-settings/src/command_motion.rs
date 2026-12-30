@@ -466,6 +466,8 @@ pub fn settings_save_feedback(label: &'static str, font_size: Pixels, c: &ThemeC
 pub fn card(c: &ThemeColors) -> Div {
     div()
         .v_flex()
+        .flex_shrink_0()
+        .min_w_0()
         .gap_0()
         .p_0()
         .w_full()

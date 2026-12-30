@@ -667,10 +667,12 @@ fn strip_prefix_path_insensitive<'a>(full_norm: &'a str, base_norm: &str) -> Opt
         full_norm.as_bytes().get(1) == Some(&b':') || base_norm.as_bytes().get(1) == Some(&b':');
     if is_win_drive {
         if full_norm.len() > base_norm.len()
-            && full_norm[..base_norm.len()].eq_ignore_ascii_case(base_norm)
             && full_norm.as_bytes().get(base_norm.len()) == Some(&b'/')
+            && full_norm
+                .get(..base_norm.len())
+                .is_some_and(|prefix| prefix.eq_ignore_ascii_case(base_norm))
         {
-            return Some(&full_norm[base_norm.len() + 1..]);
+            return full_norm.get(base_norm.len() + 1..);
         }
         return None;
     }
@@ -683,21 +685,26 @@ fn redact_machine_temp_or_home_prefix(norm_path: &str) -> (String, bool) {
     let lower = norm_path.to_ascii_lowercase();
 
     // Windows: C:/Users/<user>/AppData/Local/Temp/<rest>
-    if lower.as_bytes().get(1) == Some(&b':') && lower[2..].starts_with("/users/") {
-        let after_users = &norm_path[9..];
-        if let Some(slash_idx) = after_users.find('/') {
-            let user_rel = &after_users[slash_idx + 1..];
-            let user_rel_lower = user_rel.to_ascii_lowercase();
-            for temp_marker in ["appdata/local/temp/", "appdata/local/tmp/"] {
-                if user_rel_lower.starts_with(temp_marker) {
-                    let rest = &user_rel[temp_marker.len()..];
-                    if !rest.is_empty() {
-                        return (rest.to_string(), true);
+    if lower.as_bytes().get(1) == Some(&b':')
+        && lower
+            .get(2..)
+            .is_some_and(|tail| tail.starts_with("/users/"))
+    {
+        if let Some(after_users) = norm_path.get(9..) {
+            if let Some(slash_idx) = after_users.find('/') {
+                let user_rel = after_users.get(slash_idx + 1..).unwrap_or("");
+                let user_rel_lower = user_rel.to_ascii_lowercase();
+                for temp_marker in ["appdata/local/temp/", "appdata/local/tmp/"] {
+                    if user_rel_lower.starts_with(temp_marker) {
+                        let rest = user_rel.get(temp_marker.len()..).unwrap_or("");
+                        if !rest.is_empty() {
+                            return (rest.to_string(), true);
+                        }
                     }
                 }
-            }
-            if !user_rel.is_empty() {
-                return (format!("~/{user_rel}"), true);
+                if !user_rel.is_empty() {
+                    return (format!("~/{user_rel}"), true);
+                }
             }
         }
     }
@@ -705,8 +712,11 @@ fn redact_machine_temp_or_home_prefix(norm_path: &str) -> (String, bool) {
     // Windows system temp: C:/Windows/Temp/<rest> or C:/Temp/<rest>
     if lower.as_bytes().get(1) == Some(&b':') {
         for sys_temp in ["/windows/temp/", "/temp/", "/tmp/"] {
-            if lower[2..].starts_with(sys_temp) {
-                let rest = &norm_path[2 + sys_temp.len()..];
+            if lower
+                .get(2..)
+                .is_some_and(|tail| tail.starts_with(sys_temp))
+            {
+                let rest = norm_path.get(2 + sys_temp.len()..).unwrap_or("");
                 if !rest.is_empty() {
                     return (rest.to_string(), true);
                 }
@@ -1362,16 +1372,16 @@ impl PiDesktopApp {
                 "structured-tool-err-{tool_call_id}"
             )))
             .min_w_0()
-            .mt(px(8.))
-            .mb(px(6.))
-            .px(px(14.))
-            .py(px(11.))
-            .rounded(px(12.))
+            .mt(px(5.))
+            .mb(px(4.))
+            .px(px(11.))
+            .py(px(8.))
+            .rounded(px(10.))
             .border_1()
             .border_color(rgba(c.destructive_border))
             .bg(rgb(c.panel_bg))
             .v_flex()
-            .gap(px(9.))
+            .gap(px(6.))
             .when_some(command_text, |panel, cmd| {
                 panel.child(self.execute_command_block(
                     tool_call_id,
@@ -1403,17 +1413,17 @@ impl PiDesktopApp {
                                     .flex_1()
                                     .h_flex()
                                     .items_center()
-                                    .gap(px(7.))
+                                    .gap(px(6.))
                                     .child(
                                         Icon::new(Glyph::Info)
-                                            .size(px(15.))
+                                            .size(px(13.5))
                                             .flex_shrink_0()
                                             .text_color(rgb(c.workflow_error)),
                                     )
                                     .child(
                                         div()
                                             .min_w_0()
-                                            .text_size(self.ui_text(13.))
+                                            .text_size(self.ui_text(12.5))
                                             .font_semibold()
                                             .text_color(rgb(c.text_primary))
                                             .child(parsed.headline.clone()),
@@ -1422,12 +1432,12 @@ impl PiDesktopApp {
                                         row.child(
                                             div()
                                                 .flex_shrink_0()
-                                                .px(px(6.))
-                                                .py(px(1.))
-                                                .rounded(px(5.))
+                                                .px(px(5.))
+                                                .py(px(0.5))
+                                                .rounded(px(4.))
                                                 .bg(rgba(c.destructive_surface))
                                                 .font_family(cx.theme().mono_font_family.clone())
-                                                .text_size(px(10.5))
+                                                .text_size(px(10.))
                                                 .font_medium()
                                                 .text_color(rgb(c.workflow_error))
                                                 .child(if is_zh {
@@ -1483,8 +1493,8 @@ impl PiDesktopApp {
                     .child(
                         div()
                             .w_full()
-                            .text_size(self.ui_text(12.))
-                            .line_height(relative(1.45))
+                            .text_size(self.ui_text(11.5))
+                            .line_height(relative(1.42))
                             .text_color(rgba(c.foreground_subtle))
                             .child(parsed.impact_note),
                     ),
@@ -1496,9 +1506,9 @@ impl PiDesktopApp {
                     div()
                         .w_full()
                         .min_w_0()
-                        .px(px(10.))
-                        .py(px(6.))
-                        .rounded(px(8.))
+                        .px(px(8.))
+                        .py(px(4.5))
+                        .rounded(px(7.))
                         .border_1()
                         .border_color(rgba(c.card_border))
                         .bg(rgba(c.card_user_bg))
@@ -1516,7 +1526,7 @@ impl PiDesktopApp {
                                 .overflow_x_scroll()
                                 .whitespace_nowrap()
                                 .font_family(cx.theme().mono_font_family.clone())
-                                .text_size(self.ui_text(11.5))
+                                .text_size(self.ui_text(11.))
                                 .text_color(rgb(c.text_primary))
                                 .child(display_path),
                         )
@@ -1542,15 +1552,15 @@ impl PiDesktopApp {
                     div()
                         .w_full()
                         .min_w_0()
-                        .px(px(10.))
-                        .py(px(6.))
-                        .rounded(px(8.))
+                        .px(px(8.))
+                        .py(px(4.5))
+                        .rounded(px(7.))
                         .border_l_2()
                         .border_color(rgb(c.workflow_error))
                         .bg(rgba(c.destructive_surface))
                         .font_family(cx.theme().mono_font_family.clone())
-                        .text_size(self.ui_text(11.5))
-                        .line_height(relative(1.45))
+                        .text_size(self.ui_text(11.))
+                        .line_height(relative(1.42))
                         .text_color(rgb(c.text_primary))
                         .child(gpui_kit::base::SelectableText::new(
                             format!("tool-err-keyline-{message_id}"),
@@ -1563,25 +1573,25 @@ impl PiDesktopApp {
                     div()
                         .w_full()
                         .min_w_0()
-                        .px(px(10.))
-                        .py(px(7.))
-                        .rounded(px(8.))
+                        .px(px(8.))
+                        .py(px(5.5))
+                        .rounded(px(7.))
                         .border_1()
                         .border_color(rgba(c.dock_border_active))
                         .bg(rgba(c.card_user_bg))
                         .v_flex()
-                        .gap(px(3.))
+                        .gap(px(2.5))
                         .child(
                             div()
-                                .text_size(px(11.))
+                                .text_size(px(10.5))
                                 .font_semibold()
                                 .text_color(rgb(c.link))
                                 .child(self.tr("应用建议", "Suggestion")),
                         )
                         .children(parsed.app_hints.into_iter().map(|hint| {
                             div()
-                                .text_size(self.ui_text(12.))
-                                .line_height(relative(1.45))
+                                .text_size(self.ui_text(11.5))
+                                .line_height(relative(1.42))
                                 .text_color(rgb(c.text_primary))
                                 .child(hint)
                         })),
@@ -1920,5 +1930,20 @@ mod tests {
         );
         assert!(!parsed_zh.app_hints.is_empty());
         assert_eq!(parsed_zh.exit_code, Some(1));
+    }
+
+    #[std::prelude::v1::test]
+    fn strip_prefix_path_insensitive_never_panics_when_base_len_lands_inside_cjk_char_ji() {
+        // `D:/AI-test` is 10 bytes; in the CJK target path, the 3-byte character at bytes 9..12 straddles byte 10.
+        let ws = Path::new(r"D:\AI-test");
+        for p in [
+            r"D:\工作记录\report.md",
+            r"D:\测试笔记\notes.txt",
+            r"C:\Users\欢喜\Desktop\会议记录.docx",
+        ] {
+            let formatted = format_tool_path_for_display(p, ws);
+            assert!(!formatted.inline_display.is_empty());
+            assert!(!formatted.readable_full_path.is_empty());
+        }
     }
 }

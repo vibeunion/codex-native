@@ -185,10 +185,119 @@ pub(crate) fn localize_retry_reason(reason: &str, is_zh: bool) -> String {
     trimmed.chars().take(120).collect()
 }
 
+pub(crate) fn parse_reasoning_effort_mismatch(
+    raw: &str,
+    current: cnx_runtime::ReasoningEffort,
+) -> Option<cnx_runtime::ReasoningEffort> {
+    let lower = raw.trim().to_ascii_lowercase();
+    if lower.is_empty() {
+        return None;
+    }
+    let is_bad_request = lower.contains("400")
+        || lower.contains("bad request")
+        || lower.contains("invalid_request")
+        || lower.contains("invalid_value")
+        || lower.contains("unsupported_value");
+    if !is_bad_request {
+        return None;
+    }
+    let mentions_reasoning = lower.contains("reasoning_effort")
+        || lower.contains("reasoning.effort")
+        || lower.contains("reasoning effort")
+        || lower.contains("deepseek v4")
+        || lower.contains("deepseek-v4")
+        || (lower.contains("reasoning")
+            && (lower.contains("effort")
+                || lower.contains("medium")
+                || lower.contains("xhigh")
+                || lower.contains("unsupported")
+                || lower.contains("invalid")));
+    if !mentions_reasoning {
+        return None;
+    }
+    if (lower.contains("deepseek v4") || lower.contains("deepseek-v4") || lower.contains("high"))
+        && current != cnx_runtime::ReasoningEffort::High
+    {
+        return Some(cnx_runtime::ReasoningEffort::High);
+    }
+    if lower.contains("medium")
+        && !lower.contains("deepseek v4")
+        && !lower.contains("deepseek-v4")
+        && current != cnx_runtime::ReasoningEffort::Medium
+    {
+        return Some(cnx_runtime::ReasoningEffort::Medium);
+    }
+    if current != cnx_runtime::ReasoningEffort::Low {
+        return Some(cnx_runtime::ReasoningEffort::Low);
+    }
+    Some(cnx_runtime::ReasoningEffort::High)
+}
+
+pub(crate) fn format_reasoning_effort_mismatch_notice(
+    current: cnx_runtime::ReasoningEffort,
+    recommended: cnx_runtime::ReasoningEffort,
+    language: Language,
+) -> String {
+    match language {
+        Language::Chinese => {
+            if current == cnx_runtime::ReasoningEffort::Default {
+                format!(
+                    "当前模型与所选推理强度参数不兼容，请切换为「{}」后重试。",
+                    recommended.label_zh()
+                )
+            } else if recommended != cnx_runtime::ReasoningEffort::Low {
+                format!(
+                    "当前模型不支持「{}」推理强度，请切换为「{}」或「低」后重试。",
+                    current.label_zh(),
+                    recommended.label_zh()
+                )
+            } else {
+                format!(
+                    "当前模型不支持「{}」推理强度，请切换为「{}」后重试。",
+                    current.label_zh(),
+                    recommended.label_zh()
+                )
+            }
+        }
+        Language::English => format!(
+            "Current model does not support \"{}\" reasoning effort. Switch to \"{}\" and retry.",
+            current.label_en(),
+            recommended.label_en()
+        ),
+    }
+}
+
+fn fix_effort_retry_button_label(
+    recommended: cnx_runtime::ReasoningEffort,
+    language: Language,
+) -> &'static str {
+    match (recommended, language) {
+        (cnx_runtime::ReasoningEffort::High, Language::Chinese) => "切换为高并重试",
+        (cnx_runtime::ReasoningEffort::Low, Language::Chinese) => "切换为低并重试",
+        (cnx_runtime::ReasoningEffort::Medium, Language::Chinese) => "切换为中并重试",
+        (cnx_runtime::ReasoningEffort::XHigh, Language::Chinese) => "切换为超高并重试",
+        (cnx_runtime::ReasoningEffort::Default, Language::Chinese) => "恢复默认并重试",
+        (cnx_runtime::ReasoningEffort::High, Language::English) => "Switch to High & Retry",
+        (cnx_runtime::ReasoningEffort::Low, Language::English) => "Switch to Low & Retry",
+        (cnx_runtime::ReasoningEffort::Medium, Language::English) => "Switch to Medium & Retry",
+        (cnx_runtime::ReasoningEffort::XHigh, Language::English) => "Switch to Extra High & Retry",
+        (cnx_runtime::ReasoningEffort::Default, Language::English) => "Reset Effort & Retry",
+    }
+}
+
 pub(crate) fn format_localized_run_error(raw: &str, language: Language) -> String {
     let trimmed = raw.trim();
     if language != Language::Chinese || trimmed.is_empty() {
         return trimmed.to_string();
+    }
+    if let Some(rec) =
+        parse_reasoning_effort_mismatch(trimmed, cnx_runtime::ReasoningEffort::Medium)
+    {
+        return format_reasoning_effort_mismatch_notice(
+            cnx_runtime::ReasoningEffort::Medium,
+            rec,
+            language,
+        );
     }
     let lower = trimmed.to_ascii_lowercase();
     if lower.contains("dns error")
@@ -821,6 +930,8 @@ impl PiDesktopApp {
     ) -> Option<AnyElement> {
         let raw_text = self.run_error.clone()?;
         let iter_limit = parse_iteration_limit_error(&raw_text);
+        let effort_fix =
+            parse_reasoning_effort_mismatch(&raw_text, self.preferences.reasoning_effort);
         let (text, tooltip_text, tone, retry_label) = if let Some(limit) = iter_limit {
             let msg = if self.language == Language::Chinese {
                 format!("已达到单轮工具步数上限（{limit} 步），点击“继续”可接着当前进度执行")
@@ -832,6 +943,18 @@ impl PiDesktopApp {
                 msg,
                 error_banner_tone(true),
                 self.tr("继续", "Continue"),
+            )
+        } else if let Some(recommended) = effort_fix {
+            let display = format_reasoning_effort_mismatch_notice(
+                self.preferences.reasoning_effort,
+                recommended,
+                self.language,
+            );
+            (
+                display,
+                raw_text,
+                error_banner_tone(self.run_stopped),
+                self.tr("重试", "Retry"),
             )
         } else {
             let display = format_localized_run_error(&raw_text, self.language);
@@ -872,6 +995,30 @@ impl PiDesktopApp {
                             colors: *colors,
                             disabled: false,
                             reduced_motion: self.preferences.reduced_motion,
+                        })
+                        .when_some(effort_fix, |bar, recommended| {
+                            let fix_lbl = fix_effort_retry_button_label(recommended, self.language);
+                            bar.child(NoticeAction {
+                                id: "fix-effort-retry-run",
+                                button: outline_button(
+                                    "fix-effort-retry-run",
+                                    self.is_executing,
+                                    colors,
+                                )
+                                .px(px(8.))
+                                .accessibility_label(fix_lbl)
+                                .child(action_label(fix_lbl, self.ui_text(14.)))
+                                .on_click(cx.listener(
+                                    move |this, _, window, cx| {
+                                        this.set_reasoning_effort(recommended, cx);
+                                        this.retry_run(cx);
+                                        this.focus_composer(window, cx);
+                                    },
+                                )),
+                                colors: *colors,
+                                disabled: self.is_executing,
+                                reduced_motion: self.preferences.reduced_motion,
+                            })
                         })
                         .child(NoticeAction {
                             id: "retry-run",
@@ -1429,6 +1576,27 @@ mod tests {
         assert!(
             copied.contains(raw),
             "copy payload must keep raw error: {copied}"
+        );
+    }
+
+    #[test]
+    fn detects_http_400_reasoning_effort_mismatch_and_recommends_compatible_effort() {
+        let ds_400 = r#"LLM API returned error 400 Bad Request: {"error":{"code":"400","message":"DeepSeek V4.1 reasoning_effort only supports low, high, xhigh, max; got medium"}}"#;
+        let rec =
+            super::parse_reasoning_effort_mismatch(ds_400, cnx_runtime::ReasoningEffort::Medium);
+        assert_eq!(rec, Some(cnx_runtime::ReasoningEffort::High));
+        let notice = super::format_reasoning_effort_mismatch_notice(
+            cnx_runtime::ReasoningEffort::Medium,
+            cnx_runtime::ReasoningEffort::High,
+            Language::Chinese,
+        );
+        assert_eq!(
+            notice,
+            "当前模型不支持「中」推理强度，请切换为「高」或「低」后重试。"
+        );
+        assert_eq!(
+            super::format_localized_run_error(ds_400, Language::Chinese),
+            notice
         );
     }
 }

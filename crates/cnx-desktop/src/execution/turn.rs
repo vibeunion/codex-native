@@ -698,12 +698,32 @@ impl PiDesktopApp {
             .provider_registry
             .active_model()
             .filter(|m| m.model_id.eq_ignore_ascii_case(model.model.trim()));
-        spec.vision_capability = Some(
-            self.model_capabilities_for(&model.model, managed_for_vision)
-                .vision,
-        );
+        let target_caps = self.model_capabilities_for(&model.model, managed_for_vision);
+        spec.vision_capability = Some(target_caps.vision);
+        let validated_effort = if !target_caps.supports_reasoning() {
+            cnx_runtime::ReasoningEffort::Default
+        } else if reasoning_effort == cnx_runtime::ReasoningEffort::Default {
+            target_caps
+                .default_reasoning_effort
+                .unwrap_or(cnx_runtime::ReasoningEffort::Default)
+        } else {
+            target_caps.clamp_effort(reasoning_effort)
+        };
+        if reasoning_effort != cnx_runtime::ReasoningEffort::Default
+            && target_caps.supports_reasoning()
+            && !target_caps
+                .supported_reasoning_efforts
+                .contains(&reasoning_effort)
+            && validated_effort != reasoning_effort
+            && self.project_overrides.reasoning_effort.is_none()
+        {
+            self.preferences.reasoning_effort = validated_effort;
+            self.preferences
+                .model_reasoning_efforts
+                .insert(model.model.clone(), validated_effort);
+        }
         spec.extra_headers = extra_headers;
-        spec.reasoning_effort = Some(reasoning_effort);
+        spec.reasoning_effort = Some(validated_effort);
         spec.reasoning_summary = Some(reasoning_summary);
         spec.web_search_enabled = web_search_enabled;
         spec.prompt_cache_retention = cache_retention.clone();

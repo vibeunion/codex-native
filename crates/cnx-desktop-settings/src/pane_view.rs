@@ -753,6 +753,7 @@ impl<H: SettingsPaneHost> ErasedSettingsSurface for TypedSettingsSurface<H> {
                                             .w_full()
                                             .max_w(px(896.))
                                             .px(px(body_px))
+                                            .pt(px(6.))
                                             .pb(px(if compact { 32. } else { 40. }))
                                             .gap(px(22.))
                                             .when(compact, |col| {
