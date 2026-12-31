@@ -180,6 +180,14 @@ pub const BUILTIN_SLASH_COMMANDS: &[SlashCommandSpec] = &[
             "Create a scheduled background automation (with worktree isolation) or list/open automations",
     },
     SlashCommandSpec {
+        name: "cua",
+        aliases: &["cua-flow", "desktop-flow"],
+        usage: "/cua [list | install | bridge | form-fill | menu-flow | sync-check] [key=val ...]",
+        summary_zh: "运行或导出 Cua 2.0 跨应用零抢焦点桌面自动化斜杠模板 (get_window_state → set_value → invoke_menu → verify_state)",
+        summary_en:
+            "Run or export Cua 2.0 cross-app zero-focus desktop automation slash templates (get_window_state -> set_value -> invoke_menu -> verify_state)",
+    },
+    SlashCommandSpec {
         name: "diff",
         aliases: &[],
         usage: "/diff [last]",
@@ -415,6 +423,7 @@ pub enum SlashCommand {
     DebugConfig,
     DetachWindow { target: Option<String> },
     SaveSessionSkill { arg: Option<String> },
+    CuaFlow { arg: Option<String> },
 }
 
 pub(crate) fn parse_slash_command(input: &str) -> Option<SlashCommand> {
@@ -571,6 +580,7 @@ pub(crate) fn parse_slash_command(input: &str) -> Option<SlashCommand> {
         "reviewer" | "auto-review" => Some(SlashCommand::SetApprovalsReviewer { mode: opt_rest }),
         "reload" | "refresh-context" => Some(SlashCommand::ReloadWorkspace),
         "debug-config" | "cfg-layers" => Some(SlashCommand::DebugConfig),
+        "cua" | "cua-flow" | "desktop-flow" => Some(SlashCommand::CuaFlow { arg: opt_rest }),
         _ => None,
     }
 }
@@ -913,6 +923,24 @@ mod tests {
                 target: Some("trajectory".into())
             })
         );
+        assert_eq!(
+            parse_slash_command("/cua"),
+            Some(SlashCommand::CuaFlow { arg: None })
+        );
+        assert_eq!(
+            parse_slash_command("/cua install"),
+            Some(SlashCommand::CuaFlow {
+                arg: Some("install".into())
+            })
+        );
+        assert_eq!(
+            parse_slash_command("/desktop-flow bridge source_app=Notes target_app=Slack"),
+            Some(SlashCommand::CuaFlow {
+                arg: Some("bridge source_app=Notes target_app=Slack".into())
+            })
+        );
+        // Direct template invocations like `/cua-bridge ...` pass through to CustomPromptTemplate expansion
+        assert_eq!(parse_slash_command("/cua-bridge source_app=Notes"), None);
     }
 
     #[test]

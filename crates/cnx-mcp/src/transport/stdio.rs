@@ -31,6 +31,115 @@ type SpawnedStdioTransport = (
     Child,
 );
 
+pub(crate) fn is_allowed_stdio_env_key(key: &str) -> bool {
+    let upper = key.to_ascii_uppercase();
+    matches!(
+        upper.as_str(),
+        "PATH"
+            | "HOME"
+            | "USER"
+            | "USERNAME"
+            | "LOGNAME"
+            | "SHELL"
+            | "LANG"
+            | "LC_ALL"
+            | "LC_CTYPE"
+            | "TMPDIR"
+            | "TEMP"
+            | "TMP"
+            | "TERM"
+            | "SYSTEMROOT"
+            | "SYSTEMDRIVE"
+            | "WINDIR"
+            | "COMSPEC"
+            | "PATHEXT"
+            | "APPDATA"
+            | "LOCALAPPDATA"
+            | "USERPROFILE"
+            | "HOMEDRIVE"
+            | "HOMEPATH"
+            | "PROGRAMFILES"
+            | "PROGRAMFILES(X86)"
+            | "PROGRAMW6432"
+            | "PROGRAMDATA"
+            | "COMMONPROGRAMFILES"
+            | "COMMONPROGRAMFILES(X86)"
+            | "COMMONPROGRAMW6432"
+            | "NUMBER_OF_PROCESSORS"
+            | "PROCESSOR_ARCHITECTURE"
+            | "OS"
+            | "HTTP_PROXY"
+            | "HTTPS_PROXY"
+            | "ALL_PROXY"
+            | "NO_PROXY"
+            | "SSL_CERT_FILE"
+            | "SSL_CERT_DIR"
+            | "NODE_EXTRA_CA_CERTS"
+            | "PLAYWRIGHT_BROWSERS_PATH"
+            | "NPM_CONFIG_CACHE"
+    ) || upper.starts_with("XDG_")
+}
+
+fn build_platform_stdio_command(program: &str, args: &[String]) -> Command {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt as _;
+        let trimmed = program.trim();
+        let lower = trimmed.to_ascii_lowercase();
+        let resolved_batch = if lower.ends_with(".cmd") || lower.ends_with(".bat") {
+            Some(std::path::PathBuf::from(trimmed))
+        } else if !lower.ends_with(".exe") {
+            std::env::var_os("PATH").and_then(|path_os| {
+                std::env::split_paths(&path_os).find_map(|dir| {
+                    for ext in ["cmd", "bat", "exe"] {
+                        let cand = dir.join(format!("{trimmed}.{ext}"));
+                        if cand.is_file() {
+                            return (ext != "exe").then_some(cand);
+                        }
+                    }
+                    None
+                })
+            })
+        } else {
+            None
+        };
+        if let Some(batch_path) = resolved_batch {
+            let quote_arg = |a: &str| -> String {
+                if !a.is_empty() && !a.chars().any(|c| matches!(c, ' ' | '\t' | '"')) {
+                    a.to_string()
+                } else {
+                    format!("\"{}\"", a.replace('"', "\\\""))
+                }
+            };
+            let mut parts = Vec::with_capacity(1 + args.len());
+            parts.push(format!("\"{}\"", batch_path.display()));
+            for a in args {
+                parts.push(quote_arg(a));
+            }
+            let inner = parts.join(" ");
+            let mut std_cmd = std::process::Command::new("cmd.exe");
+            std_cmd.raw_arg(format!("/D /S /C \"{inner}\""));
+            return Command::from(std_cmd);
+        }
+    }
+    let mut cmd = Command::new(program);
+    cmd.args(args);
+    cmd
+}
+
+fn resolve_effective_stdio_program(raw_command: &str) -> String {
+    let trimmed = raw_command.trim();
+    if matches!(
+        trimmed.to_ascii_lowercase().as_str(),
+        "cua-driver" | "cua-driver.exe"
+    ) {
+        if let Some(resolved) = cnx_protocol::cua_env::resolve_cua_driver_binary_path() {
+            return resolved.display().to_string();
+        }
+    }
+    trimmed.to_string()
+}
+
 fn spawn_stdio_process(
     config: &McpServerConfig,
     stderr_tail: Arc<std::sync::Mutex<String>>,
@@ -38,10 +147,10 @@ fn spawn_stdio_process(
     if let Ok(mut guard) = stderr_tail.lock() {
         guard.clear();
     }
-    let mut cmd = Command::new(&config.command);
+    let effective_cmd = resolve_effective_stdio_program(&config.command);
+    let mut cmd = build_platform_stdio_command(&effective_cmd, &config.args);
     cnx_protocol::process::hide_std_console_window(cmd.as_std_mut());
-    cmd.args(&config.args)
-        .env_clear()
+    cmd.env_clear()
         .kill_on_drop(true)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -51,44 +160,7 @@ fn spawn_stdio_process(
 
     for (key, val) in std::env::vars_os() {
         let k = key.to_string_lossy();
-        let allowed = matches!(
-            k.as_ref(),
-            "PATH"
-                | "HOME"
-                | "USER"
-                | "LOGNAME"
-                | "SHELL"
-                | "LANG"
-                | "LC_ALL"
-                | "LC_CTYPE"
-                | "TMPDIR"
-                | "TEMP"
-                | "TMP"
-                | "TERM"
-                | "SYSTEMROOT"
-                | "COMSPEC"
-                | "PATHEXT"
-                | "APPDATA"
-                | "LOCALAPPDATA"
-                | "USERPROFILE"
-                | "SYSTEMDRIVE"
-                | "WINDIR"
-                | "PROGRAMFILES"
-                | "PROGRAMFILES(X86)"
-                | "PROGRAMDATA"
-                | "HTTP_PROXY"
-                | "HTTPS_PROXY"
-                | "ALL_PROXY"
-                | "NO_PROXY"
-                | "http_proxy"
-                | "https_proxy"
-                | "all_proxy"
-                | "no_proxy"
-                | "SSL_CERT_FILE"
-                | "SSL_CERT_DIR"
-                | "NODE_EXTRA_CA_CERTS"
-        ) || k.starts_with("XDG_");
-        if allowed {
+        if is_allowed_stdio_env_key(&k) {
             cmd.env(key, val);
         }
     }

@@ -1,7 +1,7 @@
 use super::{
-    ClickRequest, DesktopBackend, DesktopPermissionsReport, DesktopScreenshot,
-    DesktopScreenshotOptions, DragRequest, HoverRequest, MouseButton, PermissionItem,
-    PermissionState, ScreenshotRegion, ScrollRequest, UiNode, WindowInfo,
+    ActuatorEffectStatus, ActuatorReceipt, ClickRequest, DesktopBackend, DesktopPermissionsReport,
+    DesktopScreenshot, DesktopScreenshotOptions, DragRequest, HoverRequest, MouseButton,
+    PermissionItem, PermissionState, ScreenshotRegion, ScrollRequest, UiNode, WindowInfo,
 };
 use crate::tools::browser::discover_browser_binaries;
 use accessibility_sys::{
@@ -468,6 +468,7 @@ pub fn check_permissions() -> DesktopPermissionsReport {
                 can_request: false,
                 can_open_settings: false,
             },
+            super::cua_driver_permission_item(),
         ],
     }
 }
@@ -493,6 +494,9 @@ pub fn request_permission(permission_id: &str) -> Result<DesktopPermissionsRepor
         "screen_recording" => unsafe {
             let _ = CGRequestScreenCaptureAccess();
         },
+        "cua_driver" => {
+            super::request_cua_driver_permission()?;
+        }
         _ => {}
     }
     Ok(check_permissions())
@@ -745,6 +749,7 @@ impl DesktopBackend for MacOsDesktopBackend {
                         width: sz.width.round() as i32,
                         height: sz.height.round() as i32,
                         depth,
+                        element_token: None,
                     });
                     counter += 1;
 
@@ -1285,6 +1290,259 @@ impl DesktopBackend for MacOsDesktopBackend {
                 "Dragged {:?} from ({:.1}, {:.1}) to ({:.1}, {:.1})",
                 req.button, req.from_x, req.from_y, req.to_x, req.to_y
             ))
+        })
+        .await?
+    }
+
+    async fn set_value(
+        &self,
+        text: &str,
+        app: Option<&str>,
+        target_node: Option<&UiNode>,
+        background: bool,
+    ) -> Result<ActuatorReceipt> {
+        let owned_text = text.to_string();
+        let app_opt = app.map(str::to_string);
+        let node_opt = target_node.cloned();
+        let token_opt = target_node.and_then(|n| n.element_token.clone());
+
+        let ax_attempt = tokio::task::spawn_blocking(move || -> Option<ActuatorReceipt> {
+            unsafe {
+                if !AXIsProcessTrusted() {
+                    return None;
+                }
+                let pt = node_opt.as_ref().map(|n| {
+                    (
+                        n.x as f64 + n.width as f64 / 2.0,
+                        n.y as f64 + n.height as f64 / 2.0,
+                    )
+                });
+                let (app_owned, resolved_label) =
+                    if let Ok((pid, app_name)) = resolve_target_pid(app_opt.as_deref(), pt) {
+                        let el = AXUIElementCreateApplication(pid as i32);
+                        if el.is_null() {
+                            return None;
+                        }
+                        (CfOwned(el.cast()), format!("{app_name} (pid {pid})"))
+                    } else {
+                        let sys = AXUIElementCreateSystemWide();
+                        if sys.is_null() {
+                            return None;
+                        }
+                        let _sys_owned = CfOwned(sys.cast());
+                        let focused = ax_copy_attr(sys, "AXFocusedApplication")?;
+                        if CFGetTypeID(focused.0) != AXUIElementGetTypeID() {
+                            return None;
+                        }
+                        (focused, "focused-app".to_string())
+                    };
+                let app_el = app_owned.0 as AXUIElementRef;
+                let _ = AXUIElementSetMessagingTimeout(app_el, 1.0);
+                enable_manual_accessibility(app_el);
+                let candidate = if let Some((cx, cy)) = pt {
+                    find_matching_ax_element(app_el, node_opt.as_ref(), cx, cy)
+                } else {
+                    ax_copy_attr(app_el, "AXFocusedUIElement")
+                }?;
+                let el = candidate.0 as AXUIElementRef;
+                let (Ok(val_key), Ok(val_cf)) = (cf_str(kAXValueAttribute), cf_str(&owned_text))
+                else {
+                    return None;
+                };
+                if AXUIElementSetAttributeValue(el, val_key.0.cast(), val_cf.0) != kAXErrorSuccess {
+                    return None;
+                }
+                let readback = ax_read_value_preview(el);
+                let status = match readback.as_deref() {
+                    Some(rb) if rb == owned_text || owned_text.starts_with(rb) => {
+                        ActuatorEffectStatus::Confirmed
+                    }
+                    Some(_) => ActuatorEffectStatus::Partial,
+                    None => ActuatorEffectStatus::Confirmed,
+                };
+                Some(ActuatorReceipt {
+                    status,
+                    action: "set_value".into(),
+                    app: app_opt,
+                    element_token: token_opt,
+                    readback_value: readback,
+                    detail: format!(
+                        "Set AXValue ({} chars) on {resolved_label} without stealing focus",
+                        owned_text.chars().count()
+                    ),
+                })
+            }
+        })
+        .await?;
+
+        if let Some(receipt) = ax_attempt {
+            return Ok(receipt);
+        }
+
+        let fallback_detail = self
+            .type_text_with_options(text, app, target_node, background)
+            .await?;
+        Ok(ActuatorReceipt {
+            status: ActuatorEffectStatus::Unverifiable,
+            action: "set_value".into(),
+            app: app.map(str::to_string),
+            element_token: target_node.and_then(|n| n.element_token.clone()),
+            readback_value: None,
+            detail: fallback_detail,
+        })
+    }
+
+    async fn invoke_menu(&self, path: &[String], app: Option<&str>) -> Result<ActuatorReceipt> {
+        let menu_path: Vec<String> = path
+            .iter()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .collect();
+        if menu_path.is_empty() {
+            bail!("invoke_menu requires at least one menu segment");
+        }
+        let app_opt = app.map(str::to_string);
+        tokio::task::spawn_blocking(move || -> Result<ActuatorReceipt> {
+            if !unsafe { AXIsProcessTrusted() } {
+                bail!("macOS Accessibility permission is required for invoke_menu");
+            }
+            unsafe {
+                let (app_owned, app_label) = if let Ok((pid, app_name)) =
+                    resolve_target_pid(app_opt.as_deref(), None)
+                {
+                    let el = AXUIElementCreateApplication(pid as i32);
+                    if el.is_null() {
+                        bail!("Failed to create AXUIElement for pid {pid}");
+                    }
+                    (CfOwned(el.cast()), format!("{app_name} (pid {pid})"))
+                } else if let Some(ref missing) = app_opt {
+                    bail!("No running macOS window matching '{missing}' for invoke_menu");
+                } else {
+                    let sys = AXUIElementCreateSystemWide();
+                    if sys.is_null() {
+                        bail!("Failed to create system-wide AXUIElement");
+                    }
+                    let _sys_owned = CfOwned(sys.cast());
+                    let focused = ax_copy_attr(sys, "AXFocusedApplication")
+                        .ok_or_else(|| anyhow::anyhow!("No focused application for invoke_menu"))?;
+                    (focused, "focused-app".to_string())
+                };
+                let app_el = app_owned.0 as AXUIElementRef;
+                let _ = AXUIElementSetMessagingTimeout(app_el, 1.5);
+                enable_manual_accessibility(app_el);
+                let mut cur_container = ax_copy_attr(app_el, "AXMenuBar").ok_or_else(|| {
+                    anyhow::anyhow!("Application '{app_label}' does not expose an AXMenuBar")
+                })?;
+
+                let normalize_menu_label = |s: &str| -> String {
+                    s.trim()
+                        .trim_end_matches("...")
+                        .trim_end_matches('…')
+                        .trim()
+                        .to_lowercase()
+                };
+
+                for (idx, seg) in menu_path.iter().enumerate() {
+                    let target_norm = normalize_menu_label(seg);
+                    let mut candidates = ax_read_elements_array(
+                        cur_container.0 as AXUIElementRef,
+                        kAXChildrenAttribute,
+                    );
+                    if candidates.len() == 1 {
+                        let first_el = candidates[0].0 as AXUIElementRef;
+                        if ax_read_string_attr(first_el, kAXRoleAttribute).as_deref()
+                            == Some("AXMenu")
+                        {
+                            candidates = ax_read_elements_array(first_el, kAXChildrenAttribute);
+                        }
+                    }
+                    let mut exact_hit: Option<CfOwned> = None;
+                    let mut fuzzy_hit: Option<CfOwned> = None;
+                    for item in candidates {
+                        let el = item.0 as AXUIElementRef;
+                        let title = ax_read_string_attr(el, kAXTitleAttribute)
+                            .filter(|s| !s.is_empty())
+                            .or_else(|| ax_read_string_attr(el, kAXDescriptionAttribute))
+                            .unwrap_or_default();
+                        if title.trim().is_empty() {
+                            continue;
+                        }
+                        let item_norm = normalize_menu_label(&title);
+                        if item_norm == target_norm || title.trim().eq_ignore_ascii_case(seg) {
+                            exact_hit = Some(item);
+                            break;
+                        } else if fuzzy_hit.is_none() && item_norm.contains(&target_norm) {
+                            fuzzy_hit = Some(item);
+                        }
+                    }
+                    let matched = exact_hit.or(fuzzy_hit).ok_or_else(|| {
+                        anyhow::anyhow!(
+                            "Menu item '{}' not found in '{}' while traversing {}",
+                            seg,
+                            app_label,
+                            menu_path.join(" > ")
+                        )
+                    })?;
+                    let matched_el = matched.0 as AXUIElementRef;
+                    if idx + 1 == menu_path.len() {
+                        if let Some(enabled_cf) = ax_copy_attr(matched_el, "AXEnabled") {
+                            if CFGetTypeID(enabled_cf.0) == CFBooleanGetTypeID()
+                                && !CFBooleanGetValue(enabled_cf.0.cast())
+                            {
+                                return Ok(ActuatorReceipt {
+                                    status: ActuatorEffectStatus::Refused,
+                                    action: "invoke_menu".into(),
+                                    app: app_opt,
+                                    element_token: None,
+                                    readback_value: None,
+                                    detail: format!(
+                                        "Menu item '{}' in '{}' is currently disabled",
+                                        menu_path.join(" > "),
+                                        app_label
+                                    ),
+                                });
+                            }
+                        }
+                        let press_cf = cf_str("AXPress")?;
+                        if AXUIElementPerformAction(matched_el, press_cf.0.cast())
+                            != kAXErrorSuccess
+                        {
+                            bail!(
+                                "AXPress failed on menu item '{}' in '{}'",
+                                menu_path.join(" > "),
+                                app_label
+                            );
+                        }
+                        return Ok(ActuatorReceipt {
+                            status: ActuatorEffectStatus::Confirmed,
+                            action: "invoke_menu".into(),
+                            app: app_opt,
+                            element_token: None,
+                            readback_value: None,
+                            detail: format!(
+                                "Invoked macOS AXMenuBar '{}' in {} without moving cursor",
+                                menu_path.join(" > "),
+                                app_label
+                            ),
+                        });
+                    } else {
+                        let mut sub_children =
+                            ax_read_elements_array(matched_el, kAXChildrenAttribute);
+                        if sub_children.is_empty() {
+                            if let Ok(press_cf) = cf_str("AXPress") {
+                                let _ = AXUIElementPerformAction(matched_el, press_cf.0.cast());
+                            }
+                            sub_children = ax_read_elements_array(matched_el, kAXChildrenAttribute);
+                        }
+                        if let Some(submenu) = sub_children.into_iter().next() {
+                            cur_container = submenu;
+                        } else {
+                            cur_container = matched;
+                        }
+                    }
+                }
+                bail!("Menu traversal terminated unexpectedly")
+            }
         })
         .await?
     }

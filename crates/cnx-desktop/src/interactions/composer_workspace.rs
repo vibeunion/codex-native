@@ -2189,11 +2189,34 @@ impl PiDesktopApp {
         if let Some(session) = self.session_mut(id) {
             session.archived = !session.archived;
             let archived = session.archived;
+            let title = session.title.clone();
             if let Some(summary) = self.session_summaries.get_mut(id) {
                 summary.archived = archived;
             }
             self.persist_active_session();
+            let toast_msg = if archived {
+                if self.language == Language::Chinese {
+                    format!("「{title}」已归档。可在左侧会话筛选切至「已归档」查看或恢复。")
+                } else {
+                    format!("\"{title}\" archived. Switch sidebar filter to Archived to view or restore.")
+                }
+            } else if self.language == Language::Chinese {
+                format!("「{title}」已从归档恢复至会话列表。")
+            } else {
+                format!("\"{title}\" restored from archive.")
+            };
+            self.push_toast(
+                crate::toast_stack::ToastKind::Info,
+                if archived {
+                    self.tr("会话已归档", "Session Archived").to_string()
+                } else {
+                    self.tr("已取消归档", "Session Unarchived").to_string()
+                },
+                Some(toast_msg),
+                cx,
+            );
             cx.emit(projects::ProjectEvent::RefreshTree);
+            self.notify_domains(crate::ui_state::DOMAIN_SIDEBAR, cx);
             cx.notify();
         }
     }
@@ -2800,16 +2823,54 @@ impl PiDesktopApp {
         cx.notify();
     }
 
+    pub(crate) fn prune_ephemeral_blank_draft_sessions(&mut self) {
+        let active_id = self.session.id.clone();
+        let stale_ids: Vec<String> = self
+            .conversations
+            .iter()
+            .filter(|item| item.id != active_id)
+            .filter_map(|item| {
+                let id = item.id.as_str();
+                if self.is_session_executing(id) || self.session_has_unsent_draft_payload(id) {
+                    return None;
+                }
+                let is_blank = if let Some(sess) = self.session_history.get(id) {
+                    sess.is_ephemeral_blank_skeleton()
+                } else if let Some(sum) = self.session_summaries.get(id) {
+                    sum.message_count == 0
+                        && !sum.pinned
+                        && !sum.archived
+                        && sum.worktree_branch.is_none()
+                        && cnx_protocol::is_default_new_task_title(&sum.title)
+                } else {
+                    false
+                };
+                is_blank.then(|| item.id.clone())
+            })
+            .collect();
+        for id in stale_ids {
+            self.discard_session_from_sidebar(&id);
+        }
+    }
+
     pub(crate) fn apply_sandbox_allowed_domains(&mut self, cx: &mut Context<Self>) {
         let store = cnx_app::global_deployment_store();
         let policy = store.policy();
         if policy.managed && policy.is_field_locked("network") {
-            self.settings_ui.settings_error = self
+            let msg = self
                 .tr(
                     "该设置已被企业部署策略锁定",
                     "This setting is locked by the managed deployment policy",
                 )
-                .into();
+                .to_string();
+            self.settings_ui.settings_error = msg.clone();
+            self.push_toast(
+                crate::toast_stack::ToastKind::Error,
+                self.tr("白名单被锁定", "Allowlist locked").to_string(),
+                Some(msg),
+                cx,
+            );
+            self.notify_domains(crate::ui_state::DOMAIN_SETTINGS, cx);
             cx.notify();
             return;
         }
@@ -2817,12 +2878,55 @@ impl PiDesktopApp {
             return;
         };
         let raw = ph.sandbox_domains_input.read(cx).value().to_string();
-        let mut domains: Vec<String> = raw
+        let mut domains: Vec<String> = Vec::new();
+        let mut invalid_tokens: Vec<String> = Vec::new();
+        for token in raw
             .split(|c: char| c == ',' || c == ';' || c.is_whitespace())
             .map(str::trim)
             .filter(|s| !s.is_empty())
-            .map(|s| s.to_ascii_lowercase())
-            .collect();
+        {
+            let stripped = token
+                .strip_prefix("https://")
+                .or_else(|| token.strip_prefix("http://"))
+                .unwrap_or(token)
+                .trim_end_matches('/');
+            let candidate = stripped.to_ascii_lowercase();
+            let valid = !candidate.is_empty()
+                && !candidate.contains('/')
+                && candidate.contains('.')
+                && !candidate.starts_with('.')
+                && !candidate.ends_with('.')
+                && candidate
+                    .chars()
+                    .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '.' | '-' | '*'));
+            if !valid {
+                invalid_tokens.push(token.to_string());
+            } else if !domains.contains(&candidate) {
+                domains.push(candidate);
+            }
+        }
+        if !invalid_tokens.is_empty() {
+            let bad = invalid_tokens.join(", ");
+            let msg = if self.language == Language::Chinese {
+                format!(
+                    "域名格式无效：{bad}。请仅填写纯域名或通配符（如 github.com、*.npmjs.org），多个域名用逗号分隔。"
+                )
+            } else {
+                format!(
+                    "Invalid domain pattern(s): {bad}. Enter hostnames or wildcards like github.com, *.npmjs.org."
+                )
+            };
+            self.settings_ui.settings_error = msg.clone();
+            self.push_toast(
+                crate::toast_stack::ToastKind::Error,
+                self.tr("域名格式错误", "Invalid domain format").to_string(),
+                Some(msg),
+                cx,
+            );
+            self.notify_domains(crate::ui_state::DOMAIN_SETTINGS, cx);
+            cx.notify();
+            return;
+        }
         if policy.managed && !policy.network.allow_hosts.is_empty() {
             domains.retain(|domain| {
                 policy
@@ -2832,10 +2936,31 @@ impl PiDesktopApp {
                     .any(|rule| cnx_protocol::host_matches_rule(domain, rule))
             });
         }
+        let count = domains.len();
+        let preview = domains.join(", ");
         self.preferences.sandbox_allowed_domains = domains;
         self.settings_ui.settings_saved = true;
         self.settings_ui.settings_error.clear();
         self.persist_active_session();
+        let summary = if count == 0 {
+            self.tr(
+                "已清空沙箱出站域名白名单（允许全部出站联网）",
+                "Cleared sandbox domain allowlist (all outbound hosts allowed)",
+            )
+            .to_string()
+        } else if self.language == Language::Chinese {
+            format!("已保存并应用 {count} 条出站域名白名单：{preview}")
+        } else {
+            format!("Saved and applied {count} allowed domain(s): {preview}")
+        };
+        self.status_message = summary.clone();
+        self.push_toast(
+            crate::toast_stack::ToastKind::Success,
+            self.tr("白名单已应用", "Allowlist applied").to_string(),
+            Some(summary),
+            cx,
+        );
+        self.notify_domains(crate::ui_state::DOMAIN_SETTINGS, cx);
         cx.notify();
     }
 

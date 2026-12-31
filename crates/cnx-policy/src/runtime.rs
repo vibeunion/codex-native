@@ -346,16 +346,28 @@ pub fn assess_tool_approval_risk(
                 .get("background")
                 .and_then(|v| v.as_bool())
                 .unwrap_or(false);
+            let effective_bg = bg
+                || (matches!(action, "set_value" | "invoke_menu" | "run_steps")
+                    && call.arguments.get("background").and_then(|v| v.as_bool()) != Some(false));
             if matches!(
                 action,
-                "permissions" | "list_windows" | "ui_tree" | "screenshot" | "wait_for"
+                "permissions"
+                    | "list_windows"
+                    | "get_window_state"
+                    | "ui_tree"
+                    | "screenshot"
+                    | "zoom"
+                    | "ocr"
+                    | "wait_for"
+                    | "verify_state"
+                    | "virtual_cursor"
             ) {
                 ApprovalRiskAssessment {
                     level: ApprovalRiskLevel::Low,
                     summary_zh: "自动审查：只读桌面窗口/控件树观测，不发送键鼠动作".into(),
                     summary_en: "Auto-review: read-only window/UI tree observation".into(),
                 }
-            } else if bg {
+            } else if effective_bg {
                 ApprovalRiskAssessment {
                     level: ApprovalRiskLevel::Medium,
                     summary_zh: "自动审查：后台定向操控应用，不抢占物理鼠标与当前焦点".into(),
@@ -402,11 +414,45 @@ pub fn assess_tool_approval_risk(
                 }
             }
         }
-        _ => ApprovalRiskAssessment {
-            level: ApprovalRiskLevel::Medium,
-            summary_zh: "自动审查：外部工具或 MCP 扩展调用".into(),
-            summary_en: "Auto-review: external tool or MCP server invocation".into(),
-        },
+        _ => {
+            if let Some(remote) = cnx_protocol::cua_env::extract_cua_driver_remote_tool(&call.name)
+            {
+                if cnx_protocol::cua_env::is_cua_driver_read_only_remote_tool(
+                    remote,
+                    &call.arguments,
+                ) {
+                    return ApprovalRiskAssessment {
+                        level: ApprovalRiskLevel::Low,
+                        summary_zh: "自动审查：Cua Driver 只读窗口与控件树观测，不发送键鼠动作"
+                            .into(),
+                        summary_en: "Auto-review: Cua Driver read-only window/UI tree observation"
+                            .into(),
+                    };
+                }
+                if remote.eq_ignore_ascii_case("run_script") {
+                    return ApprovalRiskAssessment {
+                        level: ApprovalRiskLevel::High,
+                        summary_zh:
+                            "自动审查：Cua Driver 批量脚本动作执行，请确认目标窗口与脚本步骤".into(),
+                        summary_en:
+                            "Auto-review: Cua Driver multi-step script execution on host GUI".into(),
+                    };
+                }
+                return ApprovalRiskAssessment {
+                    level: ApprovalRiskLevel::Medium,
+                    summary_zh: "自动审查：Cua Driver 后台窗口操控，不抢占物理鼠标与前台焦点"
+                        .into(),
+                    summary_en:
+                        "Auto-review: Cua Driver background GUI actuation without cursor theft"
+                            .into(),
+                };
+            }
+            ApprovalRiskAssessment {
+                level: ApprovalRiskLevel::Medium,
+                summary_zh: "自动审查：外部工具或 MCP 扩展调用".into(),
+                summary_en: "Auto-review: external tool or MCP server invocation".into(),
+            }
+        }
     }
 }
 
@@ -637,6 +683,49 @@ pub fn desktop_approval_key(arguments: &serde_json::Value) -> String {
     }
 }
 
+fn rule_matches_antigravity_mcp_token(raw_token: &str, tool_name: &str) -> bool {
+    let trimmed = raw_token.trim();
+    let Some(rest_tok) = trimmed.strip_prefix("mcp(") else {
+        return false;
+    };
+    let Some(inner) = rest_tok.strip_suffix(')').map(str::trim) else {
+        return false;
+    };
+    if inner.is_empty() {
+        return false;
+    }
+    let Some(mcp_rest) = tool_name.strip_prefix("mcp__") else {
+        return false;
+    };
+    let Some((server_id, remote_tool)) = mcp_rest.split_once("__") else {
+        return false;
+    };
+    if remote_tool.is_empty() {
+        return false;
+    }
+    if inner == "*" {
+        return true;
+    }
+    let (srv_pat, tool_pat) = match inner.split_once('/') {
+        Some((s, t)) => (s.trim(), t.trim()),
+        None => (inner, "*"),
+    };
+    if srv_pat.is_empty() || tool_pat.is_empty() {
+        return false;
+    }
+    let srv_ok = srv_pat == "*" || srv_pat.eq_ignore_ascii_case(server_id);
+    let tool_ok = if tool_pat == "*" {
+        true
+    } else if let Some(prefix) = tool_pat.strip_suffix('*') {
+        remote_tool
+            .to_ascii_lowercase()
+            .starts_with(&prefix.to_ascii_lowercase())
+    } else {
+        tool_pat.eq_ignore_ascii_case(remote_tool)
+    };
+    srv_ok && tool_ok
+}
+
 pub fn match_approval_rule<'a>(
     rules: &'a [ApprovalRule],
     tool_name: &str,
@@ -658,7 +747,20 @@ pub fn match_approval_rule<'a>(
             return false;
         }
         let tool_pat = rule.tool.trim();
-        let tool_ok = tool_pat.is_empty() || tool_pat == "*" || tool_pat == tool_name;
+        if rule_matches_antigravity_mcp_token(tool_pat, tool_name)
+            && (rule.pattern.trim().is_empty() || rule_matches_target(&rule.pattern, &target))
+        {
+            return true;
+        }
+        if (tool_pat.is_empty() || tool_pat == "*" || tool_pat.eq_ignore_ascii_case("mcp"))
+            && rule_matches_antigravity_mcp_token(&rule.pattern, tool_name)
+        {
+            return true;
+        }
+        let tool_ok = tool_pat.is_empty()
+            || tool_pat == "*"
+            || tool_pat == tool_name
+            || (tool_pat.ends_with('*') && tool_name.starts_with(tool_pat.trim_end_matches('*')));
         if !tool_ok {
             return false;
         }
@@ -710,12 +812,14 @@ pub fn evaluate_tool_policy_with_rules(
 ) -> ToolPolicyVerdict {
     if sandbox_mode == cnx_sandbox::sandbox::SandboxMode::ReadOnly
         && (matches!(tool_name, "write_file" | "edit_file" | "apply_patch")
+            || (tool_name == "desktop" && is_desktop_write_action(arguments))
+            || is_cua_driver_write_call(tool_name, arguments)
             || is_office_write_action(tool_name, arguments)
             || is_kb_flywheel_write_action(tool_name, arguments))
     {
         return ToolPolicyVerdict::Deny {
             reason:
-                "只读沙箱模式禁止写入或修改文件。 / Read-only sandbox forbids write_file/edit_file."
+                "只读沙箱模式禁止写入或修改系统状态。 / Read-only sandbox forbids mutating file or GUI actions."
                     .into(),
         };
     }
@@ -765,8 +869,25 @@ pub fn is_desktop_write_action(arguments: &serde_json::Value) -> bool {
         .unwrap_or("");
     matches!(
         action,
-        "click" | "hover" | "scroll" | "drag" | "type_text" | "hotkey" | "focus_app" | "launch_app"
+        "click"
+            | "set_value"
+            | "invoke_menu"
+            | "hover"
+            | "scroll"
+            | "drag"
+            | "type_text"
+            | "hotkey"
+            | "focus_app"
+            | "launch_app"
+            | "batch"
+            | "run_steps"
     )
+}
+
+pub fn is_cua_driver_write_call(tool_name: &str, arguments: &serde_json::Value) -> bool {
+    cnx_protocol::cua_env::extract_cua_driver_remote_tool(tool_name).is_some_and(|remote| {
+        !cnx_protocol::cua_env::is_cua_driver_read_only_remote_tool(remote, arguments)
+    })
 }
 
 pub fn is_office_write_action(tool_name: &str, arguments: &serde_json::Value) -> bool {
@@ -802,12 +923,14 @@ pub fn evaluate_tool_policy_full(
 ) -> ToolPolicyVerdict {
     if sandbox_mode == cnx_sandbox::sandbox::SandboxMode::ReadOnly
         && (matches!(tool_name, "write_file" | "edit_file" | "apply_patch")
+            || (tool_name == "desktop" && is_desktop_write_action(arguments))
+            || is_cua_driver_write_call(tool_name, arguments)
             || is_office_write_action(tool_name, arguments)
             || is_kb_flywheel_write_action(tool_name, arguments))
     {
         return ToolPolicyVerdict::Deny {
             reason:
-                "只读沙箱模式禁止写入或修改文件。 / Read-only sandbox forbids write_file/edit_file."
+                "只读沙箱模式禁止写入或修改系统状态。 / Read-only sandbox forbids mutating file or GUI actions."
                     .into(),
         };
     }
@@ -837,6 +960,14 @@ fn is_read_only_offline_tool(tool_name: &str, arguments: &serde_json::Value) -> 
             Some("lookup" | "list")
         )
     {
+        return true;
+    }
+    if tool_name == "desktop" && !is_desktop_write_action(arguments) {
+        return true;
+    }
+    if cnx_protocol::cua_env::extract_cua_driver_remote_tool(tool_name).is_some_and(|remote| {
+        cnx_protocol::cua_env::is_cua_driver_read_only_remote_tool(remote, arguments)
+    }) {
         return true;
     }
     tool_name == "office"
@@ -909,6 +1040,34 @@ pub fn evaluate_tool_policy_with_options(
                         "执行桌面控制操作 ({target_label}) / Execute desktop control ({target_label})"
                     ),
                     approval_key: desktop_approval_key(arguments),
+                };
+            }
+        }
+        return ToolPolicyVerdict::Allow;
+    }
+    if let Some(remote) = cnx_protocol::cua_env::extract_cua_driver_remote_tool(tool_name) {
+        if !cnx_protocol::cua_env::is_cua_driver_read_only_remote_tool(remote, arguments) {
+            if !desktop_control_enabled {
+                return ToolPolicyVerdict::Deny {
+                    reason: "桌面控制写操作已关闭。请在「设置 → 常规 → 系统权限与自动化」中开启「允许桌面控制」。 / Desktop control writes are disabled. Enable 'Allow desktop control' in Settings → General.".into(),
+                };
+            }
+            if remote.eq_ignore_ascii_case("hotkey") {
+                let synthetic = serde_json::json!({
+                    "action": "hotkey",
+                    "keys": arguments.get("keys").cloned().unwrap_or(serde_json::Value::Null),
+                    "hotkey": arguments.get("hotkey").cloned().unwrap_or(serde_json::Value::Null),
+                });
+                if let Err(reason) = check_desktop_policy(profile, &synthetic) {
+                    return ToolPolicyVerdict::Deny { reason };
+                }
+            }
+            if profile == PolicyProfile::CodexStrict {
+                return ToolPolicyVerdict::RequireApproval {
+                    reason: format!(
+                        "执行 Cua Driver 桌面操控 `{tool_name}` / Execute Cua Driver action `{tool_name}`"
+                    ),
+                    approval_key: format!("tool:{tool_name}"),
                 };
             }
         }
@@ -2040,6 +2199,87 @@ mod tests {
         let local_post = json!({"command": format!("curl -X POST {local_ep} -d '{{}}'")});
         assert_eq!(
             evaluate_tool_policy(PolicyProfile::PiBalanced, "bash", &local_post),
+            ToolPolicyVerdict::Allow
+        );
+    }
+
+    #[test]
+    fn cua_driver_mcp_and_cua2_actions_enforce_master_switch_and_antigravity_rules() {
+        let cua_read = json!({"pid": 42, "include_screenshot": false});
+        let cua_click = json!({"pid": 42, "element_token": "s00000001:1"});
+
+        for profile in [
+            PolicyProfile::CodexStrict,
+            PolicyProfile::PiBalanced,
+            PolicyProfile::PiUnrestricted,
+        ] {
+            assert_eq!(
+                evaluate_tool_policy_with_options(
+                    profile,
+                    "mcp__cua-driver__get_window_state",
+                    &cua_read,
+                    false
+                ),
+                ToolPolicyVerdict::Allow
+            );
+            assert!(matches!(
+                evaluate_tool_policy_with_options(
+                    profile,
+                    "mcp__cua-driver__click",
+                    &cua_click,
+                    false
+                ),
+                ToolPolicyVerdict::Deny { .. }
+            ));
+            assert!(matches!(
+                evaluate_tool_policy_with_options(
+                    profile,
+                    "desktop",
+                    &json!({"action": "set_value", "value": "abc"}),
+                    false
+                ),
+                ToolPolicyVerdict::Deny { .. }
+            ));
+            assert_eq!(
+                evaluate_tool_policy_with_options(
+                    profile,
+                    "desktop",
+                    &json!({"action": "get_window_state", "pid": 42}),
+                    false
+                ),
+                ToolPolicyVerdict::Allow
+            );
+        }
+
+        assert!(matches!(
+            evaluate_tool_policy_full(
+                PolicyProfile::PiBalanced,
+                "mcp__cua-driver__set_value",
+                &json!({"pid": 42, "element_token": "s00000001:1", "value": "x"}),
+                true,
+                cnx_sandbox::sandbox::SandboxMode::ReadOnly,
+            ),
+            ToolPolicyVerdict::Deny { .. }
+        ));
+
+        let agy_rules = vec![ApprovalRule {
+            id: "agy-cua".into(),
+            tool: "*".into(),
+            pattern: "mcp(cua-driver/*)".into(),
+            action: ApprovalRuleAction::Allow,
+            scope: ApprovalRuleScope::Global,
+            enabled: true,
+            source: ApprovalRuleSource::Local,
+        }];
+        assert_eq!(
+            evaluate_tool_policy_with_rules(
+                PolicyProfile::CodexStrict,
+                "mcp__cua-driver__invoke_menu",
+                &json!({"pid": 42, "path": ["File", "Save"]}),
+                true,
+                cnx_sandbox::sandbox::SandboxMode::WorkspaceWrite,
+                &agy_rules,
+            ),
             ToolPolicyVerdict::Allow
         );
     }

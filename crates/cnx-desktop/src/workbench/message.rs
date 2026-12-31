@@ -33,9 +33,9 @@ impl PiDesktopApp {
         }
         let user = message.role == cnx_runtime::Role::User;
         let inner_gap = if message.content.trim().is_empty() {
-            px(8.)
+            px(6.)
         } else {
-            px(16.)
+            px(10.)
         };
         let mut view = div().w_full().min_w_0().v_flex().gap(inner_gap);
         if user {
@@ -143,7 +143,7 @@ impl PiDesktopApp {
             last_message_id == Some(message.id.as_str()),
             &message.role,
         );
-        let copy_text = message.content.clone();
+        let copy_text = message.content.trim().to_string();
         let message_id = message.id.clone();
         let time_label = message_time_label(message.timestamp, self.language == Language::Chinese);
         let show_actions = !streaming && !copy_text.is_empty();
@@ -286,41 +286,46 @@ impl PiDesktopApp {
             );
             // Interim prose of the running turn: label it so it is not mistaken
             // for the final answer while the agent keeps working.
+            let has_elements = !assistant_elements.is_empty();
             let interim_step = self.is_executing
                 && !streaming
-                && !copy_text.trim().is_empty()
+                && has_elements
+                && !copy_text.is_empty()
                 && render_index.interim_assistant_ids.contains(&message_id);
-            view.child(
-                div()
-                    .w_full()
-                    .min_w_0()
-                    .when(work_before_text, |text| text.mt(px(4.)))
-                    .children(assistant_elements)
-                    .when(interim_step, |column| {
-                        column.child(
-                            div()
-                                .mt(px(6.))
-                                .text_size(self.ui_text(11.5))
-                                .text_color(rgba(c.foreground_subtlest))
-                                .child(self.tr(
-                                    "阶段性回复 · 本轮仍在继续",
-                                    "Interim update · turn still running",
-                                )),
-                        )
-                    })
-                    .when(show_actions, |column| {
-                        column.child(self.message_actions(
-                            &message_id,
-                            copy_text.into(),
-                            message.pinned,
-                            has_table,
-                            time_label,
-                            c,
-                            window,
-                            cx,
-                        ))
-                    }),
-            )
+            view.when(has_elements, |v| {
+                v.child(
+                    div()
+                        .w_full()
+                        .min_w_0()
+                        .when(work_before_text, |text| text.mt(px(2.)))
+                        .children(assistant_elements)
+                        .when(interim_step, |column| {
+                            column.child(
+                                div()
+                                    .mt(px(2.))
+                                    .text_size(self.ui_text(11.))
+                                    .line_height(px(16.))
+                                    .text_color(rgba(c.foreground_subtlest))
+                                    .child(self.tr(
+                                        "阶段性回复 · 本轮仍在继续",
+                                        "Interim update · turn still running",
+                                    )),
+                            )
+                        })
+                        .when(show_actions, |column| {
+                            column.child(self.message_actions(
+                                &message_id,
+                                copy_text.into(),
+                                message.pinned,
+                                has_table,
+                                time_label,
+                                c,
+                                window,
+                                cx,
+                            ))
+                        }),
+                )
+            })
         });
         if show_actions {
             self.track_message_hover(message_id, rendered, cx)

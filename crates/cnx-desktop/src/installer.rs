@@ -719,6 +719,147 @@ pub fn uninstall() -> Result<()> {
     Ok(())
 }
 
+/// Cleans obsolete hidden artifact directories (`.dsh-acl-recovery`, `.ocr-pages`) from a workspace root.
+pub fn clean_legacy_workspace_hidden_dirs(workspace_dir: &Path) -> Vec<String> {
+    let mut cleaned = Vec::new();
+    let mut roots = vec![workspace_dir.to_path_buf()];
+    if let Some(parent) = workspace_dir.parent() {
+        roots.push(parent.to_path_buf());
+    }
+    for root in roots {
+        for legacy_name in [".dsh-acl-recovery", ".ocr-pages"] {
+            let candidate = root.join(legacy_name);
+            if candidate.is_dir() && std::fs::remove_dir_all(&candidate).is_ok() {
+                cleaned.push(candidate.display().to_string());
+            }
+        }
+    }
+    cleaned
+}
+
+/// Repairs Start Menu and Desktop shortcuts pointing directly to `current_exe()`, removes dead
+/// legacy `Anyong DSH.lnk` shortcuts, cleans orphaned Inno Setup `unins000.*` files in portable
+/// directories without a matching Uninstall registry key, and updates HKCU Uninstall registration.
+pub fn repair_shortcuts_for_current_exe(chinese: bool) -> Result<String> {
+    let current_exe = std::env::current_exe().context("Failed to locate current executable")?;
+    let exe_dir = current_exe
+        .parent()
+        .map(Path::to_path_buf)
+        .context("Failed to locate executable parent directory")?;
+    let info = InstallInfo::with_install_dir(exe_dir.clone())?;
+
+    #[cfg(windows)]
+    {
+        let mut search_dirs = Vec::new();
+        if let Some(ref sm) = info.start_menu_shortcut {
+            if let Some(p) = sm.parent() {
+                search_dirs.push(p.to_path_buf());
+            }
+        }
+        if let Some(ref dt) = info.desktop_shortcut {
+            if let Some(p) = dt.parent() {
+                search_dirs.push(p.to_path_buf());
+            }
+        }
+        let removed_dead =
+            windows::cleanup_dead_legacy_brand_shortcuts(&search_dirs, &info.app_name);
+
+        let desc = app_display_subtitle(&info.app_name);
+        if let Some(ref sm) = info.start_menu_shortcut {
+            windows::create_windows_shortcut(&current_exe, sm, &exe_dir, &desc)?;
+        }
+        if let Some(ref dt) = info.desktop_shortcut {
+            windows::create_windows_shortcut(&current_exe, dt, &exe_dir, &desc)?;
+        }
+
+        // Remove orphaned Inno Setup unins000.* remnants when no HKCU Inno Uninstall entry points here.
+        let registered = windows::read_registered_install_dir(&info.app_name);
+        let mut cleaned_orphan_unins = false;
+        let orphan_unins = exe_dir.join("unins000.exe");
+        if orphan_unins.is_file() && registered.as_deref() != Some(exe_dir.as_path()) {
+            for fname in ["unins000.exe", "unins000.dat", "unins000.msg"] {
+                let p = exe_dir.join(fname);
+                if p.is_file() {
+                    let _ = std::fs::remove_file(&p);
+                    cleaned_orphan_unins = true;
+                }
+            }
+        }
+
+        // Register/update HKCU Uninstall entry pointing to `"<current_exe>" --uninstall` so
+        // Windows Settings -> Apps always has a consistent entry matching the active installation.
+        let mut active_info = info.clone();
+        active_info.executable_path = current_exe.clone();
+        let _ = windows::register_windows_uninstall(&active_info);
+
+        let summary = if chinese {
+            let mut parts =
+                vec!["已修复开始菜单与桌面快捷方式，并同步系统应用卸载入口".to_string()];
+            if !removed_dead.is_empty() {
+                parts.push(format!("已清理 {} 个失效旧快捷方式", removed_dead.len()));
+            }
+            if cleaned_orphan_unins {
+                parts.push("已清理残留 unins000 安装器文件".to_string());
+            }
+            parts.join("；")
+        } else {
+            format!(
+                "Verified Start Menu & Desktop shortcuts (removed {} dead shortcut(s), orphan_unins_cleaned={cleaned_orphan_unins}).",
+                removed_dead.len()
+            )
+        };
+        return Ok(summary);
+    }
+
+    #[cfg(not(windows))]
+    {
+        let _ = info;
+        Ok(if chinese {
+            "当前平台快捷方式与入口正常。".to_string()
+        } else {
+            "Shortcuts verified for current platform.".to_string()
+        })
+    }
+}
+
+/// Runs a lightweight non-blocking background check on Windows startup to purge dead legacy
+/// `Anyong DSH.lnk` shortcuts and backfill a valid Start Menu `.lnk` for `current_exe()`.
+pub fn spawn_background_windows_shortcut_hygiene() {
+    #[cfg(windows)]
+    {
+        std::thread::spawn(|| {
+            let Ok(current_exe) = std::env::current_exe() else {
+                return;
+            };
+            let Some(exe_dir) = current_exe.parent().map(Path::to_path_buf) else {
+                return;
+            };
+            let Ok(info) = InstallInfo::with_install_dir(exe_dir.clone()) else {
+                return;
+            };
+            let mut dirs = Vec::new();
+            if let Some(ref sm) = info.start_menu_shortcut {
+                if let Some(p) = sm.parent() {
+                    dirs.push(p.to_path_buf());
+                }
+            }
+            if let Some(ref dt) = info.desktop_shortcut {
+                if let Some(p) = dt.parent() {
+                    dirs.push(p.to_path_buf());
+                }
+            }
+            let removed = windows::cleanup_dead_legacy_brand_shortcuts(&dirs, &info.app_name);
+            if let Some(ref sm) = info.start_menu_shortcut {
+                let needs_start_menu = !sm.is_file() || !removed.is_empty();
+                if needs_start_menu {
+                    let desc = app_display_subtitle(&info.app_name);
+                    let _ = windows::create_windows_shortcut(&current_exe, sm, &exe_dir, &desc);
+                }
+            }
+        });
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::{

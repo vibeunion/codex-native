@@ -41,6 +41,20 @@ impl PiDesktopApp {
         cx.notify();
     }
 
+    pub(super) fn memory_and_migration_settings(
+        &self,
+        c: &ThemeColors,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        div()
+            .v_flex()
+            .w_full()
+            .gap(px(16.))
+            .child(self.local_memory_card(c, cx))
+            .child(self.cross_tool_import_card(c, cx))
+            .into_any_element()
+    }
+
     pub(super) fn agent_capabilities_settings(
         &self,
         narrow: bool,

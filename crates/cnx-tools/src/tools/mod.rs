@@ -55,7 +55,7 @@ pub fn standard_tools_with_process_manager(
         process_manager,
     )));
     let lsp_mgr = Arc::new(crate::lsp::LspManager::new(ws.clone()));
-    let read_tracker = Arc::new(file_guard::FileReadTracker::new());
+    let read_tracker = Arc::new(file_guard::FileReadTracker::for_workspace(&ws));
     registry.register(Arc::new(
         fs::ReadFileTool::new(ws.clone()).with_read_tracker(Arc::clone(&read_tracker)),
     ));

@@ -67,18 +67,7 @@ pub(crate) fn standalone_workspace_dir() -> PathBuf {
 }
 
 pub(crate) fn normalize_workspace_path(path: PathBuf) -> PathBuf {
-    let Some(raw) = path.to_str() else {
-        return path;
-    };
-    if let Some(unc) = raw.strip_prefix(r"\\?\UNC\") {
-        return PathBuf::from(format!(r"\\{unc}"));
-    }
-    if let Some(drive) = raw.strip_prefix(r"\\?\") {
-        if drive.as_bytes().get(1) == Some(&b':') {
-            return PathBuf::from(drive);
-        }
-    }
-    path
+    desktop_state::normalize_workspace_identity_path(&path)
 }
 
 fn is_installed_app_or_system_launch_dir(dir: &Path) -> bool {
@@ -871,12 +860,10 @@ impl DesktopShell {
         let shell_subscriptions = vec![
             cx.on_app_quit(|this, cx| {
                 this.flush_all_workspaces_sync(cx);
-                crate::diagnostics::finalize_process_clean_shutdown();
                 async {}
             }),
             cx.on_release(|this, cx| {
                 this.flush_all_workspaces_sync(cx);
-                crate::diagnostics::finalize_process_clean_shutdown();
             }),
             cx.observe_window_bounds(window, |this, window, cx| {
                 this.on_shell_window_geometry_event(false, window, cx);
@@ -969,7 +956,13 @@ impl DesktopShell {
     }
 
     fn collect_workspace_threads(&self, root: &Path, cx: &App) -> (bool, Vec<ProjectThreadItem>) {
-        if let Some(entity) = self.workspaces.get(root) {
+        let matched_entity = self.workspaces.get(root).or_else(|| {
+            self.workspaces
+                .iter()
+                .find(|(k, _)| desktop_state::same_workspace_identity(k, root))
+                .map(|(_, v)| v)
+        });
+        if let Some(entity) = matched_entity {
             let app = entity.read(cx);
             let mut items: Vec<ProjectThreadItem> = app
                 .session_summaries
@@ -1070,7 +1063,14 @@ impl DesktopShell {
                     .then_with(|| b.updated_at.cmp(&a.updated_at))
             });
             (true, items)
-        } else if let Some((exists, _, cached_threads)) = self.project_tree_cache.get(root) {
+        } else if let Some((exists, _, cached_threads)) =
+            self.project_tree_cache.get(root).or_else(|| {
+                self.project_tree_cache
+                    .iter()
+                    .find(|(k, _)| desktop_state::same_workspace_identity(k, root))
+                    .map(|(_, v)| v)
+            })
+        {
             (*exists, cached_threads.clone())
         } else {
             (true, Vec::new())
@@ -1093,19 +1093,25 @@ impl DesktopShell {
     fn build_project_tree_groups(&self, cx: &App) -> Vec<ProjectTreeGroup> {
         let active_dir = self.current.read(cx).workspace_dir.clone();
         let mut groups = Vec::with_capacity(self.roots.len());
+        let mut seen_keys = std::collections::HashSet::with_capacity(self.roots.len());
         for root in &self.roots {
             if is_standalone_workspace(root) {
                 continue;
             }
+            let clean_root = normalize_workspace_path(root.clone());
+            let id_key = desktop_state::workspace_identity_key(&clean_root);
+            if !seen_keys.insert(id_key) {
+                continue;
+            }
             let name = self
                 .registry
-                .display_name(root)
+                .display_name(&clean_root)
                 .map(str::to_string)
-                .unwrap_or_else(|| project_name(root));
-            let is_active = *root == active_dir;
-            let (exists_on_disk, threads) = self.collect_workspace_threads(root, cx);
+                .unwrap_or_else(|| project_name(&clean_root));
+            let is_active = desktop_state::same_workspace_identity(&clean_root, &active_dir);
+            let (exists_on_disk, threads) = self.collect_workspace_threads(&clean_root, cx);
             groups.push(ProjectTreeGroup {
-                root: root.clone(),
+                root: clean_root,
                 name,
                 is_active,
                 exists_on_disk,

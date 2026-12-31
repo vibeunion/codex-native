@@ -231,7 +231,7 @@ pub const ZH_CN: I18nText = I18nText {
     welcome_msg: "你好！我是 {agent}，基于 Rust 原生构建的高性能自主编程智能体。\n\n· ⚡ 120 FPS GPU 硬件加速渲染，极速流式响应\n· 🛠️ 纯 Rust 自主内核，内置系统级代码重构与工具调用链\n· 🚀 极致轻量：MB 级内存开销，毫秒级冷启动\n\n今天有什么需要我协助分析、构建或重构的代码任务？",
 
     context_tokens: "上下文",
-    input_placeholder: "向 {brand} 提问，使用 @ 添加上下文，使用 / 选择命令或能力",
+    input_placeholder: "向 {brand} 提问（@ 上下文 · / 命令或能力）",
     send_btn: "发送",
 
     settings_title: "系统偏好与配置",

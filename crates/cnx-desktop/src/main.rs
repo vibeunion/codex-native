@@ -307,6 +307,7 @@ fn main() {
     }
     installer::windows_tools::prepend_bundled_coreutils_to_process_path();
     diagnostics::init_logging();
+    installer::spawn_background_windows_shortcut_hygiene();
     diagnostics::install_panic_hook();
     diagnostics::install_native_crash_handler();
     let cli_payload = single_instance::parse_cli_launch_args(std::env::args().skip(1));

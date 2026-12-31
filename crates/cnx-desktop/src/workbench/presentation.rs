@@ -422,6 +422,88 @@ pub(super) fn assistant_stream_motion() -> gpui_kit::base::TextViewMotion {
         )
 }
 
+pub(crate) fn escape_single_tilde_markdown(raw: &str) -> String {
+    if !raw.contains('~') {
+        return raw.to_string();
+    }
+    let mut out = String::with_capacity(raw.len() + 16);
+    let mut in_fence = false;
+    let mut fence_marker = '\0';
+    let mut fence_len = 0usize;
+    for (line_idx, line) in raw.split('\n').enumerate() {
+        if line_idx > 0 {
+            out.push('\n');
+        }
+        let trimmed = line.trim_start();
+        let first_ch = trimmed.chars().next().unwrap_or('\0');
+        if matches!(first_ch, '`' | '~') {
+            let run = trimmed.chars().take_while(|&c| c == first_ch).count();
+            if run >= 3 {
+                if !in_fence {
+                    in_fence = true;
+                    fence_marker = first_ch;
+                    fence_len = run;
+                    out.push_str(line);
+                    continue;
+                } else if first_ch == fence_marker
+                    && run >= fence_len
+                    && trimmed[run..].trim().is_empty()
+                {
+                    in_fence = false;
+                    out.push_str(line);
+                    continue;
+                }
+            }
+        }
+        if in_fence {
+            out.push_str(line);
+            continue;
+        }
+        let chars: Vec<char> = line.chars().collect();
+        let mut i = 0usize;
+        let mut inline_tick_len = 0usize;
+        while i < chars.len() {
+            let ch = chars[i];
+            if ch == '`' {
+                let mut tick_run = 1usize;
+                while i + tick_run < chars.len() && chars[i + tick_run] == '`' {
+                    tick_run += 1;
+                }
+                for _ in 0..tick_run {
+                    out.push('`');
+                }
+                if inline_tick_len == 0 {
+                    inline_tick_len = tick_run;
+                } else if inline_tick_len == tick_run {
+                    inline_tick_len = 0;
+                }
+                i += tick_run;
+                continue;
+            }
+            if inline_tick_len == 0 && ch == '~' {
+                let mut tilde_run = 1usize;
+                while i + tilde_run < chars.len() && chars[i + tilde_run] == '~' {
+                    tilde_run += 1;
+                }
+                let prev_escaped = i > 0 && chars[i - 1] == '\\';
+                if tilde_run == 1 && !prev_escaped {
+                    out.push('\\');
+                    out.push('~');
+                } else {
+                    for _ in 0..tilde_run {
+                        out.push('~');
+                    }
+                }
+                i += tilde_run;
+                continue;
+            }
+            out.push(ch);
+            i += 1;
+        }
+    }
+    out
+}
+
 pub(super) fn assistant_markdown(
     font_size: f32,
     id: impl Into<gpui::ElementId>,
@@ -430,7 +512,13 @@ pub(super) fn assistant_markdown(
     fade: bool,
     cx: &gpui::App,
 ) -> gpui_kit::base::TextView {
-    let mut view = gpui_kit::base::TextView::markdown(id, markdown)
+    let md_shared: SharedString = markdown.into();
+    let safe_md: SharedString = if md_shared.contains('~') {
+        escape_single_tilde_markdown(md_shared.as_ref()).into()
+    } else {
+        md_shared
+    };
+    let mut view = gpui_kit::base::TextView::markdown(id, safe_md)
         .selectable(true)
         .text_size(px(font_size))
         .line_height(px(font_size * 1.75))
@@ -2015,6 +2103,45 @@ pub(super) fn sync_component_theme(
         theme.colors = palette;
         theme.font_size = font_size;
     });
+}
+
+pub(super) fn compute_auto_recovered_tool_ids(
+    messages: &[&Message],
+) -> std::collections::HashSet<String> {
+    let mut recovered = std::collections::HashSet::new();
+    let mut i = 0usize;
+    while i < messages.len() {
+        let turn_end = messages[i + 1..]
+            .iter()
+            .position(|m| m.role == cnx_runtime::Role::User)
+            .map(|rel| i + 1 + rel)
+            .unwrap_or(messages.len());
+        for idx in i..turn_end {
+            if let Some(ref tr) = messages[idx].tool_result {
+                let is_err = tr.is_error
+                    || super::transcript_ux::looks_like_unflagged_tool_error(&tr.output);
+                if is_err {
+                    let succeeded_later = messages[idx + 1..turn_end].iter().any(|later| {
+                        if let Some(ref ltr) = later.tool_result {
+                            !ltr.is_error
+                                && !super::transcript_ux::looks_like_unflagged_tool_error(
+                                    &ltr.output,
+                                )
+                        } else {
+                            later.role == cnx_runtime::Role::Assistant
+                                && !later.content.trim().is_empty()
+                                && later.tool_calls.as_ref().is_none_or(Vec::is_empty)
+                        }
+                    });
+                    if succeeded_later {
+                        recovered.insert(tr.tool_call_id.clone());
+                    }
+                }
+            }
+        }
+        i = turn_end;
+    }
+    recovered
 }
 
 #[cfg(test)]

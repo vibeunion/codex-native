@@ -158,7 +158,10 @@ impl PiDesktopApp {
             .when(!self.git_tools.staged_secret_findings.is_empty(), |col| {
                 col.child(
                     div()
+                        .id("review-staged-secret-findings-scroll")
                         .p(px(6.))
+                        .max_h(px(88.))
+                        .overflow_y_scroll()
                         .rounded(px(6.))
                         .border_1()
                         .border_color(rgba(colors.destructive_border))
@@ -196,7 +199,7 @@ impl PiDesktopApp {
                                             Button::new(format!("secret-unstage-{sidx}"))
                                                 .danger()
                                                 .xsmall()
-                                                .child("Unstage")
+                                                .child(self.tr("取消暂存", "Unstage"))
                                                 .on_click(cx.listener(move |this, _, _, cx| {
                                                     this.unstage_review_file(fpath.clone(), cx);
                                                 })),

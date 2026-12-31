@@ -21,9 +21,10 @@ pub use catalog::{
     parse_github_mcp_search_json, McpCatalogEntry,
 };
 pub use discovery::{
-    discover_all_mcp_servers, discover_codex_mcp_servers, is_private_codex_host_mcp,
-    parse_codex_mcp_toml, parse_codex_mcp_toml_with_report, parse_mcp_json,
-    suggest_known_mcp_field, McpDiscoveryResult, KNOWN_MCP_SERVER_FIELDS,
+    apply_antigravity_settings_permissions, discover_all_mcp_servers,
+    discover_antigravity_mcp_servers, discover_codex_mcp_servers, is_private_codex_host_mcp,
+    parse_antigravity_mcp_permission_token, parse_codex_mcp_toml, parse_codex_mcp_toml_with_report,
+    parse_mcp_json, suggest_known_mcp_field, McpDiscoveryResult, KNOWN_MCP_SERVER_FIELDS,
 };
 pub use manager::McpManager;
 pub use oauth::McpOAuthConfig;
@@ -32,12 +33,12 @@ pub use policy::{
     redact_mcp_result_if_enabled, reset_schema_pins_for_tests,
 };
 pub use protocol::{
-    builtin_presets, parse_jsonrpc_http_or_sse_body, McpChangeNotification, McpClientCallbacks,
-    McpConfigDiagnostic, McpElicitationRequest, McpElicitationResponse, McpListChangedKind,
-    McpPromptArgument, McpPromptDescriptor, McpPromptMessage, McpResourceContent,
-    McpResourceDescriptor, McpSamplingMessage, McpSamplingRequest, McpSamplingResponse,
-    McpServerConfig, McpServerStatus, McpToolApprovalMode, McpToolDescriptor, McpTransport,
-    SUPPORTED_MCP_PROTOCOL_VERSIONS,
+    builtin_presets, cua_driver_default_preset, parse_jsonrpc_http_or_sse_body,
+    McpChangeNotification, McpClientCallbacks, McpConfigDiagnostic, McpElicitationRequest,
+    McpElicitationResponse, McpListChangedKind, McpPromptArgument, McpPromptDescriptor,
+    McpPromptMessage, McpResourceContent, McpResourceDescriptor, McpSamplingMessage,
+    McpSamplingRequest, McpSamplingResponse, McpServerConfig, McpServerStatus, McpToolApprovalMode,
+    McpToolDescriptor, McpTransport, SUPPORTED_MCP_PROTOCOL_VERSIONS,
 };
 pub use slash::{parse_mcp_slash_invocation, McpSlashInvocation};
 pub use tools::{

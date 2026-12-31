@@ -1315,11 +1315,58 @@ fn default_fallback_shell() -> String {
     }
 }
 
+pub fn normalize_shell_identity_key(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let resolved = std::fs::canonicalize(trimmed)
+        .ok()
+        .map(|p| p.to_string_lossy().into_owned())
+        .unwrap_or_else(|| trimmed.to_string());
+    let mut s = if let Some(unc) = resolved.strip_prefix(r"\\?\UNC\") {
+        format!(r"\\{unc}")
+    } else if let Some(rest) = resolved.strip_prefix(r"\\?\") {
+        rest.to_string()
+    } else {
+        resolved
+    };
+    let is_win = (s.as_bytes().get(1) == Some(&b':')
+        && s.as_bytes().first().is_some_and(u8::is_ascii_alphabetic))
+        || s.starts_with(r"\\")
+        || cfg!(windows);
+    if is_win {
+        s = s.replace('/', "\\").to_ascii_lowercase();
+    } else if cfg!(target_os = "macos") {
+        s = s.to_lowercase();
+    }
+    s
+}
+
+fn clean_display_shell_path(raw: &str) -> String {
+    let resolved = std::fs::canonicalize(raw)
+        .ok()
+        .map(|p| p.to_string_lossy().into_owned())
+        .unwrap_or_else(|| raw.trim().to_string());
+    if let Some(unc) = resolved.strip_prefix(r"\\?\UNC\") {
+        format!(r"\\{unc}")
+    } else if let Some(rest) = resolved.strip_prefix(r"\\?\") {
+        rest.to_string()
+    } else {
+        resolved
+    }
+}
+
 pub fn detect_available_shells() -> Vec<String> {
     let mut out = Vec::new();
+    let mut seen_keys = std::collections::HashSet::new();
     let mut push_unique = |path: String| {
-        if !path.trim().is_empty() && Path::new(&path).exists() && !out.contains(&path) {
-            out.push(path);
+        if path.trim().is_empty() || !Path::new(&path).exists() {
+            return;
+        }
+        let key = normalize_shell_identity_key(&path);
+        if !key.is_empty() && seen_keys.insert(key) {
+            out.push(clean_display_shell_path(&path));
         }
     };
     #[cfg(windows)]

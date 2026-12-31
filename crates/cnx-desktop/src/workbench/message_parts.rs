@@ -624,8 +624,10 @@ impl PiDesktopApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let effective_error =
-            tool.is_error || transcript_ux::looks_like_unflagged_tool_error(&tool.output);
+        let is_cleared_history_output =
+            tool.output.trim() == cnx_runtime::compact::CLEARED_TOOL_RESULT_MARKER;
+        let effective_error = !is_cleared_history_output
+            && (tool.is_error || transcript_ux::looks_like_unflagged_tool_error(&tool.output));
         if self.aux_ui.tool_errors_only_filter && !effective_error {
             return div().into_any_element();
         }
@@ -635,24 +637,28 @@ impl PiDesktopApp {
         let command_text = argument_text(arguments, "command")
             .filter(|_| matches!(tool.name.as_str(), "bash" | "execute" | "shell"))
             .map(str::to_owned);
+        let auto_recovered =
+            effective_error && render_index.auto_recovered_tool_ids.contains(id.as_str());
         let mut copy = tool_summary_copy(
             &tool.name,
             arguments,
-            if effective_error {
+            if effective_error && !auto_recovered {
                 ToolSummaryPhase::Failed
             } else {
                 ToolSummaryPhase::Done
             },
         );
         // An open terminal row or structured error card moves the command into the panel.
-        if terminal_summary_hides_detail(
-            &tool.name,
-            expanded || effective_error,
-            command_text.is_some(),
-        ) {
+        if terminal_summary_hides_detail(&tool.name, expanded, command_text.is_some()) {
             copy.detail.clear();
         }
-        let (mut summary, label) = self.present_summary(copy, Some(expanded), KindEmphasis::Quiet);
+        let (mut summary, mut label) =
+            self.present_summary(copy, Some(expanded), KindEmphasis::Quiet);
+        if auto_recovered {
+            let rec_tag = self.tr("已自动恢复", "Auto-recovered");
+            summary.status = rec_tag.to_string().into();
+            label = format!("{label} · {rec_tag}");
+        }
         summary.id_key = id.clone().into();
         summary.is_dark = Theme::global(cx).is_dark();
         let ws_dir = self.active_workspace_dir();
@@ -948,7 +954,7 @@ impl PiDesktopApp {
             .when(!ask_question_rows.is_empty(), |view| {
                 view.child(self.render_ask_question_tool_card(&id, &ask_question_rows, c))
             })
-            .when(effective_error && ask_question_rows.is_empty(), |view| {
+            .when(expanded && effective_error && ask_question_rows.is_empty(), |view| {
                 view.child(self.render_structured_tool_error_card(
                     &message.id,
                     &id,
@@ -1028,7 +1034,42 @@ impl PiDesktopApp {
                                 cx,
                             ))
                         })
-                        .child(if empty_output {
+                        .child(if is_cleared_history_output {
+                            let time_str = message_time_label(
+                                message.timestamp,
+                                self.language == Language::Chinese,
+                            )
+                            .unwrap_or_default();
+                            let cleared_note = if self.language == Language::Chinese {
+                                if time_str.is_empty() {
+                                    format!(
+                                        "历史工具输出已自动归档清理以节省上下文空间（工具：{} · 状态：已完成）",
+                                        tool.name
+                                    )
+                                } else {
+                                    format!(
+                                        "历史工具输出已自动归档清理以节省上下文空间（工具：{} · 时间：{} · 状态：已完成）",
+                                        tool.name, time_str
+                                    )
+                                }
+                            } else if time_str.is_empty() {
+                                format!(
+                                    "Historical tool output was archived to save context space (tool: {} · status: completed)",
+                                    tool.name
+                                )
+                            } else {
+                                format!(
+                                    "Historical tool output was archived to save context space (tool: {} · time: {} · status: completed)",
+                                    tool.name, time_str
+                                )
+                            };
+                            div()
+                                .text_size(self.ui_text(12.))
+                                .line_height(px(18.))
+                                .text_color(rgba(c.foreground_subtle))
+                                .child(cleared_note)
+                                .into_any_element()
+                        } else if empty_output {
                             div()
                                 .font_family(cx.theme().mono_font_family.clone())
                                 .text_size(output_font_size)
@@ -1197,9 +1238,6 @@ impl PiDesktopApp {
             }
         } else if let Some(ref digest) = collapsed_digest {
             label_parts.push(digest.summary.clone());
-            if digest.is_english_source && !digest.raw_excerpt.is_empty() {
-                label_parts.push(format!("({})", digest.raw_excerpt));
-            }
         }
         let reasoning_label = label_parts.join(" · ");
         let reasoning_group: SharedString = format!("reasoning-hover-{id}").into();
@@ -1248,7 +1286,19 @@ impl PiDesktopApp {
             ),
             None => self.tr("+ 批注", "+ Note").to_string(),
         };
-        let r_ann_excerpt = copy_reasoning_text.clone();
+        let (r_ann_excerpt, r_ann_raw_en) = if self.language == Language::Chinese {
+            if let Some(ref digest) = collapsed_digest {
+                if digest.is_english_source && !digest.summary.trim().is_empty() {
+                    (digest.summary.clone(), Some(copy_reasoning_text.clone()))
+                } else {
+                    (copy_reasoning_text.clone(), None)
+                }
+            } else {
+                (copy_reasoning_text.clone(), None)
+            }
+        } else {
+            (copy_reasoning_text.clone(), None)
+        };
         let r_ann_title = self.tr("思考过程", "Reasoning").to_string();
         let r_ann_msg_id = message.id.clone();
         view = view
@@ -1423,16 +1473,17 @@ impl PiDesktopApp {
                             .xsmall()
                             .selected(r_ann_num.is_some())
                             .tooltip(self.tr(
-                                "对此段推理思考过程添加 ①②③ 编号批注",
-                                "Add numbered ①②③ annotation on this reasoning step",
+                                "添加定向批注：对此段推理过程填写意见，将按 ①②③ 编号排入输入框随下一条消息精准发给助手",
+                                "Add targeted annotation: attach numbered feedback on this reasoning step to your next prompt",
                             ))
                             .child(div().text_size(px(10.5)).child(r_ann_lbl))
                             .on_click(cx.listener(move |this, _, window, cx| {
-                                this.open_inline_annotation_editor(
+                                this.open_inline_annotation_editor_with_raw(
                                     crate::inline_annotations::AnnotationTargetKind::ReasoningStep,
                                     r_ann_key.clone(),
                                     r_ann_title.clone(),
                                     r_ann_excerpt.clone(),
+                                    r_ann_raw_en.clone(),
                                     window,
                                     cx,
                                 );

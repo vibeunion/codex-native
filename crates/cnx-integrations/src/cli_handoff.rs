@@ -96,6 +96,8 @@ pub struct CliArgs {
     pub api_key: Option<String>,
     pub sandbox: String,
     pub trust: bool,
+    pub json: bool,
+    pub zh: bool,
 }
 
 pub fn parse_cli_args<I: IntoIterator<Item = String>>(args: I) -> Result<CliArgs> {
@@ -108,6 +110,8 @@ pub fn parse_cli_args<I: IntoIterator<Item = String>>(args: I) -> Result<CliArgs
     let mut review_base = "HEAD".to_string();
     let mut clean_cache = false;
     let mut trust = false;
+    let mut json = false;
+    let mut zh = false;
     let mut positionals: Vec<String> = Vec::new();
 
     let mut i = 0;
@@ -145,8 +149,14 @@ pub fn parse_cli_args<I: IntoIterator<Item = String>>(args: I) -> Result<CliArgs
             "--trust" => {
                 trust = true;
             }
+            "--json" => {
+                json = true;
+            }
+            "--zh" => {
+                zh = true;
+            }
             "--help" | "-h" => {
-                bail!("Usage: cnx-cli [resume [id] | fork <id> | list | review [--base <ref>] | apply <session_id> | mcp [list|test] | lsp [path] | completion <zsh|bash|fish> | doctor [--clean]] [--cd <dir>] [--model <id>] [--sandbox <read_only|workspace_write|danger_full_access>] [--trust]");
+                bail!("Usage: cnx-cli [resume [id] | fork <id> | list | review [--base <ref>] | apply <session_id> | mcp [list|test] | lsp [path] | completion <zsh|bash|fish> | doctor [--clean] [--zh] [--json]] [--cd <dir>] [--model <id>] [--sandbox <read_only|workspace_write|danger_full_access>] [--trust]");
             }
             other if other.starts_with('-') => {
                 bail!("Unknown flag: {other}");
@@ -209,6 +219,8 @@ pub fn parse_cli_args<I: IntoIterator<Item = String>>(args: I) -> Result<CliArgs
         api_key,
         sandbox,
         trust,
+        json,
+        zh,
     })
 }
 
@@ -297,7 +309,7 @@ compdef _cnx_cli cnx-cli
         .to_string()),
         "bash" => Ok(r#"_cnx_cli_completions() {
   local cur="${COMP_WORDS[COMP_CWORD]}"
-  COMPREPLY=( $(compgen -W "list resume fork review apply mcp lsp completion doctor --clean --cd --model --sandbox --base" -- "$cur") )
+  COMPREPLY=( $(compgen -W "list resume fork review apply mcp lsp completion doctor --clean --zh --json --trust --cd --model --sandbox --base" -- "$cur") )
 }
 complete -F _cnx_cli_completions cnx-cli
 "#
@@ -307,6 +319,9 @@ complete -c cnx-cli -l cd -d 'Workspace directory'
 complete -c cnx-cli -l model -d 'Model slug'
 complete -c cnx-cli -l sandbox -a 'read_only workspace_write danger_full_access'
 complete -c cnx-cli -l base -d 'Base git ref for review'
+complete -c cnx-cli -l clean -d 'Clean managed cache older than 7 days'
+complete -c cnx-cli -l zh -d 'Render Chinese diagnostics output'
+complete -c cnx-cli -l json -d 'Emit machine-readable JSON report'
 "#
         .to_string()),
         other => bail!("Unsupported shell '{other}' (expected zsh, bash, or fish)"),
@@ -357,12 +372,14 @@ mod tests {
         assert_eq!(parsed.sandbox, "read_only");
 
         let parsed_doc = parse_cli_args(
-            ["doctor", "--clean", "--trust"]
+            ["doctor", "--clean", "--trust", "--zh", "--json"]
                 .into_iter()
                 .map(str::to_string),
         )
         .unwrap();
         assert_eq!(parsed_doc.command, CliCommand::Doctor { clean: true });
         assert!(parsed_doc.trust);
+        assert!(parsed_doc.zh);
+        assert!(parsed_doc.json);
     }
 }

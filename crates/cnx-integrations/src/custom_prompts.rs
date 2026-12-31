@@ -1,3 +1,11 @@
+#[path = "custom_prompts/cua_templates.rs"]
+pub mod cua_templates;
+
+pub use cua_templates::{
+    builtin_cua_prompt_templates, format_cua_templates_catalog_markdown,
+    install_builtin_cua_prompts, resolve_cua_subcommand_slug, CUA_COMPUTER_USE_SKILL_ID,
+};
+
 use anyhow::Result;
 use cnx_tools::workspace_context::ProfileSource;
 use serde::{Deserialize, Serialize};
@@ -30,6 +38,14 @@ impl CustomPromptTemplate {
         } else {
             &self.description_en
         }
+    }
+
+    pub fn is_builtin(&self) -> bool {
+        self.path.as_os_str().is_empty()
+    }
+
+    pub fn requires_cua_skill(&self) -> bool {
+        self.name.starts_with("cua-") || self.body.contains("get_window_state")
     }
 }
 
@@ -185,15 +201,23 @@ pub fn discover_custom_prompts(
     by_name.into_values().collect()
 }
 
-pub fn expand_prompt_template(body: &str, arguments: &str) -> String {
-    let args = arguments.trim();
-    if body.contains("$ARGUMENTS") {
-        body.replace("$ARGUMENTS", args)
-    } else if args.is_empty() {
-        body.to_string()
-    } else {
-        format!("{}\n\n{args}", body.trim_end())
+/// Discovers built-in Cua 2.0 cross-app slash templates overlaid by user and project `.codex/prompts/*.md`.
+pub fn discover_custom_prompts_with_builtins(
+    workspace_dir: &Path,
+    home_dir: Option<&Path>,
+) -> Vec<CustomPromptTemplate> {
+    let mut by_name: BTreeMap<String, CustomPromptTemplate> = builtin_cua_prompt_templates()
+        .into_iter()
+        .map(|t| (t.name.clone(), t))
+        .collect();
+    for disk_tmpl in discover_custom_prompts(workspace_dir, home_dir) {
+        by_name.insert(disk_tmpl.name.clone(), disk_tmpl);
     }
+    by_name.into_values().collect()
+}
+
+pub fn expand_prompt_template(body: &str, arguments: &str) -> String {
+    cua_templates::expand_structured_or_plain_template(body, arguments)
 }
 
 pub fn save_custom_prompt(
@@ -471,5 +495,60 @@ mod tests {
         vars.insert("a".into(), "{{b}}".into());
         vars.insert("b".into(), "SECRET".into());
         assert_eq!(render_prompt_template("val={{a}}", &vars), "val={{b}}");
+    }
+
+    #[test]
+    fn builtin_cua_templates_cover_pipeline_expand_kv_and_allow_project_override() {
+        let builtins = builtin_cua_prompt_templates();
+        assert_eq!(builtins.len(), 4);
+        for tmpl in &builtins {
+            assert!(tmpl.is_builtin());
+            assert!(tmpl.requires_cua_skill());
+            for step in [
+                "get_window_state",
+                "set_value",
+                "invoke_menu",
+                "verify_state",
+            ] {
+                assert!(
+                    tmpl.body.contains(step),
+                    "Template {} missing step {step}",
+                    tmpl.name
+                );
+            }
+        }
+
+        let bridge = builtins.iter().find(|t| t.name == "cua-bridge").unwrap();
+        let expanded = expand_prompt_template(
+            &bridge.body,
+            r#"source_app="Notes" target_app="Slack" menu_path="File > Save Draft" expected_state="Draft saved" Sync release checklist"#,
+        );
+        assert!(expanded.contains("Source Application: Notes"));
+        assert!(expanded.contains("Target Application: Slack"));
+        assert!(expanded.contains("Target Commit Menu Path: File > Save Draft"));
+        assert!(expanded.contains("Expected Terminal State: Draft saved"));
+        assert!(expanded.contains("Task Instructions: Sync release checklist"));
+
+        let ws = tempfile::tempdir().unwrap();
+        let home = tempfile::tempdir().unwrap();
+        let merged = discover_custom_prompts_with_builtins(ws.path(), Some(home.path()));
+        assert_eq!(merged.len(), 4);
+
+        let written = install_builtin_cua_prompts(ws.path()).unwrap();
+        assert_eq!(written.len(), 4);
+        let written_again = install_builtin_cua_prompts(ws.path()).unwrap();
+        assert!(written_again.is_empty());
+
+        save_custom_prompt(
+            ws.path(),
+            "cua-bridge",
+            "Custom project bridge",
+            "Custom bridge get_window_state -> set_value -> invoke_menu -> verify_state: $ARGUMENTS",
+        )
+        .unwrap();
+        let overridden = discover_custom_prompts_with_builtins(ws.path(), Some(home.path()));
+        let custom_bridge = overridden.iter().find(|t| t.name == "cua-bridge").unwrap();
+        assert!(!custom_bridge.is_builtin());
+        assert_eq!(custom_bridge.description, "Custom project bridge");
     }
 }

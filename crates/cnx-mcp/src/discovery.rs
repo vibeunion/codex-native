@@ -667,8 +667,17 @@ pub fn parse_mcp_json_for_os(
         source_tag.replace(':', "-")
     } else if source_tag == "workspace_mcp_json" {
         "ws".to_string()
+    } else if source_tag == "antigravity_mcp_json" {
+        "antigravity".to_string()
     } else {
         "codex".to_string()
+    };
+    let resolve_server_id = |name: &str| -> String {
+        if source_tag == "antigravity_mcp_json" && name.eq_ignore_ascii_case("cua-driver") {
+            "cua-driver".to_string()
+        } else {
+            format!("{id_prefix}-{name}")
+        }
     };
 
     let mut result = McpDiscoveryResult::default();
@@ -684,7 +693,7 @@ pub fn parse_mcp_json_for_os(
                 .invalid_servers
                 .push((name.clone(), vec![diag.clone()]));
             result.servers.push(McpServerConfig {
-                id: format!("{id_prefix}-{name}"),
+                id: resolve_server_id(name),
                 name: name.clone(),
                 enabled: false,
                 source: Some(source_tag.to_string()),
@@ -1075,7 +1084,7 @@ pub fn parse_mcp_json_for_os(
         let env_vars = json_string_array_strict(cfg, "env_vars", &mut issues);
 
         let mut server = McpServerConfig {
-            id: format!("{id_prefix}-{name}"),
+            id: resolve_server_id(name),
             name: name.clone(),
             command,
             args,
@@ -1180,4 +1189,70 @@ pub fn discover_all_mcp_servers_with_trust(
         skipped_private,
         invalid_servers,
     }
+}
+
+pub fn parse_antigravity_mcp_permission_token(raw: &str) -> Option<(&str, &str)> {
+    let inner = raw.trim().strip_prefix("mcp(")?.strip_suffix(')')?.trim();
+    let (srv, tool) = inner.split_once('/')?;
+    let srv = srv.trim();
+    let tool = tool.trim();
+    (!srv.is_empty() && !tool.is_empty()).then_some((srv, tool))
+}
+
+pub fn apply_antigravity_settings_permissions(
+    servers: &mut [McpServerConfig],
+    raw_settings_json: &str,
+) {
+    let Ok(doc) = serde_json::from_str::<Value>(raw_settings_json) else {
+        return;
+    };
+    let Some(perms) = doc.get("permissions").and_then(Value::as_object) else {
+        return;
+    };
+    let apply_list = |servers: &mut [McpServerConfig], key: &str, mode: McpToolApprovalMode| {
+        let Some(arr) = perms.get(key).and_then(Value::as_array) else {
+            return;
+        };
+        for item in arr.iter().filter_map(Value::as_str) {
+            let Some((srv_pat, tool_pat)) = parse_antigravity_mcp_permission_token(item) else {
+                continue;
+            };
+            for srv in servers.iter_mut() {
+                if srv_pat != "*"
+                    && !srv.name.eq_ignore_ascii_case(srv_pat)
+                    && !srv.id.eq_ignore_ascii_case(srv_pat)
+                {
+                    continue;
+                }
+                if tool_pat == "*" {
+                    srv.default_tools_approval_mode = Some(mode);
+                } else {
+                    srv.tool_approval_modes.insert(tool_pat.to_string(), mode);
+                }
+            }
+        }
+    };
+    apply_list(servers, "allow", McpToolApprovalMode::Approve);
+    apply_list(servers, "deny", McpToolApprovalMode::Deny);
+}
+
+pub fn discover_antigravity_mcp_servers(gemini_home: &Path) -> McpDiscoveryResult {
+    let cfg_path = gemini_home.join("config").join("mcp_config.json");
+    let Some(raw) = read_mcp_config_bounded(&cfg_path) else {
+        return McpDiscoveryResult::default();
+    };
+    let mut report = parse_mcp_json(&raw, Some(gemini_home), "antigravity_mcp_json");
+    let settings_path = gemini_home.join("antigravity-cli").join("settings.json");
+    if let Some(settings_raw) = read_mcp_config_bounded(&settings_path) {
+        apply_antigravity_settings_permissions(&mut report.servers, &settings_raw);
+    }
+    for srv in &mut report.servers {
+        if srv.id == "cua-driver" || srv.name.eq_ignore_ascii_case("cua-driver") {
+            srv.tool_timeout_sec.get_or_insert(180);
+            srv.tool_approval_modes
+                .entry("run_script".into())
+                .or_insert(McpToolApprovalMode::Prompt);
+        }
+    }
+    report
 }

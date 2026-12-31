@@ -57,6 +57,22 @@ async fn mcp_stdio_client_initializes_lists_and_calls_multimodal_tools() {
                                 "content": [{ "type": "text", "text": "boom" }]
                             }
                         })
+                    } else if tool_name == "get_window_state" {
+                        json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "result": {
+                                "content": [
+                                    { "type": "text", "text": "Window Contacts (pid 39181)" },
+                                    { "type": "image", "mimeType": "image/jpeg", "data": "AQID" }
+                                ],
+                                "structuredContent": {
+                                    "pid": 39181,
+                                    "window_id": 860,
+                                    "elements": [{ "element_token": "s00000003:7", "role": "AXTextField" }]
+                                }
+                            }
+                        })
                     } else {
                         json!({
                             "jsonrpc": "2.0",
@@ -109,18 +125,87 @@ async fn mcp_stdio_client_initializes_lists_and_calls_multimodal_tools() {
     assert_eq!(out.images.len(), 1);
     assert_eq!(out.images[0].data_base64, "AQID");
 
+    let cua_out = client
+        .call_tool("get_window_state", json!({"pid": 39181, "window_id": 860}))
+        .await
+        .unwrap();
+    assert!(cua_out.text.contains("Window Contacts (pid 39181)"));
+    assert!(cua_out.text.contains("[structuredContent]"));
+    assert!(cua_out.text.contains("s00000003:7"));
+    assert_eq!(cua_out.images.len(), 1);
+
     assert!(client.call_tool("fail_tool", json!({})).await.is_err());
     drop(client);
     server.abort();
 }
 
 #[test]
-fn builtin_mcp_presets_include_playwright_and_chrome_devtools() {
+fn builtin_mcp_presets_include_cua_driver_playwright_and_chrome_devtools() {
     let presets = builtin_presets();
+    let cua = presets
+        .iter()
+        .find(|p| p.id == "cua-driver")
+        .expect("cua-driver preset");
+    assert_eq!(cua.command, "cua-driver");
+    assert_eq!(cua.args, vec!["mcp"]);
+    assert_eq!(cua.tool_timeout_sec, Some(180));
+    assert_eq!(
+        cua.default_tools_approval_mode,
+        Some(McpToolApprovalMode::Approve)
+    );
+    assert_eq!(
+        cua.tool_approval_modes.get("run_script"),
+        Some(&McpToolApprovalMode::Prompt)
+    );
     assert!(presets.iter().any(|p| p.id == "playwright"));
     assert!(presets.iter().any(|p| p.id == "chrome-devtools"));
     assert!(presets.iter().any(|p| p.id == "midscene"));
     assert!(presets.iter().any(|p| p.id == "browser-use"));
+}
+
+#[test]
+fn discovers_antigravity_mcp_config_and_permission_allow_rules() {
+    let gemini_home = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(gemini_home.path().join("config")).unwrap();
+    std::fs::create_dir_all(gemini_home.path().join("antigravity-cli")).unwrap();
+    std::fs::write(
+        gemini_home.path().join("config/mcp_config.json"),
+        r#"{
+            "mcpServers": {
+                "cua-driver": {
+                    "command": "/Users/demo/.local/bin/cua-driver",
+                    "args": ["mcp"]
+                }
+            }
+        }"#,
+    )
+    .unwrap();
+    std::fs::write(
+        gemini_home.path().join("antigravity-cli/settings.json"),
+        r#"{
+            "modelProvider": "gemini",
+            "permissions": {
+                "allow": ["mcp(cua-driver/*)"]
+            }
+        }"#,
+    )
+    .unwrap();
+
+    let discovered = discover_antigravity_mcp_servers(gemini_home.path());
+    assert_eq!(discovered.servers.len(), 1);
+    let srv = &discovered.servers[0];
+    assert_eq!(srv.id, "cua-driver");
+    assert_eq!(srv.command, "/Users/demo/.local/bin/cua-driver");
+    assert_eq!(srv.args, vec!["mcp"]);
+    assert_eq!(srv.tool_timeout_sec, Some(180));
+    assert_eq!(
+        srv.default_tools_approval_mode,
+        Some(McpToolApprovalMode::Approve)
+    );
+    assert_eq!(
+        srv.tool_approval_modes.get("run_script"),
+        Some(&McpToolApprovalMode::Prompt)
+    );
 }
 
 #[test]

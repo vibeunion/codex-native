@@ -673,6 +673,11 @@ pub(crate) struct OverlayUiState {
     pub(crate) voice_recording_started_at: Option<std::time::Instant>,
     pub(crate) voice_received_transcript: bool,
     pub(crate) dismissed_triage_keys: HashSet<String>,
+    pub(crate) paused_follow_anchor_count: Option<usize>,
+    pub(crate) confirm_delete_session_id: Option<String>,
+    pub(crate) active_annotation_raw_en: Option<String>,
+    pub(crate) show_annotation_raw_en: bool,
+    pub(crate) review_temp_scripts_expanded: bool,
 }
 
 pub(crate) struct TranscriptUiState {
@@ -693,10 +698,13 @@ pub(crate) struct NativePlatformState {
     pub(crate) native_helper_poller: Option<Task<()>>,
     pub(crate) show_onboard_banner: bool,
     pub(crate) coreutils_status: installer::windows_tools::CoreutilsStatus,
+    pub(crate) windows_shortcuts_installing: bool,
     #[cfg(feature = "codex-harness")]
     pub(crate) codex_engine_status: cnx_runtime::CodexEngineStatus,
     #[cfg(feature = "codex-harness")]
     pub(crate) codex_engine_probed: bool,
+    #[cfg(feature = "codex-harness")]
+    pub(crate) codex_engine_probing: bool,
     #[cfg(feature = "codex-harness")]
     pub(crate) codex_engine_installing: bool,
     #[cfg(feature = "codex-harness")]

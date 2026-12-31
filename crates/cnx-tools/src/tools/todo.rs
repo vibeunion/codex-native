@@ -131,8 +131,9 @@ impl Tool for TodoTool {
                     .get("items")
                     .and_then(Value::as_array)
                     .ok_or_else(|| anyhow::anyhow!("action 'write' requires 'items' array"))?;
-                let mut parsed = Vec::with_capacity(raw_items.len());
+                let mut parsed: Vec<TodoItem> = Vec::with_capacity(raw_items.len());
                 let mut seen_ids = HashSet::new();
+                let mut seen_content_status = HashSet::new();
 
                 for (index, entry) in raw_items.iter().enumerate() {
                     let id = entry
@@ -169,6 +170,14 @@ impl Tool for TodoTool {
                         .map(str::to_string);
                     if let Some(p) = &priority {
                         validate_priority(p)?;
+                    }
+                    let dedup_sig = format!(
+                        "{}::{}",
+                        status.to_ascii_lowercase(),
+                        content.to_lowercase()
+                    );
+                    if !seen_content_status.insert(dedup_sig) {
+                        continue;
                     }
                     parsed.push(TodoItem {
                         id,

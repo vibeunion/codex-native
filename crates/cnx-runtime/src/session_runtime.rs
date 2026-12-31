@@ -111,13 +111,21 @@ pub async fn connect_user_codex_mcp_servers(
     timeout_per_server: std::time::Duration,
 ) -> Arc<McpManager> {
     let mgr = Arc::new(McpManager::new());
-    let Some(codex_dir) = crate::codex_config::default_codex_dir() else {
-        return mgr;
-    };
-    let servers: Vec<_> = crate::mcp::discover_codex_mcp_servers(&codex_dir)
-        .into_iter()
-        .filter(|s| s.enabled)
-        .collect();
+    let mut servers = Vec::new();
+    if let Some(codex_dir) = crate::codex_config::default_codex_dir() {
+        for s in crate::mcp::discover_codex_mcp_servers(&codex_dir) {
+            if s.enabled {
+                servers.push(s);
+            }
+        }
+    }
+    if let Some(gemini_dir) = cnx_protocol::paths::user_home_dir().map(|h| h.join(".gemini")) {
+        for s in crate::mcp::discover_antigravity_mcp_servers(&gemini_dir).servers {
+            if s.enabled && !servers.iter().any(|e| e.id == s.id || e.name == s.name) {
+                servers.push(s);
+            }
+        }
+    }
     for server in servers {
         if !server.is_config_valid() {
             tracing::warn!(

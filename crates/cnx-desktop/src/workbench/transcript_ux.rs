@@ -1474,6 +1474,10 @@ impl PiDesktopApp {
                                             ))
                                             .ghost()
                                             .xsmall()
+                                            .tooltip(self.tr(
+                                                "复制报错：复制完整命令与原始错误输出到剪贴板，便于排查或分享",
+                                                "Copy raw error: copy full command and error output to clipboard",
+                                            ))
                                             .child(self.tr("复制报错", "Copy"))
                                             .on_click(cx.listener(move |this, _, _, cx| {
                                                 cx.write_to_clipboard(

@@ -143,6 +143,18 @@ async fn main() -> Result<()> {
                     servers.push(s);
                 }
             }
+            if let Some(gemini_home) =
+                cnx_runtime::workspace_context::user_home_dir().map(|h| h.join(".gemini"))
+            {
+                for s in cnx_runtime::mcp::discover_antigravity_mcp_servers(&gemini_home).servers {
+                    if !servers
+                        .iter()
+                        .any(|existing| existing.id == s.id || existing.name == s.name)
+                    {
+                        servers.push(s);
+                    }
+                }
+            }
             println!("Configured MCP servers ({}):", servers.len());
             for s in &servers {
                 let target = if !s.url.trim().is_empty() {
@@ -230,14 +242,23 @@ async fn main() -> Result<()> {
                     )
                 })?;
                 let res = cnx_runtime::doctor::cleanup_managed_caches(&data_dir, 7)?;
-                println!(
-                    "Cleaned {} old cache file(s), reclaimed {:.2} MB.",
-                    res.removed_files,
-                    res.reclaimed_bytes as f64 / (1024.0 * 1024.0)
-                );
+                if !parsed.json {
+                    println!(
+                        "Cleaned {} old cache file(s), reclaimed {:.2} MB.",
+                        res.removed_files,
+                        res.reclaimed_bytes as f64 / (1024.0 * 1024.0)
+                    );
+                }
             }
             let report = cnx_runtime::doctor::run_environment_doctor(Some(&parsed.cwd), None);
-            println!("{}", cnx_runtime::doctor::format_doctor_markdown(&report));
+            if parsed.json {
+                println!("{}", serde_json::to_string_pretty(&report)?);
+            } else {
+                println!(
+                    "{}",
+                    cnx_runtime::doctor::format_doctor_markdown_localized(&report, parsed.zh)
+                );
+            }
             return Ok(());
         }
         _ => {}
@@ -328,7 +349,7 @@ async fn main() -> Result<()> {
         parsed.cwd.display()
     );
     println!(
-        "Type prompt (or `\"\"\"` for multi-line), :history, /diff, /status, /compact, /exit."
+        "Type prompt (or `\"\"\"` for multi-line), :history, /diff, /status, /doctor, /cua, /compact, /exit."
     );
 
     let stdin_lines = Arc::new(tokio::sync::Mutex::new(
@@ -431,6 +452,21 @@ async fn main() -> Result<()> {
             );
             continue;
         }
+        if prompt == "/doctor" || prompt.starts_with("/doctor ") {
+            let args_tail = prompt.strip_prefix("/doctor").unwrap_or("").trim();
+            let want_json = args_tail.split_whitespace().any(|t| t == "--json") || parsed.json;
+            let want_zh = args_tail.split_whitespace().any(|t| t == "--zh") || parsed.zh;
+            let report = cnx_runtime::doctor::run_environment_doctor(Some(&parsed.cwd), None);
+            if want_json {
+                println!("{}", serde_json::to_string_pretty(&report)?);
+            } else {
+                println!(
+                    "{}",
+                    cnx_runtime::doctor::format_doctor_markdown_localized(&report, want_zh)
+                );
+            }
+            continue;
+        }
         if prompt == "/compact" {
             let r = cnx_runtime::compact::compact_conversation(
                 &mut session.messages,
@@ -440,8 +476,60 @@ async fn main() -> Result<()> {
             println!("Compacted: {} -> {} tokens", r.pre_tokens, r.post_tokens);
             continue;
         }
+        if prompt == "/cua" || prompt.starts_with("/cua ") {
+            let raw = prompt.strip_prefix("/cua").unwrap_or("").trim();
+            if raw.is_empty()
+                || raw.eq_ignore_ascii_case("list")
+                || raw.eq_ignore_ascii_case("help")
+            {
+                println!(
+                    "{}",
+                    cnx_runtime::format_cua_templates_catalog_markdown(parsed.zh)
+                );
+                continue;
+            }
+            if matches!(
+                raw.to_ascii_lowercase().as_str(),
+                "install" | "export" | "init"
+            ) {
+                let written = cnx_runtime::install_builtin_cua_prompts(&parsed.cwd)?;
+                if written.is_empty() {
+                    println!(".codex/prompts/cua-*.md already present; preserved existing files.");
+                } else {
+                    println!(
+                        "Exported {} Cua 2.0 slash template(s) to .codex/prompts/",
+                        written.len()
+                    );
+                }
+                continue;
+            }
+            let (sub_tok, sub_args) = raw.split_once(char::is_whitespace).unwrap_or((raw, ""));
+            if let Some(slug) = cnx_runtime::resolve_cua_subcommand_slug(sub_tok) {
+                prompt = format!("/{slug} {sub_args}").trim().to_string();
+            } else {
+                println!(
+                    "{}",
+                    cnx_runtime::format_cua_templates_catalog_markdown(parsed.zh)
+                );
+                continue;
+            }
+        }
 
         append_cli_history(&history_path, &prompt);
+        if let Some(rest_cmd) = prompt.trim_start().strip_prefix('/') {
+            let (name_tok, args) = rest_cmd
+                .split_once(char::is_whitespace)
+                .unwrap_or((rest_cmd, ""));
+            let home = cnx_runtime::workspace_context::user_home_dir();
+            let templates =
+                cnx_runtime::discover_custom_prompts_with_builtins(&parsed.cwd, home.as_deref());
+            if let Some(tmpl) = templates
+                .iter()
+                .find(|t| t.name.eq_ignore_ascii_case(name_tok.trim()))
+            {
+                prompt = cnx_runtime::custom_prompts::expand_prompt_template(&tmpl.body, args);
+            }
+        }
         if session.messages.iter().all(|m| m.role != Role::User) {
             session.title = prompt.chars().take(48).collect();
         }

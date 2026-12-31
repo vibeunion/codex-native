@@ -51,8 +51,10 @@ impl PiDesktopApp {
                 Vec::new()
             };
             let home = cnx_runtime::workspace_context::user_home_dir();
-            let custom_prompts =
-                cnx_runtime::custom_prompts::discover_custom_prompts(&ws, home.as_deref());
+            let custom_prompts = cnx_runtime::custom_prompts::discover_custom_prompts_with_builtins(
+                &ws,
+                home.as_deref(),
+            );
             let (codex_shell_env_policy, codex_shell_env_from_managed) =
                 if let Some(ref managed_policy) = managed_shell_env {
                     if !managed_policy.is_default() {
@@ -3691,6 +3693,39 @@ impl PiDesktopApp {
                 "Safe Mode active (external MCP servers and untrusted hooks paused for this run; chats and files unaffected)",
             )
             .into();
+        self.notify_composer(cx);
+        cx.notify();
+    }
+
+    pub(crate) fn exit_crash_safe_mode_action(&mut self, cx: &mut Context<Self>) {
+        self.overlay_ui.crash_details_expanded = false;
+        self.overlay_ui.crash_sentinel =
+            cnx_app::crash_sentinel::acknowledge_safe_mode_recovery_in_root(
+                &desktop_state::state_root(),
+            );
+        let saved: Vec<_> = self
+            .preferences
+            .mcp_servers
+            .iter()
+            .filter(|s| s.enabled)
+            .cloned()
+            .collect();
+        for preset in saved {
+            self.mount_mcp_preset(preset, cx);
+        }
+        let msg = self
+            .tr(
+                "已退出安全恢复模式，已恢复外部扩展服务与工作区钩子。",
+                "Exited Safe Mode; external MCP servers and workspace hooks restored.",
+            )
+            .to_string();
+        self.status_message = msg.clone();
+        self.push_toast(
+            crate::toast_stack::ToastKind::Success,
+            self.tr("已退出安全模式", "Safe Mode Exited").to_string(),
+            Some(msg),
+            cx,
+        );
         self.notify_composer(cx);
         cx.notify();
     }

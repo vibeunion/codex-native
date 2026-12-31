@@ -182,14 +182,23 @@ fn parse_windows_appshot_stdout(bytes: &[u8]) -> (Option<String>, Option<String>
 fn capture_windows_foreground_window_to_file(
     dst_png: &std::path::Path,
 ) -> Result<(Option<String>, Option<String>, Option<String>)> {
+    capture_windows_window_to_file_inner(dst_png, false)
+}
+
+#[cfg(target_os = "windows")]
+fn capture_windows_window_to_file_inner(
+    dst_png: &std::path::Path,
+    wait_for_click: bool,
+) -> Result<(Option<String>, Option<String>, Option<String>)> {
     let dst_escaped = dst_png.to_string_lossy().replace('\'', "''");
+    let wait_flag = if wait_for_click { "$true" } else { "$false" };
     let ps_script = format!(
         r#"
 [Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)
 $OutputEncoding = [System.Text.UTF8Encoding]::new($false)
 Add-Type -AssemblyName System.Windows.Forms
 Add-Type -AssemblyName System.Drawing
-Add-Type -AssemblyName UIAutomationClient
+try {{ Add-Type -AssemblyName UIAutomationClient -ErrorAction SilentlyContinue }} catch {{}}
 Add-Type @"
 using System;
 using System.Runtime.InteropServices;
@@ -197,13 +206,44 @@ using System.Text;
 public class WinCapNative {{
     [StructLayout(LayoutKind.Sequential)]
     public struct RECT {{ public int Left; public int Top; public int Right; public int Bottom; }}
+    [StructLayout(LayoutKind.Sequential)]
+    public struct POINT {{ public int X; public int Y; }}
     [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();
+    [DllImport("user32.dll")] public static extern bool GetCursorPos(out POINT pt);
+    [DllImport("user32.dll")] public static extern IntPtr WindowFromPoint(POINT pt);
+    [DllImport("user32.dll")] public static extern IntPtr GetAncestor(IntPtr hWnd, uint gaFlags);
+    [DllImport("user32.dll")] public static extern short GetAsyncKeyState(int vKey);
     [DllImport("user32.dll")] public static extern bool GetWindowRect(IntPtr hWnd, out RECT rect);
     [DllImport("user32.dll", CharSet=CharSet.Unicode)] public static extern int GetWindowText(IntPtr hWnd, StringBuilder text, int count);
     [DllImport("user32.dll")] public static extern uint GetWindowThreadProcessId(IntPtr hWnd, out uint lpdwProcessId);
 }}
 "@
-$hwnd = [WinCapNative]::GetForegroundWindow()
+$hwnd = [IntPtr]::Zero
+if ({wait_flag}) {{
+    for ($r = 0; $r -lt 60; $r++) {{
+        if (([WinCapNative]::GetAsyncKeyState(0x01) -band 0x8000) -eq 0) {{ break }}
+        Start-Sleep -Milliseconds 25
+    }}
+    $clicked = $false
+    for ($t = 0; $t -lt 1200; $t++) {{
+        if (([WinCapNative]::GetAsyncKeyState(0x1B) -band 0x8000) -ne 0) {{ exit 2 }}
+        if (([WinCapNative]::GetAsyncKeyState(0x01) -band 0x8000) -ne 0) {{
+            $pt = New-Object WinCapNative+POINT
+            if ([WinCapNative]::GetCursorPos([ref]$pt)) {{
+                $hit = [WinCapNative]::WindowFromPoint($pt)
+                if ($hit -ne [IntPtr]::Zero) {{
+                    $rootWin = [WinCapNative]::GetAncestor($hit, 2)
+                    if ($rootWin -ne [IntPtr]::Zero) {{ $hwnd = $rootWin }} else {{ $hwnd = $hit }}
+                }}
+            }}
+            $clicked = $true
+            break
+        }}
+        Start-Sleep -Milliseconds 25
+    }}
+    if (-not $clicked) {{ exit 2 }}
+}}
+if ($hwnd -eq [IntPtr]::Zero) {{ $hwnd = [WinCapNative]::GetForegroundWindow() }}
 $rect = New-Object WinCapNative+RECT
 if ($hwnd -ne [IntPtr]::Zero -and [WinCapNative]::GetWindowRect($hwnd, [ref]$rect)) {{
     $w = [Math]::Max(1, $rect.Right - $rect.Left)
@@ -249,11 +289,13 @@ $axLines | ForEach-Object {{ Write-Output $_ }}
 "#
     );
     let mut cmd = std::process::Command::new("powershell.exe");
+    cnx_protocol::process::hide_std_console_window(&mut cmd);
     cmd.args(["-NoProfile", "-NonInteractive", "-Command", &ps_script]);
+    let timeout_secs = if wait_for_click { 45 } else { 15 };
     let out = crate::file_browser::run_std_command_bounded(
         &mut cmd,
         "powershell window capture",
-        std::time::Duration::from_secs(15),
+        std::time::Duration::from_secs(timeout_secs),
         32 * 1024,
     )?;
     if !out.status.success() {
@@ -315,7 +357,7 @@ pub fn capture_window_appshot() -> Result<Option<WindowAppshot>> {
     #[cfg(target_os = "windows")]
     {
         let (app_name, window_title, accessible_text) =
-            capture_windows_foreground_window_to_file(&tmp_path)?;
+            capture_windows_window_to_file_inner(&tmp_path, true)?;
         if std::fs::symlink_metadata(&tmp_path)
             .map(|m| m.file_type().is_symlink() || !m.is_file())
             .unwrap_or(true)

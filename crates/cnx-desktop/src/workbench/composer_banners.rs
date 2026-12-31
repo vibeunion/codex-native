@@ -414,6 +414,24 @@ impl PiDesktopApp {
                                                 })),
                                         )
                                     })
+                                    .when(active_safe, |row| {
+                                        row.child(
+                                            Button::new("safe-mode-exit-btn")
+                                                .primary()
+                                                .xsmall()
+                                                .accessibility_label(self.tr(
+                                                    "退出安全模式（恢复 MCP 与钩子）",
+                                                    "Exit Safe Mode (Restore MCP & Hooks)",
+                                                ))
+                                                .child(self.tr(
+                                                    "退出安全模式（恢复 MCP 与钩子）",
+                                                    "Exit Safe Mode",
+                                                ))
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    this.exit_crash_safe_mode_action(cx);
+                                                })),
+                                        )
+                                    })
                                     .child(
                                         Button::new("safe-mode-copy-diag-btn")
                                             .outline()
@@ -2342,6 +2360,22 @@ impl PiDesktopApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.open_inline_annotation_editor_with_raw(
+            kind, anchor_key, title, excerpt, None, window, cx,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn open_inline_annotation_editor_with_raw(
+        &mut self,
+        kind: crate::inline_annotations::AnnotationTargetKind,
+        anchor_key: String,
+        title: String,
+        excerpt: String,
+        raw_en: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let existing_comment = self
             .draft_state
             .inline_annotations
@@ -2349,6 +2383,8 @@ impl PiDesktopApp {
             .and_then(|q| q.items().iter().find(|i| i.anchor_key == anchor_key))
             .map(|i| i.comment.clone())
             .unwrap_or_default();
+        self.overlay_ui.active_annotation_raw_en = raw_en;
+        self.overlay_ui.show_annotation_raw_en = false;
         self.draft_state.active_annotation_target = Some((kind, anchor_key, title, excerpt));
         self.overlay_ui
             .annotation_comment_input
@@ -2382,6 +2418,8 @@ impl PiDesktopApp {
         else {
             return;
         };
+        self.overlay_ui.active_annotation_raw_en = None;
+        self.overlay_ui.show_annotation_raw_en = false;
         self.draft_state
             .inline_annotations
             .entry(self.session.id.clone())
@@ -2428,7 +2466,9 @@ impl PiDesktopApp {
                 .v_flex()
                 .gap(px(6.))
                 .when_some(active_target, |card, (kind, _key, title, excerpt)| {
-                    let preview: String = excerpt.chars().take(72).collect();
+                    let raw_en_opt = self.overlay_ui.active_annotation_raw_en.clone();
+                    let showing_raw_en = self.overlay_ui.show_annotation_raw_en;
+                    let preview: String = excerpt.chars().take(96).collect();
                     card.child(
                         div()
                             .v_flex()
@@ -2454,6 +2494,27 @@ impl PiDesktopApp {
                                                 preview.replace('\n', " ")
                                             )),
                                     )
+                                    .when(is_zh && raw_en_opt.is_some(), |row| {
+                                        row.child(
+                                            Button::new("ann-editor-toggle-raw-en")
+                                                .ghost()
+                                                .xsmall()
+                                                .child(if showing_raw_en {
+                                                    "收起英文原文"
+                                                } else {
+                                                    "查看英文原文"
+                                                })
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    this.overlay_ui.show_annotation_raw_en =
+                                                        !this.overlay_ui.show_annotation_raw_en;
+                                                    this.notify_domains(
+                                                        crate::ui_state::DOMAIN_COMPOSER,
+                                                        cx,
+                                                    );
+                                                    cx.notify();
+                                                })),
+                                        )
+                                    })
                                     .child(
                                         Button::new("ann-editor-cancel")
                                             .ghost()
@@ -2461,11 +2522,30 @@ impl PiDesktopApp {
                                             .child("×")
                                             .on_click(cx.listener(|this, _, window, cx| {
                                                 this.draft_state.active_annotation_target = None;
+                                                this.overlay_ui.active_annotation_raw_en = None;
+                                                this.overlay_ui.show_annotation_raw_en = false;
                                                 this.focus_composer(window, cx);
                                                 cx.notify();
                                             })),
                                     ),
                             )
+                            .when_some(raw_en_opt.filter(|_| showing_raw_en), |col, raw_en_body| {
+                                let clipped: String = raw_en_body.chars().take(360).collect();
+                                col.child(
+                                    div()
+                                        .w_full()
+                                        .px(px(8.))
+                                        .py(px(5.))
+                                        .rounded(px(6.))
+                                        .bg(rgba(c.card_user_bg))
+                                        .font_family(cx.theme().mono_font_family.clone())
+                                        .text_size(px(11.))
+                                        .line_height(px(16.))
+                                        .text_color(rgba(c.foreground_subtle))
+                                        .whitespace_normal()
+                                        .child(clipped),
+                                )
+                            })
                             .child(
                                 div()
                                     .h_flex()

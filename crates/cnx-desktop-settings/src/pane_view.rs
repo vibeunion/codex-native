@@ -358,6 +358,7 @@ impl<H: SettingsPaneHost> TypedSettingsSurface<H> {
             SettingsSection::Providers,
             SettingsSection::Shortcuts,
             SettingsSection::AgentCapabilities,
+            SettingsSection::Memory,
             SettingsSection::Skills,
             SettingsSection::Subagents,
             SettingsSection::Activity,

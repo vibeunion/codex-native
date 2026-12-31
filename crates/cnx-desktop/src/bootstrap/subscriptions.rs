@@ -62,6 +62,15 @@ impl PiDesktopApp {
                     _ => {}
                 },
             ),
+            cx.subscribe_in(
+                &self.overlay_ui.annotation_comment_input,
+                window,
+                |this, _, event, window, cx| {
+                    if let InputEvent::PressEnter { shift: false, .. } = event {
+                        this.commit_active_inline_annotation(window, cx);
+                    }
+                },
+            ),
         ];
         subscriptions.push(cx.subscribe_in(
             &self.project_nav.project_menu,
@@ -423,7 +432,6 @@ impl PiDesktopApp {
                 this.input_state.read(cx).value().to_string(),
             );
             this.persist_active_session_sync();
-            crate::diagnostics::finalize_process_clean_shutdown();
             async {}
         }));
         subscriptions.push(cx.on_release(|this, cx| {

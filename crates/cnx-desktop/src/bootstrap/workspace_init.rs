@@ -517,8 +517,11 @@ impl PiDesktopApp {
                     .unwrap_or(installer::windows_tools::CoreutilsStatus::NotInstalled),
                 #[cfg(feature = "codex-harness")]
                 codex_engine_status: cnx_runtime::CodexEngineStatus::default(),
+                windows_shortcuts_installing: false,
                 #[cfg(feature = "codex-harness")]
                 codex_engine_probed: false,
+                #[cfg(feature = "codex-harness")]
+                codex_engine_probing: false,
                 #[cfg(feature = "codex-harness")]
                 codex_engine_installing: false,
                 #[cfg(feature = "codex-harness")]

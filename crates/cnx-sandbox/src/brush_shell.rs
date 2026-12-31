@@ -240,6 +240,135 @@ fn parse_pathext_list(pathext_var: Option<&std::ffi::OsStr>) -> Vec<String> {
     }
 }
 
+/// Parses a raw Win32 `REPARSE_DATA_BUFFER` payload for `IO_REPARSE_TAG_APPEXECLINK` (`0x8000001B`),
+/// extracting the 3rd UTF-16 NUL-terminated string (the real MSIX package executable path).
+pub fn parse_appexeclink_reparse_buffer(buf: &[u8]) -> Option<PathBuf> {
+    const IO_REPARSE_TAG_APPEXECLINK: u32 = 0x8000_001B;
+    if buf.len() < 16 {
+        return None;
+    }
+    let tag = u32::from_le_bytes([buf[0], buf[1], buf[2], buf[3]]);
+    if tag != IO_REPARSE_TAG_APPEXECLINK {
+        return None;
+    }
+    let data_len = u16::from_le_bytes([buf[4], buf[5]]) as usize;
+    let payload_end = (8 + data_len).min(buf.len());
+    if payload_end < 12 {
+        return None;
+    }
+    // GenericReparseBuffer starts at offset 8; first 4 bytes are AppExecLink version (u32, typically 3).
+    let str_bytes = &buf[12..payload_end];
+    let u16_count = str_bytes.len() / 2;
+    let mut utf16 = Vec::with_capacity(u16_count);
+    for chunk in str_bytes.as_chunks::<2>().0 {
+        utf16.push(u16::from_le_bytes(*chunk));
+    }
+    // Strings: [0] PackageFamilyName, [1] AppUserModelID, [2] TargetExePath
+    let mut parts = utf16.split(|&ch| ch == 0);
+    let _pkg = parts.next()?;
+    let _aumid = parts.next()?;
+    let target_u16 = parts.next()?;
+    if target_u16.is_empty() {
+        return None;
+    }
+    let target_str = String::from_utf16_lossy(target_u16);
+    let trimmed = target_str.trim();
+    (!trimmed.is_empty()).then(|| PathBuf::from(trimmed))
+}
+
+#[cfg(target_os = "windows")]
+pub fn resolve_windows_appexeclink_target(path: &Path) -> Option<PathBuf> {
+    use std::os::windows::ffi::OsStrExt as _;
+    const FILE_SHARE_ALL: u32 = 0x0000_0001 | 0x0000_0002 | 0x0000_0004;
+    const OPEN_EXISTING: u32 = 3;
+    const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+    const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+    const FSCTL_GET_REPARSE_POINT: u32 = 0x0009_00A8;
+    const INVALID_HANDLE: isize = -1;
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn CreateFileW(
+            lp_file_name: *const u16,
+            dw_desired_access: u32,
+            dw_share_mode: u32,
+            lp_security_attributes: *const core::ffi::c_void,
+            dw_creation_disposition: u32,
+            dw_flags_and_attributes: u32,
+            h_template_file: isize,
+        ) -> isize;
+        fn DeviceIoControl(
+            h_device: isize,
+            dw_io_control_code: u32,
+            lp_in_buffer: *const core::ffi::c_void,
+            n_in_buffer_size: u32,
+            lp_out_buffer: *mut core::ffi::c_void,
+            n_out_buffer_size: u32,
+            lp_bytes_returned: *mut u32,
+            lp_overlapped: *mut core::ffi::c_void,
+        ) -> i32;
+        fn CloseHandle(h_object: isize) -> i32;
+    }
+
+    let wide: Vec<u16> = path
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    unsafe {
+        let handle = CreateFileW(
+            wide.as_ptr(),
+            0,
+            FILE_SHARE_ALL,
+            std::ptr::null(),
+            OPEN_EXISTING,
+            FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS,
+            0,
+        );
+        if handle == 0 || handle == INVALID_HANDLE {
+            return None;
+        }
+        let mut buf = vec![0u8; 16 * 1024];
+        let mut returned: u32 = 0;
+        let ok = DeviceIoControl(
+            handle,
+            FSCTL_GET_REPARSE_POINT,
+            std::ptr::null(),
+            0,
+            buf.as_mut_ptr().cast(),
+            buf.len() as u32,
+            &mut returned,
+            std::ptr::null_mut(),
+        );
+        let _ = CloseHandle(handle);
+        if ok == 0 || returned == 0 {
+            return None;
+        }
+        parse_appexeclink_reparse_buffer(&buf[..(returned as usize).min(buf.len())])
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
+pub fn resolve_windows_appexeclink_target(_path: &Path) -> Option<PathBuf> {
+    None
+}
+
+fn is_windows_launchable_file(path: &Path) -> bool {
+    #[cfg(target_os = "windows")]
+    {
+        if path.is_file() {
+            return true;
+        }
+        std::fs::symlink_metadata(path)
+            .map(|meta| !meta.file_type().is_dir())
+            .unwrap_or(false)
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        path.is_file()
+    }
+}
+
 fn probe_windows_file_with_pathext(base: &Path, pathexts: &[String]) -> Option<PathBuf> {
     let has_known_ext = base
         .extension()
@@ -248,18 +377,18 @@ fn probe_windows_file_with_pathext(base: &Path, pathexts: &[String]) -> Option<P
             let dot_ext = format!(".{}", ext.to_ascii_lowercase());
             pathexts.iter().any(|pe| pe == &dot_ext)
         });
-    if has_known_ext && base.is_file() {
+    if has_known_ext && is_windows_launchable_file(base) {
         return Some(base.to_path_buf());
     }
     for ext in pathexts {
         let mut os = base.as_os_str().to_os_string();
         os.push(ext);
         let cand = PathBuf::from(os);
-        if cand.is_file() {
+        if is_windows_launchable_file(&cand) {
             return Some(cand);
         }
     }
-    if base.is_file() {
+    if is_windows_launchable_file(base) {
         return Some(base.to_path_buf());
     }
     None
@@ -366,15 +495,25 @@ impl ProcessLauncher for CnxProcessLauncher {
                 .find(|(k, _)| k.eq_ignore_ascii_case("PATHEXT"))
                 .map(|(_, v)| std::ffi::OsString::from(v));
             let prog_str = request.program.to_string_lossy();
-            let resolved = resolve_windows_executable_in_env(
+            let resolved_raw = resolve_windows_executable_in_env(
                 &prog_str,
                 &request.working_dir,
                 path_val.as_deref(),
                 pathext_val.as_deref(),
             )
             .unwrap_or_else(|| request.program.clone());
+            let is_unopened_reparse =
+                !resolved_raw.is_file() && is_windows_launchable_file(&resolved_raw);
+            let resolved = if is_unopened_reparse {
+                resolve_windows_appexeclink_target(&resolved_raw)
+                    .unwrap_or_else(|| resolved_raw.clone())
+            } else {
+                resolved_raw
+            };
+            let force_cmd_wrapper = is_windows_batch_script(&resolved)
+                || (!resolved.is_file() && is_windows_launchable_file(&resolved));
 
-            let mut std_cmd = if is_windows_batch_script(&resolved) {
+            let mut std_cmd = if force_cmd_wrapper {
                 let mut cmd = std::process::Command::new("cmd.exe");
                 #[cfg(target_os = "windows")]
                 {
@@ -1282,6 +1421,358 @@ impl<SE: ShellExtensions> Builtin<SE> for CatBuiltin {
     }
 }
 
+struct MissingGitBuiltin;
+
+impl ParseArgs for MissingGitBuiltin {
+    fn content(
+        name: &str,
+        _content_type: ContentType,
+        _options: &ContentOptions,
+    ) -> Result<String, brush_core::Error> {
+        Ok(format!(
+            "{name} [ARGS...]
+"
+        ))
+    }
+
+    fn parse(_invocation: Invocation<'_>) -> Result<Self, UsageError> {
+        Ok(Self)
+    }
+}
+
+impl<SE: ShellExtensions> Builtin<SE> for MissingGitBuiltin {
+    type Error = brush_core::Error;
+
+    #[allow(clippy::unused_async_trait_impl)]
+    async fn execute(
+        self,
+        context: ExecutionContext<'_, SE>,
+    ) -> Result<ExecutionResult, Self::Error> {
+        let mut stderr = context.stderr();
+        let _ = writeln!(
+            stderr,
+            "git: 当前系统未检测到 Git（git.exe 未安装或不在 PATH 中）。
+             安装指引：在终端执行 `winget install --id Git.Git -e`，或前往 https://git-scm.com/download/win 下载安装后重启应用。
+             Agent hint: Host has no Git binary installed (`host_git_not_installed`). Do NOT retry `git` CLI commands; inspect and edit files directly."
+        );
+        let _ = stderr.flush();
+        Ok(ExecutionResult::new(127))
+    }
+}
+
+#[cfg(target_os = "windows")]
+struct WindowsAppAliasBuiltin {
+    invoked_name: String,
+    args: Vec<String>,
+}
+
+#[cfg(target_os = "windows")]
+impl ParseArgs for WindowsAppAliasBuiltin {
+    fn content(
+        name: &str,
+        _content_type: ContentType,
+        _options: &ContentOptions,
+    ) -> Result<String, brush_core::Error> {
+        Ok(format!(
+            "{name} [ARGS...]
+"
+        ))
+    }
+
+    fn parse(invocation: Invocation<'_>) -> Result<Self, UsageError> {
+        Ok(Self {
+            invoked_name: invocation.name().to_string(),
+            args: invocation.args().iter().map(ToString::to_string).collect(),
+        })
+    }
+}
+
+#[cfg(target_os = "windows")]
+impl<SE: ShellExtensions> Builtin<SE> for WindowsAppAliasBuiltin {
+    type Error = brush_core::Error;
+
+    #[allow(clippy::unused_async_trait_impl)]
+    async fn execute(
+        self,
+        context: ExecutionContext<'_, SE>,
+    ) -> Result<ExecutionResult, Self::Error> {
+        use std::os::windows::process::CommandExt as _;
+        let cwd = context.shell.working_dir().to_path_buf();
+        let path_os = context
+            .shell
+            .env_str("PATH")
+            .map(|v| std::ffi::OsString::from(v.as_ref()))
+            .or_else(|| std::env::var_os("PATH"));
+        let pathext_os = context
+            .shell
+            .env_str("PATHEXT")
+            .map(|v| std::ffi::OsString::from(v.as_ref()))
+            .or_else(|| std::env::var_os("PATHEXT"));
+        let Some(shim_path) = resolve_windows_executable_in_env(
+            &self.invoked_name,
+            &cwd,
+            path_os.as_deref(),
+            pathext_os.as_deref(),
+        ) else {
+            let mut stderr = context.stderr();
+            let _ = writeln!(stderr, "{}: command not found", self.invoked_name);
+            return Ok(ExecutionResult::new(127));
+        };
+        let target = resolve_windows_appexeclink_target(&shim_path).unwrap_or(shim_path);
+        let mut cmd = if target.is_file() {
+            let mut c = std::process::Command::new(&target);
+            c.args(&self.args);
+            c
+        } else {
+            let mut c = std::process::Command::new("cmd.exe");
+            let mut parts = Vec::with_capacity(1 + self.args.len());
+            parts.push(format!("\"{}\"", target.display()));
+            for a in &self.args {
+                parts.push(quote_win32_arg(a));
+            }
+            c.raw_arg(windows_cmd_invocation_tail(&parts.join(" ")));
+            c
+        };
+        cnx_protocol::process::hide_std_console_window(&mut cmd);
+        cmd.current_dir(&cwd);
+        for (key, _) in context.shell.env().iter_exported() {
+            if let Some(val) = context.shell.env_str(key) {
+                cmd.env(key, val.as_ref());
+            }
+        }
+        match cmd.output() {
+            Ok(out) => {
+                let _ = context.stdout().write_all(&out.stdout);
+                let _ = context.stdout().flush();
+                let _ = context.stderr().write_all(&out.stderr);
+                let _ = context.stderr().flush();
+                let code = out.status.code().unwrap_or(1).clamp(0, 255) as u8;
+                Ok(ExecutionResult::new(code))
+            }
+            Err(err) => {
+                let mut stderr = context.stderr();
+                let _ = writeln!(stderr, "{}: {err}", self.invoked_name);
+                Ok(ExecutionResult::new(126))
+            }
+        }
+    }
+}
+
+struct CpEfsBuiltin {
+    recursive: bool,
+    no_clobber: bool,
+    positional: Vec<String>,
+}
+
+impl ParseArgs for CpEfsBuiltin {
+    fn content(
+        name: &str,
+        _content_type: ContentType,
+        _options: &ContentOptions,
+    ) -> Result<String, brush_core::Error> {
+        Ok(format!(
+            "{name} [-rRafpvn] SOURCE... DEST
+"
+        ))
+    }
+
+    fn parse(invocation: Invocation<'_>) -> Result<Self, UsageError> {
+        let mut recursive = false;
+        let mut no_clobber = false;
+        let mut positional = Vec::new();
+        let mut after_dd = false;
+        for raw in invocation.args() {
+            let arg = raw.to_string();
+            if !after_dd && arg == "--" {
+                after_dd = true;
+                continue;
+            }
+            if !after_dd && arg.starts_with("--") {
+                match arg.as_str() {
+                    "--recursive" | "--archive" => recursive = true,
+                    "--no-clobber" => no_clobber = true,
+                    "--force" | "--preserve" | "--verbose" | "--dereference" => {}
+                    "--version" => {
+                        return Err(UsageError::help(format!(
+                            "cp (codex-native EFS-safe builtin) {}",
+                            env!("CARGO_PKG_VERSION")
+                        )));
+                    }
+                    "--help" => {
+                        return Err(UsageError::help(
+                            "Usage: cp [-rRafpn] SOURCE... DEST".to_string(),
+                        ));
+                    }
+                    _ => {}
+                }
+                continue;
+            }
+            if !after_dd && arg.starts_with('-') && arg.len() > 1 {
+                for ch in arg[1..].chars() {
+                    match ch {
+                        'r' | 'R' | 'a' => recursive = true,
+                        'n' => no_clobber = true,
+                        'f' | 'p' | 'v' | 'L' | 'P' | 'H' | 'u' => {}
+                        _ => {}
+                    }
+                }
+                continue;
+            }
+            positional.push(arg);
+        }
+        if positional.len() < 2 {
+            return Err(UsageError::new("cp: missing file operand"));
+        }
+        Ok(Self {
+            recursive,
+            no_clobber,
+            positional,
+        })
+    }
+}
+
+pub fn copy_path_stream_stripping_efs(
+    src: &Path,
+    dst: &Path,
+    recursive: bool,
+    no_clobber: bool,
+) -> std::io::Result<()> {
+    if src.is_dir() {
+        if !recursive {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!("omitting directory '{}'", src.display()),
+            ));
+        }
+        std::fs::create_dir_all(dst)?;
+        for entry in std::fs::read_dir(src)? {
+            let entry = entry?;
+            let child_src = entry.path();
+            let child_dst = dst.join(entry.file_name());
+            copy_path_stream_stripping_efs(&child_src, &child_dst, true, no_clobber)?;
+        }
+        return Ok(());
+    }
+    if no_clobber && dst.exists() {
+        return Ok(());
+    }
+    if let Some(parent) = dst.parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent)?;
+        }
+    }
+    // Stream content bytes instead of `std::fs::copy` (`CopyFileW`), avoiding Win32
+    // `ERROR_ENCRYPTION_FAILED` (os error 6000) when copying EFS-encrypted MSIX assets.
+    let mut reader = std::fs::File::open(src)?;
+    let mut writer = std::fs::File::create(dst)?;
+    std::io::copy(&mut reader, &mut writer)?;
+    writer.flush()?;
+    Ok(())
+}
+
+#[cfg(target_os = "windows")]
+fn path_or_children_efs_encrypted(path: &Path) -> bool {
+    use std::os::windows::fs::MetadataExt as _;
+    const FILE_ATTRIBUTE_ENCRYPTED: u32 = 0x0000_4000;
+    if let Ok(meta) = std::fs::metadata(path) {
+        if (meta.file_attributes() & FILE_ATTRIBUTE_ENCRYPTED) != 0 {
+            return true;
+        }
+        if meta.is_dir() {
+            if let Ok(rd) = std::fs::read_dir(path) {
+                for entry in rd.flatten().take(32) {
+                    if path_or_children_efs_encrypted(&entry.path()) {
+                        return true;
+                    }
+                }
+            }
+        }
+    }
+    let lower = path.to_string_lossy().to_ascii_lowercase();
+    lower.contains("\\windowsapps\\") || lower.contains("/windowsapps/")
+}
+
+#[cfg(not(target_os = "windows"))]
+fn path_or_children_efs_encrypted(_path: &Path) -> bool {
+    false
+}
+
+impl<SE: ShellExtensions> Builtin<SE> for CpEfsBuiltin {
+    type Error = brush_core::Error;
+
+    #[allow(clippy::unused_async_trait_impl)]
+    async fn execute(
+        self,
+        context: ExecutionContext<'_, SE>,
+    ) -> Result<ExecutionResult, Self::Error> {
+        let cwd = context.shell.working_dir().to_path_buf();
+        let resolve = |raw: &str| -> PathBuf {
+            let p = Path::new(raw);
+            if p.is_absolute() {
+                p.to_path_buf()
+            } else {
+                cwd.join(p)
+            }
+        };
+        let (dest_raw, sources_raw) = self
+            .positional
+            .split_last()
+            .expect("cp requires >= 2 operands");
+        let dest = resolve(dest_raw);
+        let dest_is_dir = dest.is_dir() || sources_raw.len() > 1;
+        let mut stderr = context.stderr();
+        if sources_raw.len() > 1 && !dest.is_dir() {
+            let _ = writeln!(stderr, "cp: target '{dest_raw}' is not a directory");
+            return Ok(ExecutionResult::general_error());
+        }
+        let mut had_err = false;
+        for s_raw in sources_raw {
+            let src = resolve(s_raw);
+            let target = if dest_is_dir {
+                let Some(fname) = src.file_name() else {
+                    let _ = writeln!(stderr, "cp: invalid source '{s_raw}'");
+                    had_err = true;
+                    continue;
+                };
+                dest.join(fname)
+            } else {
+                dest.clone()
+            };
+            let try_res = if path_or_children_efs_encrypted(&src) || src.is_dir() {
+                copy_path_stream_stripping_efs(&src, &target, self.recursive, self.no_clobber)
+            } else if self.no_clobber && target.exists() {
+                Ok(())
+            } else {
+                std::fs::copy(&src, &target).map(|_| ()).or_else(|err| {
+                    if err.raw_os_error() == Some(6000) {
+                        copy_path_stream_stripping_efs(
+                            &src,
+                            &target,
+                            self.recursive,
+                            self.no_clobber,
+                        )
+                    } else {
+                        Err(err)
+                    }
+                })
+            };
+            if let Err(err) = try_res {
+                let _ = writeln!(
+                    stderr,
+                    "cp: cannot copy '{s_raw}' to '{}': {err}",
+                    target.display()
+                );
+                had_err = true;
+            }
+        }
+        Ok(if had_err {
+            ExecutionResult::general_error()
+        } else {
+            ExecutionResult::success()
+        })
+    }
+}
+
 #[derive(Clone, Default)]
 struct FallbackBuiltinConfig {
     force_fallback_builtins: bool,
@@ -1719,6 +2210,63 @@ async fn create_embedded_brush_shell_internal(
     if force_fallback_builtins || !has_external_command_on_path("cat", path_env.as_deref()) {
         builder = builder.builtin("cat", Registration::of::<CatBuiltin>());
     }
+    if force_fallback_builtins || !has_external_command_on_path("sed", path_env.as_deref()) {
+        builder = builder.builtin("sed", Registration::of::<crate::sed_builtin::SedBuiltin>());
+    }
+    if force_fallback_builtins
+        || cfg!(target_os = "windows")
+        || !has_external_command_on_path("cp", path_env.as_deref())
+    {
+        builder = builder.builtin("cp", Registration::of::<CpEfsBuiltin>());
+    }
+    let mut discovered_off_path_git_dir: Option<PathBuf> = None;
+    if !has_external_command_on_path("git", path_env.as_deref()) {
+        match cnx_protocol::git_env::probe_host_git_status() {
+            cnx_protocol::git_env::HostGitStatus::Installed { binary_path, .. } => {
+                discovered_off_path_git_dir = binary_path.parent().map(Path::to_path_buf);
+            }
+            cnx_protocol::git_env::HostGitStatus::NotInstalled => {
+                if !force_fallback_builtins {
+                    builder = builder.builtin("git", Registration::of::<MissingGitBuiltin>());
+                }
+            }
+        }
+    }
+    #[cfg(target_os = "windows")]
+    if let Some(ref raw_path) = path_env {
+        for dir in std::env::split_paths(raw_path) {
+            let lower = dir.to_string_lossy().to_ascii_lowercase();
+            if !lower.contains("windowsapps") {
+                continue;
+            }
+            let Ok(rd) = std::fs::read_dir(&dir) else {
+                continue;
+            };
+            for entry in rd.flatten() {
+                let p = entry.path();
+                let Some(ext) = p.extension().and_then(|e| e.to_str()) else {
+                    continue;
+                };
+                if !ext.eq_ignore_ascii_case("exe") {
+                    continue;
+                }
+                if !p.is_file() && is_windows_launchable_file(&p) {
+                    if let Some(fname) = p.file_name().and_then(|n| n.to_str()) {
+                        builder = builder.builtin(
+                            fname.to_string(),
+                            Registration::of::<WindowsAppAliasBuiltin>(),
+                        );
+                    }
+                    if let Some(stem) = p.file_stem().and_then(|n| n.to_str()) {
+                        builder = builder.builtin(
+                            stem.to_string(),
+                            Registration::of::<WindowsAppAliasBuiltin>(),
+                        );
+                    }
+                }
+            }
+        }
+    }
     for subshell_name in ["sh", "bash"] {
         if force_fallback_builtins
             || !has_external_command_on_path(subshell_name, path_env.as_deref())
@@ -1757,6 +2305,21 @@ async fn create_embedded_brush_shell_internal(
             var.export();
             let _ = shell.set_env_global(k, var);
         }
+    }
+    if let Some(git_dir) = discovered_off_path_git_dir {
+        let sep = if cfg!(windows) { ";" } else { ":" };
+        let existing = shell
+            .env_str("PATH")
+            .map(|s| s.into_owned())
+            .unwrap_or_default();
+        let combined = if existing.is_empty() {
+            git_dir.display().to_string()
+        } else {
+            format!("{}{sep}{existing}", git_dir.display())
+        };
+        let mut var = ShellVariable::new(ShellValue::String(combined));
+        var.export();
+        let _ = shell.set_env_global("PATH", var);
     }
 
     Ok(shell)

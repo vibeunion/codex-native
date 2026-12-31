@@ -10,6 +10,7 @@ pub mod network_guard;
 pub mod process_manager;
 pub mod remote_sandbox;
 pub mod sandbox;
+mod sed_builtin;
 pub mod ssh_bridge;
 pub mod windows_sandbox;
 

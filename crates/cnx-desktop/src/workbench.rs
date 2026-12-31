@@ -540,13 +540,11 @@ fn transcript_content_width(content_width: Pixels) -> Pixels {
 /// Consecutive reasoning and tool rows tighten to 6px for dense work-stream scanning.
 fn transcript_row_top(index: usize, user: bool, continues_work: bool) -> Pixels {
     if user {
-        px(if index == 0 { 56. } else { 76. })
+        px(if index == 0 { 48. } else { 56. })
     } else if continues_work {
-        px(6.)
-    } else if index == 0 {
-        px(16.)
+        px(4.)
     } else {
-        px(20.)
+        px(12.)
     }
 }
 
@@ -851,10 +849,8 @@ pub(crate) struct CachedTranscriptRenderIndex {
     pub(crate) last_message_id: Option<String>,
     pub(crate) tool_call_args: std::collections::HashMap<String, serde_json::Value>,
     pub(crate) completed_tool_ids: std::collections::HashSet<String>,
-    /// Assistant messages that carry interim prose of the currently running
-    /// turn (anything after the last user message that is not the streaming
-    /// tail), so the UI can mark them as not-final.
     pub(crate) interim_assistant_ids: std::collections::HashSet<String>,
+    pub(crate) auto_recovered_tool_ids: std::collections::HashSet<String>,
 }
 
 pub(crate) struct CachedTranscriptWindow {
@@ -910,6 +906,7 @@ fn build_cached_transcript_window(
             &visible_messages,
             session_executing,
         ),
+        auto_recovered_tool_ids: presentation::compute_auto_recovered_tool_ids(&visible_messages),
     };
     let continues_work: Vec<bool> = windowed_messages
         .iter()
@@ -1701,6 +1698,23 @@ impl Render for PiDesktopApp {
                 }
                 if this.sidebar.selected_nav != "chat" {
                     this.return_to_active_chat(window, cx);
+                    return;
+                }
+                if this.settings_ui.show_settings
+                    && !this
+                        .settings_ui
+                        .settings_search_input
+                        .read(cx)
+                        .value()
+                        .is_empty()
+                {
+                    this.settings_ui
+                        .settings_search_input
+                        .update(cx, |inp, cx| {
+                            inp.set_value("", window, cx);
+                            inp.focus(window, cx);
+                        });
+                    this.notify_domains(crate::ui_state::DOMAIN_SETTINGS, cx);
                     return;
                 }
                 this.review_ui.review_visible = false;
@@ -2757,12 +2771,12 @@ mod tests {
 
     #[test]
     fn transcript_rows_follow_the_turn_spacing() {
-        assert_eq!(transcript_row_top(0, true, false), px(56.));
-        assert_eq!(transcript_row_top(1, true, false), px(76.));
-        assert_eq!(transcript_row_top(0, false, false), px(16.));
-        assert_eq!(transcript_row_top(2, false, false), px(20.));
-        assert_eq!(transcript_row_top(2, false, true), px(6.));
-        assert_eq!(transcript_row_top(1, true, true), px(76.));
+        assert_eq!(transcript_row_top(0, true, false), px(48.));
+        assert_eq!(transcript_row_top(1, true, false), px(56.));
+        assert_eq!(transcript_row_top(0, false, false), px(12.));
+        assert_eq!(transcript_row_top(2, false, false), px(12.));
+        assert_eq!(transcript_row_top(2, false, true), px(4.));
+        assert_eq!(transcript_row_top(1, true, true), px(56.));
         assert_eq!(transcript_turn_padding(px(447.)), px(16.));
         assert_eq!(transcript_turn_padding(px(448.)), px(24.));
         assert_eq!(transcript_content_width(px(447.)), px(415.));

@@ -385,7 +385,11 @@ impl PiDesktopApp {
                                         Button::new("mcp-import-codex")
                                             .ghost()
                                             .small()
-                                            .child(self.tr("从 ~/.codex 导入", "Import ~/.codex"))
+                                            .tooltip("~/.codex & Antigravity ~/.gemini")
+                                            .child(self.tr(
+                                                "导入 ~/.codex & ~/.gemini",
+                                                "Import ~/.codex & ~/.gemini",
+                                            ))
                                             .on_click(cx.listener(|this, _, _, cx| {
                                                 this.import_codex_mcp_servers(cx);
                                             })),
@@ -444,14 +448,26 @@ impl PiDesktopApp {
                                     ),
                             ),
                     )
-                    .when(!self.mcp_ui.mcp_notice.is_empty(), |col| {
-                        col.child(
-                            div()
-                                .text_size(self.ui_text(12.))
-                                .text_color(rgb(c.link))
-                                .child(self.mcp_ui.mcp_notice.clone()),
-                        )
-                    }),
+                    .when(
+                        !self.mcp_ui.mcp_notice.is_empty()
+                            && !(self.mcp_ui.mcp_notice.contains("正在重新连接")
+                                && servers.iter().any(|s| {
+                                    s.id == active_nav
+                                        && matches!(
+                                            self.mcp_manager.status(&s.id),
+                                            McpServerStatus::Error(_)
+                                                | McpServerStatus::Connected { .. }
+                                        )
+                                })),
+                        |col| {
+                            col.child(
+                                div()
+                                    .text_size(self.ui_text(12.))
+                                    .text_color(rgb(c.link))
+                                    .child(self.mcp_ui.mcp_notice.clone()),
+                            )
+                        },
+                    ),
             )
             .child(
                 div()
@@ -564,6 +580,8 @@ impl PiDesktopApp {
         let source_badge = preset.source.as_deref().map(|src| {
             if src.starts_with("codex_plugin:") {
                 "Plugin"
+            } else if src.starts_with("antigravity") {
+                "Antigravity"
             } else if src.starts_with("workspace") {
                 "Workspace"
             } else {
@@ -909,17 +927,142 @@ impl PiDesktopApp {
                     _ => None,
                 },
                 |col, err_msg| {
+                    let is_zh = self.language == Language::Chinese;
+                    let summary_advice = if is_zh {
+                        if err_msg.contains("CSPRNG") || err_msg.contains("SystemRoot") {
+                            "原因：Node.js 运行时缺少系统环境变量导致加密随机数初始化失败。建议：点击「重试连接」使用修复后的系统环境重新拉起服务。"
+                        } else if err_msg.contains("not found")
+                            || err_msg.contains("program not found")
+                            || err_msg.contains("WinError 2")
+                        {
+                            "原因：未找到启动命令（如 npx / node / uvx）。建议：确认本机已安装 Node.js 或对应运行时并加入 PATH，随后点击「重试连接」。"
+                        } else if err_msg.contains("closed stdout unexpectedly") {
+                            "原因：扩展服务子进程在握手阶段提前退出。建议：检查命令参数、网络代理或依赖包完整性后点击「重试连接」，也可展开技术堆栈排查。"
+                        } else {
+                            "原因：扩展服务握手或通信失败。建议：检查本地运行环境与服务配置后点击「重试连接」，或复制错误详情排查。"
+                        }
+                    } else {
+                        "MCP connection failed. Check runtime dependencies and configuration, then click Retry Connection or expand technical details below."
+                    };
+                    let stack_key = format!("mcp-err-stack:{}", preset.id);
+                    let stack_open = self.mcp_ui.mcp_logs_expanded.contains(&stack_key);
+                    let stack_toggle_id = stack_key.clone();
+                    let retry_id = preset.id.clone();
+                    let copy_err = err_msg.clone();
                     col.child(
                         div()
-                            .p(px(10.))
+                            .p(px(12.))
                             .rounded(px(8.))
                             .border_1()
                             .border_color(rgb(c.workflow_error))
                             .bg(rgba(c.destructive_surface))
-                            .text_size(px(11.5))
-                            .font_family(cx.theme().mono_font_family.clone())
-                            .text_color(rgb(c.workflow_error))
-                            .child(err_msg),
+                            .v_flex()
+                            .gap(px(8.))
+                            .child(
+                                div()
+                                    .h_flex()
+                                    .flex_wrap()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap(px(8.))
+                                    .child(
+                                        div()
+                                            .text_size(self.ui_text(12.5))
+                                            .font_semibold()
+                                            .text_color(rgb(c.workflow_error))
+                                            .child(self.tr(
+                                                "连接失败（当前未处于重连中）",
+                                                "Connection failed (not currently reconnecting)",
+                                            )),
+                                    )
+                                    .child(
+                                        div()
+                                            .h_flex()
+                                            .items_center()
+                                            .gap(px(6.))
+                                            .child(
+                                                Button::new(SharedString::from(format!(
+                                                    "mcp-err-retry-{}",
+                                                    preset.id
+                                                )))
+                                                .primary()
+                                                .xsmall()
+                                                .child(self.tr("重试连接", "Retry Connection"))
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    this.restart_mcp_server(&retry_id, cx);
+                                                })),
+                                            )
+                                            .child(
+                                                Button::new(SharedString::from(format!(
+                                                    "mcp-err-copy-{}",
+                                                    preset.id
+                                                )))
+                                                .ghost()
+                                                .xsmall()
+                                                .child(self.tr("复制错误详情", "Copy Error"))
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    cx.write_to_clipboard(
+                                                        gpui::ClipboardItem::new_string(
+                                                            copy_err.clone(),
+                                                        ),
+                                                    );
+                                                    this.mcp_ui.mcp_notice = this
+                                                        .tr(
+                                                            "已复制错误详情到剪贴板。",
+                                                            "Copied error details to clipboard.",
+                                                        )
+                                                        .to_string();
+                                                    cx.notify();
+                                                })),
+                                            )
+                                            .child(
+                                                Button::new(SharedString::from(format!(
+                                                    "mcp-err-stack-toggle-{}",
+                                                    preset.id
+                                                )))
+                                                .ghost()
+                                                .xsmall()
+                                                .child(if stack_open {
+                                                    self.tr("收起技术堆栈 ▾", "Hide Stack Trace ▾")
+                                                } else {
+                                                    self.tr("展开技术堆栈 ▸", "Show Stack Trace ▸")
+                                                })
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    if !this
+                                                        .mcp_ui
+                                                        .mcp_logs_expanded
+                                                        .remove(&stack_toggle_id)
+                                                    {
+                                                        this.mcp_ui
+                                                            .mcp_logs_expanded
+                                                            .insert(stack_toggle_id.clone());
+                                                    }
+                                                    cx.notify();
+                                                })),
+                                            ),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .text_size(self.ui_text(12.))
+                                    .text_color(rgb(c.text_primary))
+                                    .child(summary_advice),
+                            )
+                            .when(stack_open, |card| {
+                                card.child(
+                                    div()
+                                        .id("mcp-summary-advice-scroll")
+                                        .p(px(8.))
+                                        .max_h(px(180.))
+                                        .overflow_y_scroll()
+                                        .rounded(px(6.))
+                                        .bg(rgb(c.root_bg))
+                                        .text_size(px(11.))
+                                        .font_family(cx.theme().mono_font_family.clone())
+                                        .text_color(rgb(c.workflow_error))
+                                        .child(err_msg),
+                                )
+                            }),
                     )
                 },
             )
@@ -1343,6 +1486,7 @@ impl PiDesktopApp {
         let catalog = cnx_runtime::mcp::builtin_catalog();
         let categories = [
             "All",
+            "Desktop & OS",
             "Browser",
             "Git & Issues",
             "Database",

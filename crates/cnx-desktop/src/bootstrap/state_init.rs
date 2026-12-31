@@ -824,9 +824,13 @@ impl PiDesktopApp {
                 cx,
             ),
             skill_eval_input: cx.new(|cx| {
-                TextareaState::new(window, cx)
-                    .auto_grow(3, 6)
-                    .placeholder("+ positive test prompt\n- negative non-matching prompt")
+                TextareaState::new(window, cx).auto_grow(3, 6).placeholder(
+                    if self.language == Language::Chinese {
+                        "+ 应触发该技能的测试内容\n- 不应触发该技能的测试内容"
+                    } else {
+                        "+ positive test prompt\n- negative non-matching prompt"
+                    },
+                )
             }),
             skill_search_input,
             prompt_name_input: new_input(t.ph_prompt_name, window, cx),
@@ -1219,5 +1223,10 @@ pub(super) fn init_overlay_ui_state(
         voice_recording_started_at: None,
         voice_received_transcript: false,
         dismissed_triage_keys: HashSet::new(),
+        paused_follow_anchor_count: None,
+        confirm_delete_session_id: None,
+        active_annotation_raw_en: None,
+        show_annotation_raw_en: false,
+        review_temp_scripts_expanded: false,
     }
 }

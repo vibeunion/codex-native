@@ -349,6 +349,56 @@ impl PiDesktopApp {
                                         )
                                     }),
                             )
+                            .when(
+                                files.iter().any(|path| {
+                                    let f = path.rsplit(['/', '\\']).next().unwrap_or(*path);
+                                    f.starts_with("_tmp_")
+                                        || f.starts_with("tmp_")
+                                        || f.starts_with("diag_")
+                                        || f.ends_with(".bak")
+                                        || path.contains(".dsh-acl-recovery")
+                                        || path.contains(".ocr-pages")
+                                }),
+                                |col| {
+                                    let temp_cnt = files
+                                        .iter()
+                                        .filter(|path| {
+                                            let f =
+                                                path.rsplit(['/', '\\']).next().unwrap_or(**path);
+                                            f.starts_with("_tmp_")
+                                                || f.starts_with("tmp_")
+                                                || f.starts_with("diag_")
+                                                || f.ends_with(".bak")
+                                                || path.contains(".dsh-acl-recovery")
+                                                || path.contains(".ocr-pages")
+                                        })
+                                        .count();
+                                    let exp = self.overlay_ui.review_temp_scripts_expanded;
+                                    let lbl = if self.language == Language::Chinese {
+                                        if exp {
+                                            format!("▾ 临时脚本与过程产物（{temp_cnt} 个已展开）")
+                                        } else {
+                                            format!("▸ 临时脚本与过程产物（{temp_cnt} 个已折叠）")
+                                        }
+                                    } else if exp {
+                                        format!("▾ Temporary scripts & scratch files ({temp_cnt} shown)")
+                                    } else {
+                                        format!("▸ Temporary scripts & scratch files ({temp_cnt} folded)")
+                                    };
+                                    col.child(
+                                        Button::new("review-toggle-temp-scripts")
+                                            .ghost()
+                                            .xsmall()
+                                            .justify_start()
+                                            .child(lbl)
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.overlay_ui.review_temp_scripts_expanded =
+                                                    !this.overlay_ui.review_temp_scripts_expanded;
+                                                this.notify_review(cx);
+                                            })),
+                                    )
+                                },
+                            )
                             .child(
                                 div()
                                     .id("review-files")
@@ -376,12 +426,26 @@ impl PiDesktopApp {
                                             .value()
                                             .trim()
                                             .to_string();
+                                        let show_temp =
+                                            self.overlay_ui.review_temp_scripts_expanded
+                                                || !file_filter_q.is_empty();
                                         files
                                             .iter()
                                             .copied()
                                             .filter(move |path| {
-                                                (!self.review.hide_viewed
-                                                    || !self.review.viewed_files.contains(*path))
+                                                let file_name = path
+                                                    .rsplit(['/', '\\'])
+                                                    .next()
+                                                    .unwrap_or(*path);
+                                                let is_temp_artifact = file_name.starts_with("_tmp_")
+                                                    || file_name.starts_with("tmp_")
+                                                    || file_name.starts_with("diag_")
+                                                    || file_name.ends_with(".bak")
+                                                    || path.contains(".dsh-acl-recovery")
+                                                    || path.contains(".ocr-pages");
+                                                (show_temp || !is_temp_artifact)
+                                                    && (!self.review.hide_viewed
+                                                        || !self.review.viewed_files.contains(*path))
                                                     && (file_filter_q.is_empty()
                                                         || crate::workbench::contains_ignore_case(
                                                             path,
@@ -897,34 +961,53 @@ impl PiDesktopApp {
                                         }),
                                 )
                             })
-                            .when(self.review_ui.review_inline_edit_open, |box_div| {
-                                box_div.child(
-                                    div()
-                                        .p_2()
-                                        .v_flex()
-                                        .gap(px(6.))
-                                        .border_b_1()
-                                        .border_color(rgba(colors.card_border))
-                                        .child(
-                                            div().h(px(180.)).child(
+                            .child(if self.review_ui.review_inline_edit_open {
+                                div()
+                                    .p_2()
+                                    .v_flex()
+                                    .flex_1()
+                                    .min_h(px(200.))
+                                    .gap(px(6.))
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_h(px(160.))
+                                            .child(
                                                 gpui_kit::component::input::Textarea::new(
                                                     &self.review_ui.review_inline_editor_input,
                                                 )
                                                 .h_full(),
                                             ),
-                                        )
-                                        .child(
-                                            Button::new("review-inline-edit-save")
-                                                .primary()
-                                                .xsmall()
-                                                .child(self.tr("保存文件", "Save File"))
-                                                .on_click(cx.listener(|this, _, _, cx| {
-                                                    this.save_review_inline_edit(cx);
-                                                })),
-                                        ),
-                                )
-                            })
-                            .child(if self.review_ui.review_all_files_mode {
+                                    )
+                                    .child(
+                                        div()
+                                            .h_flex()
+                                            .items_center()
+                                            .justify_end()
+                                            .gap(px(6.))
+                                            .child(
+                                                Button::new("review-inline-edit-close")
+                                                    .ghost()
+                                                    .xsmall()
+                                                    .child(self.tr("退出编辑", "Close Editor"))
+                                                    .on_click(cx.listener(|this, _, _, cx| {
+                                                        this.review_ui.review_inline_edit_open =
+                                                            false;
+                                                        this.notify_review(cx);
+                                                    })),
+                                            )
+                                            .child(
+                                                Button::new("review-inline-edit-save")
+                                                    .primary()
+                                                    .xsmall()
+                                                    .child(self.tr("保存文件", "Save File"))
+                                                    .on_click(cx.listener(|this, _, _, cx| {
+                                                        this.save_review_inline_edit(cx);
+                                                    })),
+                                            ),
+                                    )
+                                    .into_any_element()
+                            } else if self.review_ui.review_all_files_mode {
                                 self.review_all_files_body(files, colors, cx)
                             } else if let Some(sel) = self.review.selected.clone() {
                                 if self.preferences.collapse_test_files_by_default

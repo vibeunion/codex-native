@@ -85,7 +85,7 @@ impl PiDesktopApp {
     }
 
     pub(crate) fn chat(
-        &self,
+        &mut self,
         window: &mut Window,
         c: &ThemeColors,
         cx: &mut Context<Self>,
@@ -139,19 +139,18 @@ impl PiDesktopApp {
                 .min_w_0()
                 .min_h_0()
                 .h_full()
-                .overflow_y_scroll()
-                .track_scroll(&draft_scroll)
                 .children(self.goal_banner(c, cx))
                 .child(
                     div()
+                        .id("empty-conversation-scroll")
                         .v_flex()
+                        .flex_1()
+                        .min_h_0()
                         .w_full()
-                        .min_h_full()
-                        .pb(px(28.))
+                        .overflow_y_scroll()
+                        .track_scroll(&draft_scroll)
                         .items_center()
-                        // native desktop's draft timeline uses a viewport-based leading spacer,
-                        // then lets the trailing space absorb the remaining height.
-                        .child(div().w_full().h(leading_spacer_h))
+                        .child(div().w_full().min_h(leading_spacer_h).flex_1())
                         .child(
                             draft_greeting_frame(content_width, vp.width).child(
                                 draft_greeting_text(greeting_size.min(22.), c).child(greeting),
@@ -167,16 +166,6 @@ impl PiDesktopApp {
                                     cx,
                                 ))
                                 .children(self.draft_onboard_banner(content_width, c, cx))
-                                .child(self.queue_view(content_width, c, cx))
-                                .child(
-                                    self.sub_views
-                                        .composer_view
-                                        .clone()
-                                        .map(|v| v.into_any_element())
-                                        .unwrap_or_else(|| {
-                                            self.composer(content_width, c, window, cx)
-                                        }),
-                                )
                                 .child(div().mt_3().w_full().h_flex().justify_center().child(
                                     self.render_context_aware_empty_cards(
                                         content_width.min(px(672.)),
@@ -186,13 +175,31 @@ impl PiDesktopApp {
                         )
                         .child(div().w_full().min_h(px(16.)).flex_1()),
                 )
+                .child(
+                    div()
+                        .w_full()
+                        .flex_shrink_0()
+                        .v_flex()
+                        .items_center()
+                        .pb(px(12.))
+                        .child(
+                            draft_bottom_dock()
+                                .child(self.queue_view(content_width, c, cx))
+                                .child(
+                                    self.sub_views
+                                        .composer_view
+                                        .clone()
+                                        .map(|v| v.into_any_element())
+                                        .unwrap_or_else(|| {
+                                            self.composer(content_width, c, window, cx)
+                                        }),
+                                ),
+                        ),
+                )
                 .into_any_element();
         }
         if self.scroll_ui.scroll_pinned {
-            self.scroll_ui
-                .transcript_list
-                .set_follow_mode(gpui::FollowMode::Tail);
-            self.scroll_ui.transcript_list.scroll_to_end();
+            self.overlay_ui.paused_follow_anchor_count = None;
         }
         let find_matches: std::sync::Arc<Vec<String>> = if self.aux_ui.thread_find_open {
             let query = self.aux_ui.thread_find_input.read(cx).value().to_string();
@@ -1314,6 +1321,20 @@ impl PiDesktopApp {
                     .flex_1()
                     .min_h_0()
                     .v_flex()
+                    .on_scroll(cx.listener(|this, event: &gpui::ScrollEvent, window, cx| {
+                        let delta_y = event.delta.pixel_delta(window.line_height()).y / px(1.);
+                        if delta_y > 0.5 && this.scroll_ui.scroll_pinned {
+                            this.scroll_ui.scroll_pinned = false;
+                            if this.overlay_ui.paused_follow_anchor_count.is_none() {
+                                this.overlay_ui.paused_follow_anchor_count =
+                                    Some(this.session.messages.len());
+                            }
+                            this.scroll_ui
+                                .transcript_list
+                                .set_follow_mode(gpui::FollowMode::Normal);
+                            this.notify_transcript(cx);
+                        }
+                    }))
                     .on_key_down(cx.listener(|this, event: &gpui::KeyDownEvent, window, cx| {
                         let modifiers = event.keystroke.modifiers;
                         if !this.scroll_ui.transcript_focus.is_focused(window)
@@ -1388,32 +1409,69 @@ impl PiDesktopApp {
                             .unwrap_or_else(|| self.composer(content_width, c, window, cx)),
                     )
                     .when(
-                        !self.scroll_ui.scroll_pinned
-                            && !self.scroll_ui.transcript_list.is_following_tail()
-                            && !self.session.messages.is_empty(),
+                        !self.scroll_ui.scroll_pinned && !self.session.messages.is_empty(),
                         |dock| {
+                            let unread_steps = self
+                                .overlay_ui
+                                .paused_follow_anchor_count
+                                .map(|anchor| self.session.messages.len().saturating_sub(anchor))
+                                .unwrap_or(0);
+                            let show_paused_pill = self.is_executing || unread_steps > 0;
+                            let pill_label = if show_paused_pill {
+                                if self.language == Language::Chinese {
+                                    if unread_steps > 0 {
+                                        format!("已暂停跟随 · 点击回到最新 (+{unread_steps})")
+                                    } else {
+                                        "已暂停跟随 · 点击回到最新".to_string()
+                                    }
+                                } else if unread_steps > 0 {
+                                    format!("Auto-follow paused · Jump to latest (+{unread_steps})")
+                                } else {
+                                    "Auto-follow paused · Jump to latest".to_string()
+                                }
+                            } else {
+                                self.tr("回到最新", "Scroll to bottom").to_string()
+                            };
                             dock.child(
-                                Button::new("transcript-bottom")
-                                    .outline()
+                                div()
                                     .absolute()
                                     .top(px(-40.))
-                                    .left(relative(0.5))
-                                    .ml(px(-16.))
-                                    .w(px(32.))
-                                    .h(px(32.))
-                                    .rounded_full()
-                                    .shadow_sm()
-                                    .bg(rgb(c.card_bg))
-                                    .accessibility_label(self.tr("回到底部", "Scroll to bottom"))
-                                    .tooltip(self.tr("回到底部", "Scroll to bottom"))
-                                    .child(Icon::new(Glyph::ArrowDown).size(px(16.)))
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.scroll_ui.scroll_pinned = true;
-                                        this.scroll_ui.transcript_list
-                                            .set_follow_mode(gpui::FollowMode::Tail);
-                                        this.scroll_ui.transcript_list.scroll_to_end();
-                                        cx.notify();
-                                    })),
+                                    .left_0()
+                                    .right_0()
+                                    .h_flex()
+                                    .justify_center()
+                                    .child(
+                                        Button::new("transcript-bottom")
+                                            .outline()
+                                            .small()
+                                            .h(px(30.))
+                                            .px(px(if show_paused_pill { 12. } else { 10. }))
+                                            .rounded_full()
+                                            .shadow_sm()
+                                            .bg(rgb(c.card_bg))
+                                            .accessibility_label(pill_label.clone())
+                                            .tooltip(pill_label.clone())
+                                            .child(
+                                                div()
+                                                    .h_flex()
+                                                    .items_center()
+                                                    .gap(px(5.))
+                                                    .text_size(self.ui_text(11.5))
+                                                    .font_medium()
+                                                    .child(Icon::new(Glyph::ArrowDown).size(px(13.5)))
+                                                    .child(pill_label),
+                                            )
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.scroll_ui.scroll_pinned = true;
+                                                this.overlay_ui.paused_follow_anchor_count = None;
+                                                this.scroll_ui
+                                                    .transcript_list
+                                                    .set_follow_mode(gpui::FollowMode::Tail);
+                                                this.scroll_ui.transcript_list.scroll_to_end();
+                                                this.notify_transcript(cx);
+                                                cx.notify();
+                                            })),
+                                    ),
                             )
                         },
                     ),

@@ -645,6 +645,52 @@ impl SkillRegistry {
             plugin_id: None,
         });
 
+        // 12. Cua Driver 2.0 & Antigravity Background Computer Use
+        reg.register(Skill {
+            id: "computer-use-cua".to_string(),
+            name: "后台电脑操控与 Cua 驱动 (Cua Computer Use)".to_string(),
+            name_en: "Background Computer Use & Cua Driver 2.0".to_string(),
+            category: SkillCategory::General,
+            icon: "🖥️".to_string(),
+            description: "融合 Google Antigravity 2.0 与 Cua Driver 架构的零抢焦点后台桌面操控：快照令牌 (element_token)、直接赋值回读 (set_value)、原生菜单栏调用 (invoke_menu) 与状态断言 (verify_state)。".to_string(),
+            description_en: "Google Antigravity 2.0 & Cua Driver background Computer Use: fail-closed snapshot element_token handles, AX/UIA set_value with readback receipts, native invoke_menu, and verify_state.".to_string(),
+            system_prompt_snippet: "\
+### Skill: 后台电脑操控与 Cua Driver 2.0 (Background Computer Use)\n\
+- **双引擎路由**：若当前会话已启用 `mcp__cua-driver__*` 工具，可直接调用宿主 `cua-driver` 的 `list_apps` / `get_window_state` / `click` / `set_value` / `invoke_menu` / `verify_state` / `run_steps`；否则直接调用内置纯 Rust `desktop` 工具（已完整内置同等 Cua 2.0 原语与 `background: true` 零抢焦点后台操控）。\n\
+- **结构化快照优先（低延迟、防过期误点）**：先调用 `list_windows` 获取 `pid`，再调用 `get_window_state`（默认 `include_screenshot: false` 极速读取 AX/UIA 树并签发快照绑定的 `element_token`，如 `s00000001:3`）；仅当返回 `degraded: true`（如自绘 GPU 画布）时再传 `include_screenshot: true` 或 `ocr` 降级到视觉定位。\n\
+- **零抢焦点动作与后置校验**：优先使用 `element_token` 配合 `set_value`（直接写 `AXValue` / `UIValuePattern` 并校验 `ActuatorReceipt` 回读状态）、`invoke_menu`（原生遍历菜单路径，不移动物理鼠标）、`click(background=true)` 或 `run_steps` 批量执行，完成后调用 `verify_state` 确认窗口与控件状态（旧快照的 `element_token` 会自动 Fail-Closed 拦截，刷新 `get_window_state` 后再继续）。".to_string(),
+            system_prompt_snippet_en: "\
+### Skill: Background Computer Use & Cua Driver 2.0\n\
+- **Dual-engine routing**: When `mcp__cua-driver__*` tools are active in the session, use host `cua-driver` (`list_apps`, `get_window_state`, `click`, `set_value`, `invoke_menu`, `verify_state`, `run_steps`); otherwise use the built-in pure-Rust `desktop` tool, which natively implements Cua 2.0 primitives with `background: true` focus-safe actuation.\n\
+- **Structured snapshot first**: Call `list_windows` to locate `pid`, then `get_window_state` (`include_screenshot: false` by default for low token latency, issuing snapshot-bound `element_token` handles like `s00000001:3`). Escalate to `include_screenshot: true` or `ocr` only when `degraded: true` signals a custom canvas renderer.\n\
+- **Focus-safe actuation & verification**: Prefer `element_token` with `set_value` (direct `AXValue`/`UIValuePattern` write + `ActuatorReceipt` readback), `invoke_menu` (native menu traversal without moving the physical cursor), `click(background=true)`, or `run_steps`, followed by `verify_state` (stale tokens from older snapshots fail closed automatically).".to_string(),
+            cli_examples: vec![
+                CliExample {
+                    title: "读取窗口结构化状态与快照令牌".to_string(),
+                    title_en: "Inspect Window State & Snapshot Tokens".to_string(),
+                    command: "cua-driver mcp # get_window_state(pid=42, include_screenshot=false)".to_string(),
+                    description: "零截屏开销提取目标进程 AX/UIA 控件树并签发防过期误点的 s00000001:N 令牌。".to_string(),
+                    description_en: "Extracts the target window AX/UIA tree and issues fail-closed s00000001:N element tokens without screenshot overhead.".to_string(),
+                },
+                CliExample {
+                    title: "后台直接写入控件值并校验回读收据".to_string(),
+                    title_en: "Background Set Value with Readback Receipt".to_string(),
+                    command: "desktop set_value --pid 42 --token s00000001:3 --value \"Q4 Report\"".to_string(),
+                    description: "不抢夺前台焦点也不移动物理鼠标，直接通过 AXValue / UIValuePattern 写入并返回 confirmed 回读状态。".to_string(),
+                    description_en: "Writes directly via AXValue / UIValuePattern without stealing focus and returns a confirmed readback receipt.".to_string(),
+                },
+                CliExample {
+                    title: "后台原生触发应用菜单栏命令".to_string(),
+                    title_en: "Invoke Native Application Menu Bar Path".to_string(),
+                    command: "desktop invoke_menu --app \"Notes\" --path \"File > New Note\"".to_string(),
+                    description: "直接遍历 macOS AXMenuBar 或 Windows UIAutomation 菜单树触发命令，物理光标全程零位移。".to_string(),
+                    description_en: "Traverses macOS AXMenuBar or Windows UIAutomation menus directly with zero physical cursor movement.".to_string(),
+                },
+            ],
+            source_path: None,
+            plugin_id: None,
+        });
+
         reg
     }
 
@@ -1413,7 +1459,8 @@ mod tests {
     #[test]
     fn builtin_skills_have_complete_bilingual_details_and_examples() {
         let registry = SkillRegistry::with_builtin_skills();
-        assert_eq!(registry.all().len(), 11);
+        assert_eq!(registry.all().len(), 12);
+        assert!(registry.get("computer-use-cua").is_some());
         for skill in registry.all() {
             assert!(skill.is_builtin(), "expected builtin: {}", skill.id);
             assert!(

@@ -285,6 +285,14 @@ fn fix_effort_retry_button_label(
     }
 }
 
+pub(crate) fn is_output_length_limit_error(raw: &str) -> bool {
+    let lower = raw.trim().to_ascii_lowercase();
+    lower.contains("provider did not complete the response: length")
+        || lower.contains("finish_reason: length")
+        || lower.contains("max_output_tokens")
+        || lower.contains("output token limit")
+}
+
 pub(crate) fn format_localized_run_error(raw: &str, language: Language) -> String {
     let trimmed = raw.trim();
     if language != Language::Chinese || trimmed.is_empty() {
@@ -298,6 +306,9 @@ pub(crate) fn format_localized_run_error(raw: &str, language: Language) -> Strin
             rec,
             language,
         );
+    }
+    if is_output_length_limit_error(trimmed) {
+        return "模型单次输出长度已达上限，当前已完成进度已保留；点击「继续执行」即可从断点分段续写完成剩余任务。".into();
     }
     let lower = trimmed.to_ascii_lowercase();
     if lower.contains("dns error")
@@ -930,9 +941,22 @@ impl PiDesktopApp {
     ) -> Option<AnyElement> {
         let raw_text = self.run_error.clone()?;
         let iter_limit = parse_iteration_limit_error(&raw_text);
+        let length_limit = is_output_length_limit_error(&raw_text);
         let effort_fix =
             parse_reasoning_effort_mismatch(&raw_text, self.preferences.reasoning_effort);
-        let (text, tooltip_text, tone, retry_label) = if let Some(limit) = iter_limit {
+        let (text, tooltip_text, tone, retry_label) = if length_limit {
+            let msg = if self.language == Language::Chinese {
+                "模型单次输出长度已达上限，当前已完成进度已保留；点击「继续执行」即可从断点分段续写完成剩余任务。".to_string()
+            } else {
+                "Single-turn output length limit reached. Completed progress is preserved; click Continue to resume incrementally.".to_string()
+            };
+            (
+                msg.clone(),
+                raw_text,
+                error_banner_tone(true),
+                self.tr("继续执行", "Continue"),
+            )
+        } else if let Some(limit) = iter_limit {
             let msg = if self.language == Language::Chinese {
                 format!("已达到单轮工具步数上限（{limit} 步），点击“继续”可接着当前进度执行")
             } else {

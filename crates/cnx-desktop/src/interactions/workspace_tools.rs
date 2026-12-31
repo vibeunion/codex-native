@@ -1436,10 +1436,41 @@ impl PiDesktopApp {
     // ── Custom Slash Prompt Templates ───────────────────────────────────────
 
     pub fn refresh_custom_prompts(&mut self) {
-        self.skill_prompt.custom_prompts = cnx_runtime::custom_prompts::discover_custom_prompts(
-            &self.workspace_dir,
-            cnx_runtime::workspace_context::user_home_dir().as_deref(),
-        );
+        self.skill_prompt.custom_prompts =
+            cnx_runtime::custom_prompts::discover_custom_prompts_with_builtins(
+                &self.workspace_dir,
+                cnx_runtime::workspace_context::user_home_dir().as_deref(),
+            );
+    }
+
+    pub fn export_builtin_cua_prompts_to_workspace(&mut self, cx: &mut Context<Self>) {
+        let ws = self.active_workspace_dir();
+        match cnx_runtime::install_builtin_cua_prompts(&ws) {
+            Ok(written) => {
+                self.refresh_custom_prompts();
+                self.skill_prompt.prompt_notice = if written.is_empty() {
+                    self.tr(
+                        ".codex/prompts/cua-*.md 已存在，未覆盖现有自定义模板",
+                        ".codex/prompts/cua-*.md already present; preserved existing files",
+                    )
+                    .into()
+                } else if self.language == Language::Chinese {
+                    format!(
+                        "已导出 {} 个 Cua 2.0 跨应用斜杠模板至 .codex/prompts/",
+                        written.len()
+                    )
+                } else {
+                    format!(
+                        "Exported {} Cua 2.0 cross-app slash templates to .codex/prompts/",
+                        written.len()
+                    )
+                };
+            }
+            Err(err) => {
+                self.skill_prompt.prompt_notice = err.to_string();
+            }
+        }
+        cx.notify();
     }
 
     pub fn save_custom_prompt_from_form(&mut self, window: &mut Window, cx: &mut Context<Self>) {

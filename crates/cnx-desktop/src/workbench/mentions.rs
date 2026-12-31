@@ -416,8 +416,8 @@ fn is_mention_next_boundary_ok(after: &str) -> bool {
         .is_none_or(|next| !next.is_ascii_alphanumeric() && !matches!(next, '_' | '-' | '/' | ':'))
 }
 
-/// Matches an `@token` virtual mention even when adjacent to CJK characters or Unicode punctuation
-/// (e.g. `"@Browser打开百度"`, `"用@Computer截屏"`, `"@Chrome，查看控制台"`), while rejecting emails
+/// Matches an `@token` virtual mention even when adjacent to non-ASCII letters or punctuation
+/// (e.g. `@Browser` or `@Computer` without ASCII spaces around CJK text), while rejecting emails
 /// (`"dev@browser.com"`) and longer ASCII identifiers (`"@browser_ext"`).
 pub(crate) fn contains_virtual_mention_token(prompt: &str, token: &str) -> bool {
     let bare = token.trim().trim_start_matches('@');
@@ -511,6 +511,7 @@ pub(crate) fn prompt_requests_computer_use(prompt: &str) -> bool {
     !extract_targeted_desktop_apps(prompt).is_empty()
         || contains_virtual_mention_token(prompt, "@computer")
         || contains_virtual_mention_token(prompt, "@desktop")
+        || contains_virtual_mention_token(prompt, "@cua")
 }
 
 /// Detects natural-language requests for native CDP browser automation or OS desktop automation
@@ -535,6 +536,9 @@ pub(crate) fn prompt_requests_native_gui_automation(prompt: &str) -> bool {
         "控制桌面",
         "操控桌面",
         "操作桌面",
+        "控制电脑",
+        "操控电脑",
+        "后台操控",
         "桌面控制",
         "桌面自动化",
         "截取屏幕",
@@ -563,6 +567,10 @@ pub(crate) fn prompt_requests_native_gui_automation(prompt: &str) -> bool {
         "desktop automation",
         "automate desktop",
         "computer use",
+        "cua-driver",
+        "cua_driver",
+        "get_window_state",
+        "invoke_menu",
         "take a screenshot",
         "desktop screenshot",
         "screen capture",
@@ -572,19 +580,20 @@ pub(crate) fn prompt_requests_native_gui_automation(prompt: &str) -> bool {
     EN_PATTERNS.iter().any(|pat| lower.contains(pat))
 }
 
-/// Returns `true` if any earlier turn in the session already invoked `browser` or `desktop`,
-/// keeping follow-up instructions (e.g. "点击登录按钮") on the built-in `PiAgent` runtime.
+/// Returns `true` if any earlier turn in the session already invoked `browser`, `desktop`, or `cua-driver`,
+/// keeping follow-up GUI instructions on the built-in `PiAgent` runtime.
 #[cfg_attr(not(feature = "codex-harness"), allow(dead_code))]
 pub(crate) fn session_uses_native_gui_tools(messages: &[cnx_runtime::Message]) -> bool {
     messages.iter().any(|m| {
         m.tool_calls.as_ref().is_some_and(|calls| {
-            calls
-                .iter()
-                .any(|tc| matches!(tc.name.as_str(), "browser" | "desktop"))
-        }) || m
-            .tool_result
-            .as_ref()
-            .is_some_and(|tr| matches!(tr.name.as_str(), "browser" | "desktop"))
+            calls.iter().any(|tc| {
+                matches!(tc.name.as_str(), "browser" | "desktop")
+                    || cnx_runtime::cua_env::is_cua_driver_mcp_tool_name(&tc.name)
+            })
+        }) || m.tool_result.as_ref().is_some_and(|tr| {
+            matches!(tr.name.as_str(), "browser" | "desktop")
+                || cnx_runtime::cua_env::is_cua_driver_mcp_tool_name(&tr.name)
+        })
     })
 }
 

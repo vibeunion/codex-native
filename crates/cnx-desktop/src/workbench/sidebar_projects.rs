@@ -506,6 +506,13 @@ pub(super) fn disambiguated_project_label(
         .filter(|s| !s.is_empty())
     {
         format!("{group_name} ({parent_name})")
+    } else if let Some(parent_raw) = root
+        .parent()
+        .map(|p| p.to_string_lossy())
+        .map(|s| s.trim_end_matches(['/', '\\']).to_string())
+        .filter(|s| !s.is_empty())
+    {
+        format!("{group_name} ({parent_raw})")
     } else {
         group_name.to_string()
     }
@@ -1288,7 +1295,7 @@ impl PiDesktopApp {
                                     .tooltip(self.tr("添加项目", "Add Project"))
                                     .disabled(self.project_nav.project_selecting)
                                     .dropdown_menu_with_anchor(
-                                        Anchor::BottomRight,
+                                        Anchor::TopRight,
                                         move |menu, _, _| {
                                             let app1 = app_add.clone();
                                             let app2 = app_add.clone();
@@ -1431,7 +1438,8 @@ impl PiDesktopApp {
                     .children(project_groups.iter().map(|group| {
                         let is_collapsed =
                             self.project_nav.collapsed_projects.contains(&group.root);
-                        let active_group = !active_is_standalone && group.root == self.workspace_dir;
+                        let active_group = !active_is_standalone
+                            && desktop_state::same_workspace_identity(&group.root, &self.workspace_dir);
                         let duplicate_name =
                             name_counts.get(group.name.as_str()).copied().unwrap_or(0) > 1;
                         let display_proj_name = disambiguated_project_label(
@@ -1627,7 +1635,7 @@ impl PiDesktopApp {
                                         .icon(Glyph::Plus)
                                         .tooltip(new_thread_lbl)
                                         .dropdown_menu_with_anchor(
-                                            Anchor::BottomRight,
+                                            Anchor::TopRight,
                                             move |menu, _, _| {
                                                 let app1 = app.clone();
                                                 let app2 = app.clone();
@@ -2690,6 +2698,20 @@ impl PiDesktopApp {
                 let app = cx.entity().downgrade();
                 let open_lbl = self.tr("打开对话", "Open thread");
                 let split_lbl = self.tr("分屏并排打开", "Open in Split Pane");
+                let pin_lbl = if thread.pinned {
+                    self.tr("取消置顶", "Unpin")
+                } else {
+                    self.tr("置顶会话", "Pin")
+                };
+                let rename_lbl = self.tr("重命名", "Rename");
+                let fork_lbl = self.tr("分叉会话", "Fork");
+                let archive_lbl = if thread.archived {
+                    self.tr("取消归档", "Unarchive")
+                } else {
+                    self.tr("归档", "Archive")
+                };
+                let delete_lbl = self.tr("删除会话…", "Delete…");
+                let danger_fg = c.workflow_error;
                 let r_open = project_root.to_path_buf();
                 let tid_open = pop_tid.clone();
                 Button::new(format!(
@@ -2706,41 +2728,108 @@ impl PiDesktopApp {
                 .icon(Glyph::Ellipsis)
                 .selected(is_split)
                 .accessibility_label(self.tr("会话操作", "Session actions"))
-                .dropdown_menu_with_anchor(
-                    Anchor::BottomRight,
-                    move |menu, _, _| {
-                        let app_open = app.clone();
-                        let app_split = app.clone();
-                        let app_pop = app.clone();
-                        let r_target = r_open.clone();
-                        let tid_target = tid_open.clone();
-                        let split_target = split_tid.clone();
-                        let pop_target = pop_tid.clone();
-                        menu.item(PopupMenuItem::new(open_lbl).on_click(move |_, _, cx| {
-                            let _ = app_open.update(cx, |this, cx| {
+                .dropdown_menu_with_anchor(Anchor::TopRight, move |menu, _, _| {
+                    let app_open = app.clone();
+                    let app_split = app.clone();
+                    let app_pop = app.clone();
+                    let app_pin = app.clone();
+                    let app_ren = app.clone();
+                    let app_fork = app.clone();
+                    let app_arch = app.clone();
+                    let app_del = app.clone();
+                    let r_target = r_open.clone();
+                    let r_ren = r_open.clone();
+                    let r_fork = r_open.clone();
+                    let tid_target = tid_open.clone();
+                    let pin_tid = tid_open.clone();
+                    let ren_tid = tid_open.clone();
+                    let fork_tid = tid_open.clone();
+                    let arch_tid = tid_open.clone();
+                    let del_tid = tid_open.clone();
+                    let split_target = split_tid.clone();
+                    let pop_target = pop_tid.clone();
+                    menu.item(PopupMenuItem::new(open_lbl).on_click(move |_, _, cx| {
+                        let _ = app_open.update(cx, |this, cx| {
+                            this.open_project_thread(
+                                r_target.clone(),
+                                Some(tid_target.clone()),
+                                false,
+                                false,
+                                cx,
+                            );
+                        });
+                    }))
+                    .item(PopupMenuItem::new(split_lbl).checked(is_split).on_click(
+                        move |_, _, cx| {
+                            let _ = app_split.update(cx, |this, cx| {
+                                this.toggle_split_pane_session(split_target.clone(), cx);
+                            });
+                        },
+                    ))
+                    .item(PopupMenuItem::new(pop_lbl).on_click(move |_, _, cx| {
+                        let _ = app_pop.update(cx, |this, cx| {
+                            this.popout_session_live(pop_target.clone(), cx);
+                        });
+                    }))
+                    .separator()
+                    .item(PopupMenuItem::new(pin_lbl).on_click(move |_, _, cx| {
+                        let _ = app_pin.update(cx, |this, cx| {
+                            this.toggle_pin_conversation(&pin_tid, cx);
+                        });
+                    }))
+                    .item(
+                        PopupMenuItem::new(rename_lbl).on_click(move |_, window, cx| {
+                            let _ = app_ren.update(cx, |this, cx| {
                                 this.open_project_thread(
-                                    r_target.clone(),
-                                    Some(tid_target.clone()),
+                                    r_ren.clone(),
+                                    Some(ren_tid.clone()),
                                     false,
                                     false,
                                     cx,
                                 );
+                                this.start_rename_conversation(&ren_tid, window, cx);
                             });
-                        }))
-                        .item(PopupMenuItem::new(split_lbl).checked(is_split).on_click(
-                            move |_, _, cx| {
-                                let _ = app_split.update(cx, |this, cx| {
-                                    this.toggle_split_pane_session(split_target.clone(), cx);
-                                });
-                            },
-                        ))
-                        .item(PopupMenuItem::new(pop_lbl).on_click(move |_, _, cx| {
-                            let _ = app_pop.update(cx, |this, cx| {
-                                this.popout_session_live(pop_target.clone(), cx);
+                        }),
+                    )
+                    .item(PopupMenuItem::new(fork_lbl).on_click(move |_, window, cx| {
+                        let _ = app_fork.update(cx, |this, cx| {
+                            this.open_project_thread(
+                                r_fork.clone(),
+                                Some(fork_tid.clone()),
+                                false,
+                                false,
+                                cx,
+                            );
+                            this.fork_conversation(&fork_tid, window, cx);
+                        });
+                    }))
+                    .item(PopupMenuItem::new(archive_lbl).on_click(move |_, _, cx| {
+                        let _ = app_arch.update(cx, |this, cx| {
+                            this.toggle_archive_conversation(&arch_tid, cx);
+                        });
+                    }))
+                    .separator()
+                    .item(
+                        PopupMenuItem::element(move |_, _| {
+                            div()
+                                .h_flex()
+                                .items_center()
+                                .gap(px(6.))
+                                .text_color(rgb(danger_fg))
+                                .child(
+                                    Icon::new(Glyph::Trash)
+                                        .size(px(13.))
+                                        .text_color(rgb(danger_fg)),
+                                )
+                                .child(delete_lbl.to_string())
+                        })
+                        .on_click(move |_, window, cx| {
+                            let _ = app_del.update(cx, |this, cx| {
+                                this.delete_conversation(&del_tid, window, cx);
                             });
-                        }))
-                    },
-                )
+                        }),
+                    )
+                })
             })
     }
 
@@ -2820,7 +2909,10 @@ impl PiDesktopApp {
                 )
             })
             .collect();
-        let delete_label = self.tr("删除会话", "Delete session");
+        let delete_label = self.tr("删除会话…", "Delete session…");
+        let is_confirming_delete =
+            self.overlay_ui.confirm_delete_session_id.as_deref() == Some(entry.id.as_str());
+        let danger_fg = c.workflow_error;
         let row_executing = self.is_session_executing(&entry.id);
         let row_needs_approval = self.session_needs_approval(&entry.id);
         let row_unread = self.unread_completed_sessions.contains(&entry.id)
@@ -3074,7 +3166,7 @@ impl PiDesktopApp {
                             .icon(Glyph::Ellipsis)
                             .disabled(row_executing)
                             .accessibility_label(self.tr("会话操作", "Session actions"))
-                            .dropdown_menu_with_anchor(Anchor::BottomRight, move |menu, _, _| {
+                            .dropdown_menu_with_anchor(Anchor::TopRight, move |menu, _, _| {
                                 let pin_app = app.clone();
                                 let rename_app = app.clone();
                                 let tag_app = app.clone();
@@ -3180,11 +3272,31 @@ impl PiDesktopApp {
                                         });
                                     },
                                 ))
+                                .separator()
                                 .item(
-                                    PopupMenuItem::new(delete_label).on_click(
-                                        move |_, window, cx| {
+                                    PopupMenuItem::element(move |_, _| {
+                                        div()
+                                            .h_flex()
+                                            .items_center()
+                                            .gap(px(6.))
+                                            .text_color(rgb(danger_fg))
+                                            .child(
+                                                Icon::new(Glyph::Trash)
+                                                    .size(px(13.))
+                                                    .text_color(rgb(danger_fg)),
+                                            )
+                                            .child(delete_label.to_string())
+                                    })
+                                    .on_click(
+                                        move |_, _window, cx| {
                                             let _ = del_app.update(cx, |this, cx| {
-                                                this.delete_conversation(&del_target, window, cx);
+                                                this.overlay_ui.confirm_delete_session_id =
+                                                    Some(del_target.clone());
+                                                this.notify_domains(
+                                                    crate::ui_state::DOMAIN_SIDEBAR,
+                                                    cx,
+                                                );
+                                                cx.notify();
                                             });
                                         },
                                     ),
@@ -3192,6 +3304,63 @@ impl PiDesktopApp {
                             }),
                     ),
             )
+            .when(is_confirming_delete, |col| {
+                let confirm_sid = entry.id.clone();
+                col.child(
+                    div()
+                        .ml(px(8.))
+                        .mr(px(4.))
+                        .mt(px(2.))
+                        .px(px(8.))
+                        .py(px(5.))
+                        .rounded(px(7.))
+                        .border_1()
+                        .border_color(rgba(c.destructive_border))
+                        .bg(rgba(c.destructive_surface))
+                        .h_flex()
+                        .flex_wrap()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(6.))
+                        .child(
+                            div()
+                                .text_size(px(11.))
+                                .font_medium()
+                                .text_color(rgb(c.workflow_error))
+                                .child(self.tr("确认永久删除该会话？", "Delete this session?")),
+                        )
+                        .child(
+                            div()
+                                .h_flex()
+                                .items_center()
+                                .gap(px(4.))
+                                .child(
+                                    Button::new(format!("cancel-del-sess-{}", entry.id))
+                                        .ghost()
+                                        .xsmall()
+                                        .child(self.tr("取消", "Cancel"))
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.overlay_ui.confirm_delete_session_id = None;
+                                            this.notify_domains(
+                                                crate::ui_state::DOMAIN_SIDEBAR,
+                                                cx,
+                                            );
+                                            cx.notify();
+                                        })),
+                                )
+                                .child(
+                                    Button::new(format!("confirm-del-sess-{}", entry.id))
+                                        .danger()
+                                        .xsmall()
+                                        .child(self.tr("确认删除", "Delete"))
+                                        .on_click(cx.listener(move |this, _, window, cx| {
+                                            this.overlay_ui.confirm_delete_session_id = None;
+                                            this.delete_conversation(&confirm_sid, window, cx);
+                                        })),
+                                ),
+                        ),
+                )
+            })
             .when(!row_tags.is_empty(), |col| {
                 let sid = entry.id.clone();
                 col.child(div().pl(px(8.)).h_flex().flex_wrap().gap(px(2.)).children(

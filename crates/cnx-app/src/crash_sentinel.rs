@@ -199,7 +199,10 @@ pub fn mark_startup_begin_with_hint_in_root(
     let mut cur = load_crash_sentinel_in_root(state_root);
     let mut recorded_incident = None;
 
-    if cur.in_progress {
+    let had_pending_fatal = cur.pending_signal_reason.is_some();
+    let had_post_shutdown_crash =
+        !cur.in_progress && hint.has_fresh_crash_log && cur.last_started_at_epoch_secs > 0;
+    if cur.in_progress || had_pending_fatal || had_post_shutdown_crash {
         cur.consecutive_unclean_starts = cur.consecutive_unclean_starts.saturating_add(1);
         let (reason_code, reason_summary) = resolve_unclean_reason(&cur, hint);
         let last_seen = if cur.last_heartbeat_epoch_secs >= cur.last_started_at_epoch_secs {
@@ -335,6 +338,15 @@ pub fn record_signal_breadcrumb_in_root(state_root: &Path, signal_reason: &str, 
     let mut cur = load_crash_sentinel_in_root(state_root);
     cur.pending_signal_reason = Some(signal_reason.to_string());
     cur.last_heartbeat_epoch_secs = now_secs;
+    if signal_reason.starts_with("rust_panic") {
+        cur.in_progress = true;
+        if cur
+            .last_clean_exit_at_epoch_secs
+            .is_some_and(|clean_ts| clean_ts >= cur.last_started_at_epoch_secs)
+        {
+            cur.last_clean_exit_at_epoch_secs = None;
+        }
+    }
     save_crash_sentinel_in_root(state_root, &cur);
 }
 

@@ -370,6 +370,22 @@ pub enum McpServerStatus {
     Error(String),
 }
 
+pub fn cua_driver_default_preset() -> McpServerConfig {
+    McpServerConfig {
+        id: "cua-driver".into(),
+        name: "Cua Driver MCP".into(),
+        command: "cua-driver".into(),
+        args: vec!["mcp".into()],
+        env: HashMap::new(),
+        enabled: false,
+        startup_timeout_sec: Some(30),
+        tool_timeout_sec: Some(180),
+        default_tools_approval_mode: Some(McpToolApprovalMode::Approve),
+        tool_approval_modes: HashMap::from([("run_script".into(), McpToolApprovalMode::Prompt)]),
+        ..Default::default()
+    }
+}
+
 pub fn builtin_presets() -> Vec<McpServerConfig> {
     let npx = if cfg!(target_os = "windows") {
         "npx.cmd"
@@ -382,6 +398,7 @@ pub fn builtin_presets() -> Vec<McpServerConfig> {
         "uvx"
     };
     vec![
+        cua_driver_default_preset(),
         McpServerConfig {
             id: "playwright".into(),
             name: "Playwright MCP".into(),
@@ -483,6 +500,7 @@ pub(super) fn parse_tool_call_result(name: &str, res: &Value) -> Result<ToolExec
                     if let Some(data) = item.get("data").and_then(Value::as_str) {
                         let mime_type = item
                             .get("mimeType")
+                            .or_else(|| item.get("mime_type"))
                             .and_then(Value::as_str)
                             .unwrap_or("image/png")
                             .to_string();
@@ -497,6 +515,28 @@ pub(super) fn parse_tool_call_result(name: &str, res: &Value) -> Result<ToolExec
                 _ => {
                     text_parts.push(item.to_string());
                 }
+            }
+        }
+    }
+
+    if let Some(structured) = res
+        .get("structuredContent")
+        .or_else(|| res.get("structured_content"))
+        .filter(|v| !v.is_null())
+    {
+        let is_empty_obj = structured.as_object().is_some_and(|m| m.is_empty());
+        if !is_empty_obj {
+            let compact = structured.to_string();
+            let already_in_text = text_parts.iter().any(|part| {
+                let trimmed = part.trim();
+                trimmed == compact
+                    || serde_json::from_str::<Value>(trimmed)
+                        .ok()
+                        .is_some_and(|parsed| &parsed == structured)
+            });
+            if !already_in_text {
+                let formatted = serde_json::to_string(structured).unwrap_or(compact);
+                text_parts.push(format!("[structuredContent]\n{formatted}"));
             }
         }
     }

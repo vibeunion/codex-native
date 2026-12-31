@@ -172,16 +172,7 @@ impl GlobalAbortHotkey {
 }
 
 pub fn extract_automation_action(tool_name: &str, arguments: &serde_json::Value) -> Option<String> {
-    if !matches!(tool_name, "browser" | "desktop") {
-        return None;
-    }
-    let action = arguments
-        .get("action")
-        .and_then(|v| v.as_str())
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .unwrap_or("run");
-    Some(action.to_string())
+    permissions::extract_automation_action_impl(tool_name, arguments)
 }
 
 pub fn should_show_floating_stop_bar(
@@ -492,6 +483,14 @@ mod tests {
         assert_eq!(
             extract_automation_action("desktop", &json!({})),
             Some("run".into())
+        );
+        assert_eq!(
+            extract_automation_action("mcp__cua-driver__get_window_state", &json!({"pid": 42})),
+            Some("get_window_state".into())
+        );
+        assert_eq!(
+            extract_automation_action("mcp__cua-driver__computer", &json!({"action": "set_value"})),
+            Some("set_value".into())
         );
         assert_eq!(
             extract_automation_action("bash", &json!({"command": "ls"})),

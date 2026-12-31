@@ -141,8 +141,10 @@ pub use cross_import::{
     CrossToolImportSummary, ImportedPromptCommand, ImportedSkillFile,
 };
 pub use custom_prompts::{
-    extract_template_variables, render_prompt_template, save_workspace_prompt_template,
-    CustomPromptTemplate,
+    builtin_cua_prompt_templates, discover_custom_prompts_with_builtins,
+    extract_template_variables, format_cua_templates_catalog_markdown, install_builtin_cua_prompts,
+    render_prompt_template, resolve_cua_subcommand_slug, save_workspace_prompt_template,
+    CustomPromptTemplate, CUA_COMPUTER_USE_SKILL_ID,
 };
 pub use dev_server::{DevServerManager, DevServerPreset, DevServerSnapshot};
 pub use devcontainer::{
@@ -237,10 +239,11 @@ pub use remote_sandbox::{
 };
 pub use runtime::{
     assess_tool_approval_risk, desktop_approval_key, evaluate_tool_policy,
-    evaluate_tool_policy_full, evaluate_tool_policy_with_rules, normalize_desktop_app_id,
-    suggest_command_prefix, ApprovalRiskAssessment, ApprovalRiskLevel, ApprovalRule,
-    ApprovalRuleAction, ApprovalRuleScope, ApprovalRuleSource, EngineSelection, PolicyProfile,
-    RuntimeCapabilities, ToolApprovalDecision, ToolPolicyVerdict,
+    evaluate_tool_policy_full, evaluate_tool_policy_with_rules, is_cua_driver_write_call,
+    is_desktop_write_action, normalize_desktop_app_id, suggest_command_prefix,
+    ApprovalRiskAssessment, ApprovalRiskLevel, ApprovalRule, ApprovalRuleAction, ApprovalRuleScope,
+    ApprovalRuleSource, EngineSelection, PolicyProfile, RuntimeCapabilities, ToolApprovalDecision,
+    ToolPolicyVerdict,
 };
 pub use sandbox::{
     detect_sandbox_enforcement, is_sandbox_degraded, sandbox_status_summary, SandboxBackend,
@@ -339,7 +342,7 @@ pub use cnx_policy::{
     OutboundSubmissionKind, OutboundSubmissionPreview, AUTO_REVIEW_RECEIPT_BADGE,
 };
 pub use cnx_protocol::{
-    classify_subprocess_exit_code, configure_isolated_companion_command,
+    classify_subprocess_exit_code, configure_isolated_companion_command, cua_env,
     effective_session_initiator, format_subprocess_exit_diagnostic, is_default_new_task_title,
     next_numbered_fork_title, strip_fork_title_suffix, MessageSemanticKind, ReplyLanguage,
     SessionInitiator, SessionLifecycleState, SidebarSourceFilter, SubprocessCrashKind,

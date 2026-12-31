@@ -49,7 +49,8 @@ use std::collections::{HashMap, HashSet};
 #[cfg(test)]
 use std::fs;
 pub use storage::{
-    deserialize_session_compact, serialize_session_compact, state_root, validate_endpoint,
+    deserialize_session_compact, normalize_workspace_identity_path, same_workspace_identity,
+    serialize_session_compact, state_root, validate_endpoint, workspace_identity_key,
     ProjectRegistry, ProjectRegistryEntry, ProjectRegistryStore, SavedDesktop, SavedDesktopMeta,
     SessionSaveOp, SessionSummary, Store,
 };

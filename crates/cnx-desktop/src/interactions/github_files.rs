@@ -1840,11 +1840,25 @@ impl PiDesktopApp {
             let following = event.is_following_tail;
             let scrolled = event.is_scrolled;
             let _ = weak.update(cx, |this, cx| {
-                if this.scroll_ui.scroll_pinned != following {
-                    this.scroll_ui.scroll_pinned = following;
-                    this.notify_transcript(cx);
-                }
                 if scrolled {
+                    if !following && this.scroll_ui.scroll_pinned {
+                        this.scroll_ui.scroll_pinned = false;
+                        if this.overlay_ui.paused_follow_anchor_count.is_none() {
+                            this.overlay_ui.paused_follow_anchor_count =
+                                Some(this.session.messages.len());
+                        }
+                        this.scroll_ui
+                            .transcript_list
+                            .set_follow_mode(gpui::FollowMode::Normal);
+                        this.notify_transcript(cx);
+                    } else if following && !this.scroll_ui.scroll_pinned {
+                        this.scroll_ui.scroll_pinned = true;
+                        this.overlay_ui.paused_follow_anchor_count = None;
+                        this.scroll_ui
+                            .transcript_list
+                            .set_follow_mode(gpui::FollowMode::Tail);
+                        this.notify_transcript(cx);
+                    }
                     this.note_transcript_user_scroll(cx);
                 }
             });

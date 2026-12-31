@@ -373,7 +373,6 @@ impl PiDesktopApp {
                     self.close_floating_hud(cx);
                 }
                 if is_error {
-                    self.transcript_ui.expanded_tools.insert(id.clone());
                     if name == "desktop" {
                         self.aux_ui.permissions_report =
                             cnx_runtime::tools::desktop::check_permissions();
@@ -1480,6 +1479,14 @@ impl PiDesktopApp {
         else {
             return;
         };
+        let auto_expected = cnx_protocol::clean_session_title_text(first_user.trim(), 48);
+        let raw_prefix: String = first_user.trim().chars().take(48).collect();
+        if !cnx_protocol::is_default_new_task_title(cur_title)
+            && cur_title != auto_expected
+            && cur_title != raw_prefix
+        {
+            return;
+        }
         let last_assistant = target
             .messages
             .iter()

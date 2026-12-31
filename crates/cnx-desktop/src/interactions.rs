@@ -559,19 +559,14 @@ impl PiDesktopApp {
         push_nav_history(&mut self.overlay_ui.nav_back_stack, &self.session.id);
         self.overlay_ui.nav_forward_stack.clear();
         self.workflow_pane = None;
-        // Keep an unsent composer draft when the user clicks "New thread" while still on a
-        // blank conversation (for example after hopping to another page and back).
-        let carried_draft = if self.session.messages.is_empty() {
-            let value = self.input_state.read(cx).value().to_string();
-            (!value.trim().is_empty()).then_some(value)
+        let live_input = self.input_state.read(cx).value().to_string();
+        if live_input.trim().is_empty() {
+            self.draft_state.drafts.remove(&self.session.id);
         } else {
-            None
-        };
-        let carry_from = if self.session.messages.is_empty() {
-            Some(self.session.id.clone())
-        } else {
-            None
-        };
+            self.draft_state
+                .drafts
+                .insert(self.session.id.clone(), live_input);
+        }
         let mut fresh = Session::new(desktop_state::new_id(), self.t().new_conversation);
         fresh.set_engine(self.preferences.engine);
         let prev = std::mem::replace(&mut self.session, fresh);
@@ -587,6 +582,7 @@ impl PiDesktopApp {
             );
             self.session_history.insert(prev.id.clone(), prev);
         }
+        self.prune_ephemeral_blank_draft_sessions();
         self.session_summaries.insert(
             self.session.id.clone(),
             desktop_state::SessionSummary::from_session(&self.session),
@@ -612,37 +608,12 @@ impl PiDesktopApp {
             },
         );
         self.restore_task_state();
-        if let Some(old_id) = carry_from {
-            let new_id = self.session.id.clone();
-            if let Some(v) = self.draft_state.draft_skills.remove(&old_id) {
-                self.draft_state.draft_skills.insert(new_id.clone(), v);
-            }
-            if let Some(v) = self.draft_state.draft_files.remove(&old_id) {
-                self.draft_state.draft_files.insert(new_id.clone(), v);
-            }
-            if let Some(v) = self.draft_state.draft_images.remove(&old_id) {
-                self.draft_state.draft_images.insert(new_id.clone(), v);
-            }
-            if let Some(v) = self.draft_state.draft_pasted_snippets.remove(&old_id) {
-                self.draft_state
-                    .draft_pasted_snippets
-                    .insert(new_id.clone(), v);
-            }
-        }
-        if let Some(draft) = carried_draft {
-            self.draft_state
-                .drafts
-                .insert(self.session.id.clone(), draft.clone());
-            self.input_state.update(cx, |input, cx| {
-                input.set_value(draft, window, cx);
-                input.focus(window, cx);
-            });
-        } else {
-            self.input_state.update(cx, |input, cx| {
-                input.clean(window, cx);
-                input.focus(window, cx);
-            });
-        }
+        self.draft_state.drafts.remove(&self.session.id);
+        self.input_state.update(cx, |input, cx| {
+            input.clean(window, cx);
+            input.set_value("", window, cx);
+            input.focus(window, cx);
+        });
         self.aux_ui
             .thread_notes_input
             .update(cx, |inp, cx| inp.set_value("", window, cx));

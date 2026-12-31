@@ -2039,7 +2039,9 @@ fn writable_tools_for_worktree(
     };
 
     let lsp_mgr = Arc::new(crate::lsp::LspManager::new(wt_path));
-    let read_tracker = Arc::new(crate::tools::file_guard::FileReadTracker::new());
+    let read_tracker = Arc::new(crate::tools::file_guard::FileReadTracker::for_workspace(
+        wt_path,
+    ));
     register_if_allowed(Arc::new(
         crate::tools::fs::ReadFileTool::new(wt_path.to_path_buf())
             .with_read_tracker(Arc::clone(&read_tracker)),

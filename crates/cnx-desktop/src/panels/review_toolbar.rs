@@ -228,7 +228,7 @@ impl PiDesktopApp {
                             Button::new("review-prev-hunk-btn")
                                 .ghost()
                                 .xsmall()
-                                .child("↑ Hunk")
+                                .child(self.tr("↑ 上一处", "↑ Hunk"))
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     this.step_review_hunk(-1, cx);
                                 })),
@@ -237,7 +237,7 @@ impl PiDesktopApp {
                             Button::new("review-next-hunk-btn")
                                 .ghost()
                                 .xsmall()
-                                .child("↓ Hunk")
+                                .child(self.tr("↓ 下一处", "↓ Hunk"))
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     this.step_review_hunk(1, cx);
                                 })),
@@ -418,7 +418,7 @@ impl PiDesktopApp {
                                             .primary()
                                             .xsmall()
                                             .disabled(busy)
-                                            .child("Continue")
+                                            .child(self.tr("继续变基", "Continue"))
                                             .on_click(cx.listener(|this, _, _, cx| {
                                                 this.rebase_continue_or_abort_action(false, cx);
                                             })),
@@ -428,7 +428,7 @@ impl PiDesktopApp {
                                             .danger()
                                             .xsmall()
                                             .disabled(busy)
-                                            .child("Abort")
+                                            .child(self.tr("中止变基", "Abort"))
                                             .on_click(cx.listener(|this, _, _, cx| {
                                                 this.rebase_continue_or_abort_action(true, cx);
                                             })),
@@ -507,7 +507,7 @@ impl PiDesktopApp {
                                                 .ghost()
                                                 .xsmall()
                                                 .disabled(busy)
-                                                .child("All Ours")
+                                                .child(self.tr("全部保留当前", "All Ours"))
                                                 .on_click(cx.listener(move |this, _, _, cx| {
                                                     this.resolve_conflict_file_action(
                                                         p_ours.clone(),
@@ -521,7 +521,7 @@ impl PiDesktopApp {
                                                 .ghost()
                                                 .xsmall()
                                                 .disabled(busy)
-                                                .child("All Theirs")
+                                                .child(self.tr("全部采用传入", "All Theirs"))
                                                 .on_click(cx.listener(move |this, _, _, cx| {
                                                     this.resolve_conflict_file_action(
                                                         p_theirs.clone(),
@@ -564,7 +564,7 @@ impl PiDesktopApp {
                                                         .ghost()
                                                         .xsmall()
                                                         .disabled(busy)
-                                                        .child("Ours")
+                                                        .child(self.tr("保留当前", "Ours"))
                                                         .on_click(cx.listener(move |this, _, _, cx| {
                                                             this.resolve_conflict_hunk_action(
                                                                 cp1.clone(),
@@ -579,7 +579,7 @@ impl PiDesktopApp {
                                                         .ghost()
                                                         .xsmall()
                                                         .disabled(busy)
-                                                        .child("Theirs")
+                                                        .child(self.tr("采用传入", "Theirs"))
                                                         .on_click(cx.listener(move |this, _, _, cx| {
                                                             this.resolve_conflict_hunk_action(
                                                                 cp2.clone(),
@@ -594,7 +594,7 @@ impl PiDesktopApp {
                                                         .ghost()
                                                         .xsmall()
                                                         .disabled(busy)
-                                                        .child("Both")
+                                                        .child(self.tr("合并保留", "Both"))
                                                         .on_click(cx.listener(move |this, _, _, cx| {
                                                             this.resolve_conflict_hunk_action(
                                                                 cp3.clone(),
@@ -1017,9 +1017,8 @@ impl PiDesktopApp {
         let controls = div()
             .id("review-diff-controls-scroll")
             .v_flex()
-            .flex_shrink(1.)
-            .min_h_0()
-            .max_h(relative(0.45))
+            .flex_shrink_0()
+            .max_h(px(172.))
             .min_w_0()
             .overflow_y_scroll()
             .child(controls_inner);
@@ -1241,7 +1240,7 @@ impl PiDesktopApp {
                     .child(trigger_text)
                     .child(Icon::new(Glyph::ChevronDown).size(px(11.))),
             )
-            .dropdown_menu_with_anchor(Anchor::BottomRight, move |mut menu, _, _| {
+            .dropdown_menu_with_anchor(Anchor::TopRight, move |mut menu, _, _| {
                 let mut entries = vec![
                     (RightPanelTab::Worktrees, "Worktrees".to_string()),
                     (RightPanelTab::Problems, problems_lbl.clone()),

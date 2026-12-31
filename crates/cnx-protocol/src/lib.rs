@@ -1,6 +1,7 @@
 #[cfg(not(any(feature = "codex-harness", feature = "cnx-native")))]
 compile_error!("Enable at least one runtime feature: codex-harness or cnx-native");
 
+pub mod cua_env;
 pub mod deployment;
 pub mod git_env;
 pub mod identity;

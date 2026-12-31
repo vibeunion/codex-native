@@ -71,12 +71,6 @@ impl PiDesktopApp {
             self.tr("停止语音输入", "Stop voice input").to_string()
         } else if voice_transcribing {
             self.tr("正在转写", "Transcribing").to_string()
-        } else if let Some(error) = voice_error.as_ref() {
-            format!(
-                "{}: {}",
-                self.tr("语音输入不可用", "Voice input unavailable"),
-                error
-            )
         } else {
             self.tr("语音输入", "Voice input").to_string()
         };
@@ -549,11 +543,6 @@ impl PiDesktopApp {
                     "Terminal panel is open: click the input to keep typing, or press Ctrl+J to close it",
                 )
             })
-        } else if self.run_error.is_some() {
-            Some(self.tr(
-                "错误提示显示中：点击输入框即可继续输入，或关闭错误提示",
-                "An error notice is shown: click the input to keep typing, or dismiss it",
-            ))
         } else {
             None
         };
@@ -596,6 +585,44 @@ impl PiDesktopApp {
                                     )
                                 },
                             )
+                            .when_some(voice_error.clone(), |s, err_msg| {
+                                s.child(
+                                    div()
+                                        .id("composer-voice-error-banner")
+                                        .w_full()
+                                        .mb(px(4.))
+                                        .px(px(8.))
+                                        .py(px(5.))
+                                        .rounded(px(6.))
+                                        .border_1()
+                                        .border_color(rgba(c.destructive_border))
+                                        .bg(rgba(c.destructive_surface))
+                                        .h_flex()
+                                        .items_center()
+                                        .justify_between()
+                                        .gap(px(8.))
+                                        .child(
+                                            div()
+                                                .flex_1()
+                                                .min_w_0()
+                                                .text_size(self.ui_text(11.5))
+                                                .text_color(rgb(c.workflow_error))
+                                                .child(err_msg),
+                                        )
+                                        .child(
+                                            Button::new("composer-voice-error-dismiss")
+                                                .ghost()
+                                                .xsmall()
+                                                .child(self.tr("关闭", "Dismiss"))
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    this.native_ui.voice_status =
+                                                        voice_input::VoiceStatus::Idle;
+                                                    this.notify_composer(cx);
+                                                    cx.notify();
+                                                })),
+                                        ),
+                                )
+                            })
                             .when_some(composer_hint, |s, hint| {
                                 s.child(
                                     div()
@@ -1898,7 +1925,7 @@ impl PiDesktopApp {
                                                                         {
                                                                             let toggle_app = app.clone();
                                                                             let try_lbl = if is_zh {
-                                                                                "仅本会话试用 (Try in this thread)"
+                                                                                "仅本会话试用（不影响全局默认）"
                                                                             } else {
                                                                                 "Try in this thread (keep saved default)"
                                                                             };
@@ -2217,14 +2244,23 @@ impl PiDesktopApp {
                                                         let ring_img = crate::brand_icons::context_ring_svg_image(pct, ring_rgb, is_dark);
                                                         let mcp_list = self.mcp_manager.server_summaries();
                                                         let mcp_connected = mcp_list.iter().filter(|s| s.3).count();
-                                                        let tip = format!(
-                                                            "{} / {} tokens ({pct}%) · ~${:.4} · MCP {mcp_connected}/{} ({})",
-                                                            compact_token_count(ctx_usage.estimated_tokens),
-                                                            compact_token_count(ctx_usage.context_window),
-                                                            ctx_usage.estimated_cost_usd,
-                                                            mcp_list.len(),
-                                                            self.tr("点击展开上下文透视", "Click to inspect context")
-                                                        );
+                                                        let used_compact = compact_token_count(ctx_usage.estimated_tokens);
+                                                        let win_compact = compact_token_count(ctx_usage.context_window);
+                                                        let used_num = used_compact.trim_end_matches(" tok");
+                                                        let win_num = win_compact.trim_end_matches(" tok");
+                                                        let tip = if is_zh {
+                                                            format!(
+                                                                "上下文 {used_num} / {win_num}（{pct}%） · ~${:.4} · 扩展服务 {mcp_connected}/{}（点击展开上下文透视）",
+                                                                ctx_usage.estimated_cost_usd,
+                                                                mcp_list.len(),
+                                                            )
+                                                        } else {
+                                                            format!(
+                                                                "{used_num} / {win_num} tokens ({pct}%) · ~${:.4} · MCP {mcp_connected}/{} (Click to inspect context)",
+                                                                ctx_usage.estimated_cost_usd,
+                                                                mcp_list.len(),
+                                                            )
+                                                        };
                                                         row.child(
                                                             Button::new("composer-context-usage")
                                                                 .ghost()

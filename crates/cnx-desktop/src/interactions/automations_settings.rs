@@ -371,6 +371,7 @@ impl PiDesktopApp {
                     for event in events {
                         this.apply_voice_event(event, window, cx);
                     }
+                    this.notify_composer(cx);
                     cx.notify();
                 })
                 .is_err()
@@ -419,6 +420,11 @@ impl PiDesktopApp {
                 self.overlay_ui.voice_recording_started_at = None;
                 let message =
                     voice_input::localize_voice_error(&error, self.language == Language::Chinese);
+                tracing::error!(
+                    raw_error = %error,
+                    localized = %message,
+                    "Voice input worker reported transcription error"
+                );
                 self.native_ui.voice_status = voice_input::VoiceStatus::Error(message.clone());
                 self.status_message = message.clone();
                 self.push_toast(
@@ -1517,8 +1523,27 @@ impl PiDesktopApp {
 
     pub fn import_codex_mcp_servers(&mut self, cx: &mut Context<Self>) {
         let codex_home = cnx_runtime::codex_config::default_codex_dir();
+        let gemini_home =
+            cnx_runtime::workspace_context::user_home_dir().map(|h| h.join(".gemini"));
         let ws = self.active_workspace_dir();
         let mut discovered = cnx_runtime::mcp::discover_all_mcp_servers(&ws, codex_home.as_deref());
+        if let Some(ref gh) = gemini_home {
+            let agy_discovered = cnx_runtime::mcp::discover_antigravity_mcp_servers(gh);
+            for srv in agy_discovered.servers {
+                if !discovered
+                    .servers
+                    .iter()
+                    .any(|e| e.id == srv.id || e.name == srv.name)
+                {
+                    discovered.servers.push(srv);
+                }
+            }
+            for skipped in agy_discovered.skipped_private {
+                if !discovered.skipped_private.contains(&skipped) {
+                    discovered.skipped_private.push(skipped);
+                }
+            }
+        }
         if let Some(ref snap) = self.codex_eco.codex_plugins {
             for srv in snap.active_mcp_servers_with_user_configs(
                 &self.preferences.codex_plugin_overrides,
@@ -1536,8 +1561,8 @@ impl PiDesktopApp {
         if discovered.servers.is_empty() && discovered.skipped_private.is_empty() {
             self.mcp_ui.mcp_notice = self
                 .tr(
-                    "~/.codex/config.toml 或工作区 .mcp.json 中未发现 MCP 配置",
-                    "No MCP entries found in ~/.codex/config.toml or workspace .mcp.json",
+                    "~/.codex、~/.gemini 或工作区 .mcp.json 中未发现 MCP 配置",
+                    "No MCP entries found in ~/.codex, ~/.gemini, or workspace .mcp.json",
                 )
                 .into();
             cx.notify();
@@ -1559,15 +1584,15 @@ impl PiDesktopApp {
         self.mcp_ui.mcp_notice = if self.language == Language::Chinese {
             if skipped > 0 {
                 format!(
-                    "已同步导入 {added} 个 MCP 服务（已自动跳过 {skipped} 个 ChatGPT 私有宿主项）"
+                    "已同步导入 {added} 个 MCP 服务（含 ~/.codex 与 Antigravity ~/.gemini，已跳过 {skipped} 个私有宿主项）"
                 )
             } else {
-                format!("已同步导入 {added} 个 MCP 服务")
+                format!("已同步导入 {added} 个 MCP 服务（含 ~/.codex 与 Antigravity ~/.gemini）")
             }
         } else if skipped > 0 {
-            format!("Imported {added} MCP server(s) ({skipped} private host item(s) skipped)")
+            format!("Imported {added} MCP server(s) from ~/.codex & ~/.gemini ({skipped} private host item(s) skipped)")
         } else {
-            format!("Imported {added} MCP server(s) from Codex & workspace config")
+            format!("Imported {added} MCP server(s) from ~/.codex, ~/.gemini & workspace config")
         };
         self.persist_active_session();
         cx.notify();
@@ -2146,23 +2171,55 @@ impl PiDesktopApp {
 
     #[cfg(feature = "codex-harness")]
     pub fn redetect_codex_engine_action(&mut self, cx: &mut Context<Self>) {
+        if self.native_ui.codex_engine_probing || self.native_ui.codex_engine_installing {
+            return;
+        }
+        self.native_ui.codex_engine_probing = true;
+        self.notify_domains(crate::ui_state::DOMAIN_SETTINGS, cx);
+        cx.notify();
         let probe = cx
             .background_executor()
             .spawn(async move { cnx_runtime::detect_codex_engine() });
         cx.spawn(async move |this, cx| {
             let status = probe.await;
             let _ = this.update(cx, |this, cx| {
+                this.native_ui.codex_engine_probing = false;
                 let is_zh = this.language == Language::Chinese;
                 let summary = status.summary_label(is_zh);
+                let path_detail = status
+                    .binary_path
+                    .as_ref()
+                    .map(|p| format!(" ({})", p.display()))
+                    .unwrap_or_default();
+                let installed = status.installed;
                 this.native_ui.codex_engine_status = status;
                 this.native_ui.codex_engine_probed = true;
                 this.native_ui.codex_engine_notice_error = None;
                 *this.caches.marketplace_view_cache.borrow_mut() = None;
-                this.status_message = if is_zh {
-                    format!("Codex 内核状态已刷新：{summary}")
+                let msg = if installed {
+                    if is_zh {
+                        format!("探测完成：{summary}{path_detail}")
+                    } else {
+                        format!("Probe complete: {summary}{path_detail}")
+                    }
+                } else if is_zh {
+                    "未探测到本地 Codex 内核二进制；可点击「一键安装内核」或切换至内置内核继续使用。".to_string()
                 } else {
-                    format!("Codex engine status refreshed: {summary}")
+                    "No local Codex engine binary found; click Install Kernel or use the built-in runtime.".to_string()
                 };
+                this.status_message = msg.clone();
+                this.push_toast(
+                    if installed {
+                        crate::toast_stack::ToastKind::Success
+                    } else {
+                        crate::toast_stack::ToastKind::Warning
+                    },
+                    this.tr("Codex 内核探测结果", "Codex Engine Probe")
+                        .to_string(),
+                    Some(msg),
+                    cx,
+                );
+                this.notify_domains(crate::ui_state::DOMAIN_SETTINGS, cx);
                 cx.notify();
             });
         })

@@ -48,11 +48,15 @@ pub fn check_permissions() -> DesktopPermissionsReport {
                 can_request: false,
                 can_open_settings: false,
             },
+            super::cua_driver_permission_item(),
         ],
     }
 }
 
-pub fn request_permission(_permission_id: &str) -> Result<DesktopPermissionsReport> {
+pub fn request_permission(permission_id: &str) -> Result<DesktopPermissionsReport> {
+    if permission_id == "cua_driver" {
+        super::request_cua_driver_permission()?;
+    }
     Ok(check_permissions())
 }
 

@@ -48,7 +48,9 @@ pub fn is_plan_mode_readonly_tool(name: &str) -> bool {
             | "delegate"
             | "delegate_subagent"
             | "delegate_agents"
-    )
+    ) || cnx_protocol::cua_env::extract_cua_driver_remote_tool(name).is_some_and(|remote| {
+        cnx_protocol::cua_env::is_cua_driver_read_only_remote_tool(remote, &serde_json::Value::Null)
+    })
 }
 
 pub(crate) fn record_approval_receipt(tc: &ToolCall, decision: &str) {
@@ -171,6 +173,7 @@ pub(crate) async fn authorize_tool_call_with(
             "write_file" | "edit_file" | "apply_patch" | "lsp_rename" | "generate_image"
         ) || (tc.name == "desktop"
             && crate::runtime::is_desktop_write_action(&tc.arguments))
+            || crate::runtime::is_cua_driver_write_call(&tc.name, &tc.arguments)
             || (tc.name == "kb_flywheel"
                 && !matches!(
                     tc.arguments.get("action").and_then(|v| v.as_str()),

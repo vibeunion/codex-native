@@ -375,44 +375,71 @@ impl PiDesktopApp {
                         self.tr("Windows 安装与系统集成", "Windows installation"),
                         install_desc,
                         SettingsCommand::new(
-                            "install",
+                            "install-shortcuts-cmd",
                             settings_secondary_button(
                                 "install",
-                                self.tr("安装或修复快捷方式", "Install or repair shortcuts"),
+                                if self.native_ui.windows_shortcuts_installing {
+                                    self.tr("正在安装/修复…", "Repairing…")
+                                } else {
+                                    self.tr("安装或修复快捷方式", "Install or repair shortcuts")
+                                },
                                 Glyph::Download,
                                 self.ui_text(14.),
                             )
-                            .on_click(cx.listener(|_this, _, _, cx| {
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                if this.native_ui.windows_shortcuts_installing {
+                                    return;
+                                }
+                                this.native_ui.windows_shortcuts_installing = true;
+                                this.notify_domains(crate::ui_state::DOMAIN_SETTINGS, cx);
+                                cx.notify();
+                                let is_zh = this.language == Language::Chinese;
                                 let task = cx
                                     .background_executor()
-                                    .spawn(async move { installer::install(true) });
+                                    .spawn(async move { installer::repair_shortcuts_for_current_exe(is_zh) });
                                 cx.spawn(async move |this, cx| {
                                     let result = task.await;
                                     let _ = this.update(cx, |this, cx| {
+                                        this.native_ui.windows_shortcuts_installing = false;
                                         match result {
-                                            Ok(()) => {
+                                            Ok(summary_msg) => {
                                                 this.settings_ui.settings_error.clear();
-                                                this.native_ui.coreutils_status = installer::InstallInfo::new()
-                                                    .ok()
-                                                    .map(|info| {
-                                                        installer::windows_tools::detect_coreutils_status(
-                                                            &info.install_dir,
-                                                        )
-                                                    })
-                                                    .unwrap_or(
-                                                        installer::windows_tools::CoreutilsStatus::NotInstalled,
-                                                    );
-                                                this.status_message = this
-                                                    .tr(
-                                                        "Windows 安装与快捷方式已修复",
-                                                        "Windows installation and shortcuts repaired",
-                                                    )
-                                                    .to_string();
+                                                if let Ok(exe) = std::env::current_exe() {
+                                                    if let Some(dir) = exe.parent() {
+                                                        this.native_ui.coreutils_status =
+                                                            installer::windows_tools::detect_coreutils_status(dir);
+                                                    }
+                                                }
+                                                let msg = summary_msg;
+                                                this.status_message = msg.clone();
+                                                this.push_toast(
+                                                    crate::toast_stack::ToastKind::Success,
+                                                    this.tr("快捷方式已就绪", "Shortcuts Ready").to_string(),
+                                                    Some(msg),
+                                                    cx,
+                                                );
                                             }
                                             Err(error) => {
-                                                this.settings_ui.settings_error = error.to_string();
+                                                let msg = if this.language == Language::Chinese {
+                                                    format!(
+                                                        "安装或修复快捷方式失败：{error}。请检查系统开始菜单/桌面目录写入权限或安全软件拦截后重试。"
+                                                    )
+                                                } else {
+                                                    format!(
+                                                        "Failed to install or repair shortcuts: {error}. Check Start Menu / Desktop permissions and retry."
+                                                    )
+                                                };
+                                                this.settings_ui.settings_error = msg.clone();
+                                                this.push_toast(
+                                                    crate::toast_stack::ToastKind::Error,
+                                                    this.tr("快捷方式修复失败", "Shortcut Repair Failed")
+                                                        .to_string(),
+                                                    Some(msg),
+                                                    cx,
+                                                );
                                             }
                                         }
+                                        this.notify_domains(crate::ui_state::DOMAIN_SETTINGS, cx);
                                         cx.notify();
                                     });
                                 })
@@ -422,6 +449,7 @@ impl PiDesktopApp {
                             c,
                             self.preferences.reduced_motion,
                         )
+                        .disabled(self.native_ui.windows_shortcuts_installing)
                         .into_any_element(),
                         false,
                         c,
@@ -431,20 +459,58 @@ impl PiDesktopApp {
                         "Coreutils (microsoft/coreutils)",
                         self.native_ui.coreutils_status.status_summary(self.language),
                         SettingsCommand::new(
-                            "open-coreutils-repo",
+                            "open-coreutils-repo-cmd",
                             settings_secondary_button(
                                 "open-coreutils-repo",
                                 self.tr("项目主页", "Repository"),
                                 Glyph::ExternalLink,
                                 self.ui_text(14.),
                             )
+                            .tooltip(installer::windows_tools::COREUTILS_REPO_URL)
                             .on_click(cx.listener(|this, _, _, cx| {
-                                if let Err(err) = crate::open_external::open_external_url(
-                                    installer::windows_tools::COREUTILS_REPO_URL,
-                                ) {
-                                    this.settings_ui.settings_error = err.to_string();
-                                    cx.notify();
+                                let url = installer::windows_tools::COREUTILS_REPO_URL;
+                                match crate::open_external::open_external_url(url) {
+                                    Ok(()) => {
+                                        this.settings_ui.settings_error.clear();
+                                        let msg = if this.language == Language::Chinese {
+                                            format!("已在系统默认浏览器打开：{url}")
+                                        } else {
+                                            format!("Opened in default browser: {url}")
+                                        };
+                                        this.status_message = msg.clone();
+                                        this.push_toast(
+                                            crate::toast_stack::ToastKind::Info,
+                                            this.tr("正在打开项目主页", "Opening Repository")
+                                                .to_string(),
+                                            Some(msg),
+                                            cx,
+                                        );
+                                    }
+                                    Err(err) => {
+                                        cx.write_to_clipboard(gpui::ClipboardItem::new_string(
+                                            url.to_string(),
+                                        ));
+                                        let msg = if this.language == Language::Chinese {
+                                            format!(
+                                                "无法自动唤起默认浏览器（{err}），已将链接复制到剪贴板：{url}"
+                                            )
+                                        } else {
+                                            format!(
+                                                "Could not launch default browser ({err}); copied URL to clipboard: {url}"
+                                            )
+                                        };
+                                        this.settings_ui.settings_error = msg.clone();
+                                        this.push_toast(
+                                            crate::toast_stack::ToastKind::Error,
+                                            this.tr("打开浏览器失败", "Browser Launch Failed")
+                                                .to_string(),
+                                            Some(msg),
+                                            cx,
+                                        );
+                                    }
                                 }
+                                this.notify_domains(crate::ui_state::DOMAIN_SETTINGS, cx);
+                                cx.notify();
                             })),
                             CommandKind::Neutral,
                             c,
@@ -1219,7 +1285,7 @@ impl PiDesktopApp {
                 c,
                 self.preferences.reduced_motion,
             )
-            .w(px(208.))
+            .w(px(236.))
             .into_any_element(),
             false,
             c,
@@ -1277,8 +1343,12 @@ impl PiDesktopApp {
                                     Button::new("general-codex-redetect")
                                         .ghost()
                                         .small()
-                                        .disabled(installing)
-                                        .child(self.tr("重新探测", "Re-detect"))
+                                        .disabled(installing || self.native_ui.codex_engine_probing)
+                                        .child(if self.native_ui.codex_engine_probing {
+                                            self.tr("正在探测…", "Probing…")
+                                        } else {
+                                            self.tr("重新探测", "Re-detect")
+                                        })
                                         .on_click(cx.listener(|this, _, _, cx| {
                                             this.redetect_codex_engine_action(cx);
                                         })),
@@ -1646,8 +1716,12 @@ impl PiDesktopApp {
                                                             Button::new("settings-codex-redetect")
                                                                 .ghost()
                                                                 .small()
-                                                                .disabled(installing)
-                                                                .child(self.tr("重新探测", "Re-detect"))
+                                                                .disabled(installing || self.native_ui.codex_engine_probing)
+                                                                .child(if self.native_ui.codex_engine_probing {
+                                                                    self.tr("正在探测…", "Probing…")
+                                                                } else {
+                                                                    self.tr("重新探测", "Re-detect")
+                                                                })
                                                                 .on_click(cx.listener(
                                                                     |this, _, _, cx| {
                                                                         this.redetect_codex_engine_action(cx);
@@ -3189,6 +3263,43 @@ impl PiDesktopApp {
                                     this.preferences.install_updates_on_quit =
                                         !this.preferences.install_updates_on_quit;
                                     this.persist_active_session();
+                                    cx.notify();
+                                })),
+                        )
+                        .child(
+                            Button::new("settings-clean-legacy-hidden-dirs-btn")
+                                .ghost()
+                                .small()
+                                .tooltip(self.tr(
+                                    "扫描并清理工作区遗留的历史隐藏临时目录（.dsh-acl-recovery / .ocr-pages）",
+                                    "Remove legacy hidden temporary directories (.dsh-acl-recovery / .ocr-pages) from workspace root",
+                                ))
+                                .child(self.tr(
+                                    "清理历史临时目录",
+                                    "Clean Legacy Temp Dirs",
+                                ))
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    let ws = this.active_workspace_dir();
+                                    let cleaned = installer::clean_legacy_workspace_hidden_dirs(&ws);
+                                    let msg = if cleaned.is_empty() {
+                                        this.tr(
+                                            "未发现遗留的历史临时目录（.dsh-acl-recovery / .ocr-pages）。",
+                                            "No legacy hidden temporary directories (.dsh-acl-recovery / .ocr-pages) found.",
+                                        )
+                                        .to_string()
+                                    } else if this.language == Language::Chinese {
+                                        format!("已清理 {} 个历史临时目录：{}", cleaned.len(), cleaned.join(", "))
+                                    } else {
+                                        format!("Cleaned {} legacy directory(s): {}", cleaned.len(), cleaned.join(", "))
+                                    };
+                                    this.status_message = msg.clone();
+                                    this.push_toast(
+                                        crate::toast_stack::ToastKind::Success,
+                                        this.tr("历史目录清理完成", "Legacy Cleanup Complete").to_string(),
+                                        Some(msg),
+                                        cx,
+                                    );
+                                    this.notify_domains(crate::ui_state::DOMAIN_SETTINGS, cx);
                                     cx.notify();
                                 })),
                         )

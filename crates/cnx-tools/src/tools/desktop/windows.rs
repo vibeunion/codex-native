@@ -1,9 +1,10 @@
 #![allow(clippy::upper_case_acronyms)] // Win32 FFI struct names mirror the Windows API.
 
 use super::{
-    normalize_absolute_mouse_coord, ClickRequest, DesktopBackend, DesktopPermissionsReport,
-    DesktopScreenshot, DesktopScreenshotOptions, DragRequest, HoverRequest, MouseButton,
-    PermissionItem, PermissionState, ScreenshotRegion, ScrollRequest, UiNode, WindowInfo,
+    normalize_absolute_mouse_coord, ActuatorEffectStatus, ActuatorReceipt, ClickRequest,
+    DesktopBackend, DesktopPermissionsReport, DesktopScreenshot, DesktopScreenshotOptions,
+    DragRequest, HoverRequest, MouseButton, PermissionItem, PermissionState, ScreenshotRegion,
+    ScrollRequest, UiNode, WindowInfo,
 };
 use crate::tools::browser::discover_browser_binaries;
 use anyhow::{bail, Context, Result};
@@ -12,7 +13,8 @@ use std::collections::VecDeque;
 use std::ffi::c_void;
 use std::path::PathBuf;
 use std::sync::Once;
-use uiautomation::patterns::UIValuePattern;
+use uiautomation::patterns::{UIExpandCollapsePattern, UIInvokePattern, UIValuePattern};
+use uiautomation::types::Point as UiaPoint;
 use uiautomation::{UIAutomation, UIElement};
 
 const SM_XVIRTUALSCREEN: i32 = 76;
@@ -443,11 +445,15 @@ pub fn check_permissions() -> DesktopPermissionsReport {
                 can_request: false,
                 can_open_settings: false,
             },
+            super::cua_driver_permission_item(),
         ],
     }
 }
 
-pub fn request_permission(_permission_id: &str) -> Result<DesktopPermissionsReport> {
+pub fn request_permission(permission_id: &str) -> Result<DesktopPermissionsReport> {
+    if permission_id == "cua_driver" {
+        super::request_cua_driver_permission()?;
+    }
     Ok(check_permissions())
 }
 
@@ -795,6 +801,7 @@ impl DesktopBackend for WindowsDesktopBackend {
                     width,
                     height,
                     depth,
+                    element_token: None,
                 });
                 counter += 1;
 
@@ -1176,6 +1183,219 @@ impl DesktopBackend for WindowsDesktopBackend {
                 "Dragged {:?} from ({:.1}, {:.1}) to ({:.1}, {:.1})",
                 req.button, req.from_x, req.from_y, req.to_x, req.to_y
             ))
+        })
+        .await?
+    }
+
+    async fn set_value(
+        &self,
+        text: &str,
+        app: Option<&str>,
+        target_node: Option<&UiNode>,
+        background: bool,
+    ) -> Result<ActuatorReceipt> {
+        let owned_text = text.to_string();
+        let app_opt = app.map(str::to_string);
+        let node_opt = target_node.cloned();
+        let token_opt = target_node.and_then(|n| n.element_token.clone());
+
+        let uia_attempt = tokio::task::spawn_blocking(move || -> Option<ActuatorReceipt> {
+            ensure_per_monitor_dpi();
+            let automation = UIAutomation::new().ok()?;
+            let el = if let Some(ref node) = node_opt {
+                let cx = node.x + node.width / 2;
+                let cy = node.y + node.height / 2;
+                automation.element_from_point(UiaPoint::new(cx, cy)).ok()?
+            } else {
+                automation.get_focused_element().ok()?
+            };
+            let vp = el.get_pattern::<UIValuePattern>().ok()?;
+            vp.set_value(&owned_text).ok()?;
+            let readback = vp.get_value().ok();
+            let status = match readback.as_deref() {
+                Some(rb) if rb == owned_text || owned_text.starts_with(rb) => {
+                    ActuatorEffectStatus::Confirmed
+                }
+                Some(_) => ActuatorEffectStatus::Partial,
+                None => ActuatorEffectStatus::Confirmed,
+            };
+            Some(ActuatorReceipt {
+                status,
+                action: "set_value".into(),
+                app: app_opt,
+                element_token: token_opt,
+                readback_value: readback,
+                detail: format!(
+                    "Set UIValuePattern ({} chars) via Windows COM UIAutomation",
+                    owned_text.chars().count()
+                ),
+            })
+        })
+        .await?;
+
+        if let Some(receipt) = uia_attempt {
+            return Ok(receipt);
+        }
+
+        let fallback_detail = self
+            .type_text_with_options(text, app, target_node, background)
+            .await?;
+        Ok(ActuatorReceipt {
+            status: ActuatorEffectStatus::Unverifiable,
+            action: "set_value".into(),
+            app: app.map(str::to_string),
+            element_token: target_node.and_then(|n| n.element_token.clone()),
+            readback_value: None,
+            detail: fallback_detail,
+        })
+    }
+
+    async fn invoke_menu(&self, path: &[String], app: Option<&str>) -> Result<ActuatorReceipt> {
+        let menu_path: Vec<String> = path
+            .iter()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .collect();
+        if menu_path.is_empty() {
+            bail!("invoke_menu requires at least one menu segment");
+        }
+        let app_opt = app.map(str::to_string);
+        tokio::task::spawn_blocking(move || -> Result<ActuatorReceipt> {
+            ensure_per_monitor_dpi();
+            let automation =
+                UIAutomation::new().context("Failed to initialize Windows COM UIAutomation")?;
+            let walker = automation
+                .get_control_view_walker()
+                .context("Failed to create UIAutomation walker")?;
+            let root = automation
+                .get_root_element()
+                .context("Failed to acquire UIAutomation root")?;
+
+            let mut target_win: Option<UIElement> = None;
+            let mut child = walker.get_first_child(&root).ok();
+            let needle_opt = app_opt
+                .as_deref()
+                .map(|s| s.trim().to_ascii_lowercase())
+                .filter(|s| !s.is_empty());
+            let fg_hwnd = unsafe { GetForegroundWindow() };
+            let mut fg_pid = 0u32;
+            if fg_hwnd != 0 {
+                unsafe { GetWindowThreadProcessId(fg_hwnd, &mut fg_pid) };
+            }
+            while let Some(el) = child {
+                let next = walker.get_next_sibling(&el).ok();
+                let pid = el.get_process_id().unwrap_or(0);
+                let title = el.get_name().unwrap_or_default();
+                let proc_name = unsafe { process_name_for_pid(pid) }.unwrap_or_default();
+                if let Some(ref needle) = needle_opt {
+                    if title.to_ascii_lowercase().contains(needle)
+                        || proc_name.to_ascii_lowercase().contains(needle)
+                    {
+                        target_win = Some(el);
+                        break;
+                    }
+                } else if fg_pid > 0 && pid == fg_pid {
+                    target_win = Some(el);
+                    break;
+                }
+                child = next;
+            }
+            let scope_root = target_win.ok_or_else(|| {
+                anyhow::anyhow!(
+                    "Target Windows window not found for invoke_menu (app={:?})",
+                    app_opt
+                )
+            })?;
+
+            let normalize_label = |s: &str| -> String {
+                s.trim()
+                    .trim_end_matches("...")
+                    .trim_end_matches('…')
+                    .trim()
+                    .to_lowercase()
+            };
+
+            let mut search_anchor = scope_root.clone();
+            for (idx, seg) in menu_path.iter().enumerate() {
+                let target_norm = normalize_label(seg);
+                let find_in_subtree = |start: &UIElement| -> Option<UIElement> {
+                    let mut q = VecDeque::new();
+                    q.push_back((start.clone(), 0usize));
+                    let mut visited = 0usize;
+                    let mut fuzzy: Option<UIElement> = None;
+                    while let Some((node, depth)) = q.pop_front() {
+                        if visited >= 240 {
+                            break;
+                        }
+                        visited += 1;
+                        if depth > 0 {
+                            let nm = node.get_name().unwrap_or_default();
+                            if !nm.trim().is_empty() {
+                                let norm = normalize_label(&nm);
+                                if norm == target_norm || nm.trim().eq_ignore_ascii_case(seg) {
+                                    return Some(node);
+                                } else if fuzzy.is_none() && norm.contains(&target_norm) {
+                                    fuzzy = Some(node.clone());
+                                }
+                            }
+                        }
+                        if depth < 5 {
+                            let mut sub = walker.get_first_child(&node).ok();
+                            while let Some(s_el) = sub {
+                                let nxt = walker.get_next_sibling(&s_el).ok();
+                                q.push_back((s_el, depth + 1));
+                                sub = nxt;
+                            }
+                        }
+                    }
+                    fuzzy
+                };
+
+                let hit = find_in_subtree(&search_anchor)
+                    .or_else(|| find_in_subtree(&scope_root))
+                    .or_else(|| find_in_subtree(&root))
+                    .ok_or_else(|| {
+                        anyhow::anyhow!(
+                            "Windows UIAutomation menu item '{}' not found in path {}",
+                            seg,
+                            menu_path.join(" > ")
+                        )
+                    })?;
+
+                if idx + 1 == menu_path.len() {
+                    if let Ok(inv) = hit.get_pattern::<UIInvokePattern>() {
+                        inv.invoke().context("UIInvokePattern::invoke failed")?;
+                    } else if let Ok(ec) = hit.get_pattern::<UIExpandCollapsePattern>() {
+                        ec.expand()
+                            .context("UIExpandCollapsePattern::expand failed")?;
+                    } else {
+                        bail!(
+                            "Menu item '{}' does not support Invoke or ExpandCollapse pattern",
+                            seg
+                        );
+                    }
+                    return Ok(ActuatorReceipt {
+                        status: ActuatorEffectStatus::Confirmed,
+                        action: "invoke_menu".into(),
+                        app: app_opt,
+                        element_token: None,
+                        readback_value: None,
+                        detail: format!(
+                            "Invoked Windows UIAutomation menu '{}' without moving cursor",
+                            menu_path.join(" > ")
+                        ),
+                    });
+                } else {
+                    if let Ok(ec) = hit.get_pattern::<UIExpandCollapsePattern>() {
+                        let _ = ec.expand();
+                    } else if let Ok(inv) = hit.get_pattern::<UIInvokePattern>() {
+                        let _ = inv.invoke();
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(45));
+                    search_anchor = hit;
+                }
+            }
+            bail!("Menu traversal terminated unexpectedly")
         })
         .await?
     }

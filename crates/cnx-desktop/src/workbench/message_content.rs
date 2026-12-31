@@ -280,12 +280,21 @@ impl PiDesktopApp {
                                                     } else {
                                                         format!("Reply Paragraph #{}", part_idx + 1)
                                                     };
+                                                let prose_grp: SharedString = format!(
+                                                    "prose-grp-{message_id}-{idx}-{part_idx}-{m_idx}"
+                                                )
+                                                .into();
+                                                let keep_ann_visible =
+                                                    ann_num.is_some() || is_active_ann;
                                                 elements.push(
                                                     div()
+                                                        .id(prose_grp.clone())
+                                                        .group(prose_grp.clone())
+                                                        .relative()
                                                         .w_full()
                                                         .v_flex()
-                                                        .gap(px(2.))
-                                                        .when(ann_num.is_some() || is_active_ann, |d| {
+                                                        .gap(px(0.))
+                                                        .when(keep_ann_visible, |d| {
                                                             d.pl_2()
                                                                 .border_l_2()
                                                                 .border_color(rgb(c.link))
@@ -294,18 +303,24 @@ impl PiDesktopApp {
                                                         .child(
                                                             div()
                                                                 .w_full()
+                                                                .h(px(if keep_ann_visible { 20. } else { 14. }))
                                                                 .h_flex()
+                                                                .items_center()
                                                                 .justify_end()
+                                                                .opacity(if keep_ann_visible { 1. } else { 0. })
+                                                                .when(!keep_ann_visible, |bar| {
+                                                                    bar.group_hover(prose_grp, |s| s.opacity(1.))
+                                                                })
                                                                 .child(
                                                                     Button::new(format!(
                                                                         "prose-ann-{message_id}-{idx}-{part_idx}-{m_idx}"
                                                                     ))
                                                                     .ghost()
                                                                     .xsmall()
-                                                                    .selected(ann_num.is_some() || is_active_ann)
+                                                                    .selected(keep_ann_visible)
                                                                     .tooltip(self.tr(
-                                                                        "对此段落添加编号批注（支持多处批注合并发送，流式输出期间亦可用）",
-                                                                        "Add numbered span annotation (supports multi-span batching even while streaming)",
+                                                                        "添加定向批注：对此段落填写修改意见，将按 ①②③ 编号排入输入框随下一条消息精准发给助手",
+                                                                        "Add targeted annotation: attach numbered feedback on this paragraph to your next prompt",
                                                                     ))
                                                                     .child(div().text_size(px(10.5)).child(badge_txt))
                                                                     .on_click(cx.listener(move |this, _, window, cx| {

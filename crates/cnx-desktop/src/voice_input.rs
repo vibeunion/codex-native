@@ -466,13 +466,20 @@ fn run_session(
                     break;
                 }
                 if let Err(err) = transcribe_segment(&stt_config, &stt_events, &segment) {
-                    if let Ok(mut slot) = stt_error_worker.lock() {
-                        if slot.is_none() {
-                            *slot = Some(err);
+                    let msg_lc = format!("{err:#}").to_ascii_lowercase();
+                    let config_missing = msg_lc.contains("model is not configured")
+                        || msg_lc.contains("model does not exist")
+                        || msg_lc.contains("could not run ");
+                    if config_missing {
+                        if let Ok(mut slot) = stt_error_worker.lock() {
+                            if slot.is_none() {
+                                *slot = Some(err);
+                            }
                         }
+                        stt_failed_worker.store(true, Ordering::Release);
+                        break;
                     }
-                    stt_failed_worker.store(true, Ordering::Release);
-                    break;
+                    tracing::warn!(error = %err, "Skipping failed intermediate Whisper segment");
                 }
             }
         })
@@ -861,15 +868,27 @@ fn has_transcribable_pcm_samples(samples: &[f32], sample_rate: u32) -> bool {
     if samples.is_empty() || sample_rate == 0 {
         return false;
     }
-    let min_samples = ((sample_rate as u64 * 200) / 1_000).max(1) as usize;
+    let min_samples = ((sample_rate as u64 * 300) / 1_000).max(1) as usize;
     if samples.len() < min_samples {
         return false;
     }
-    samples
+    let peak = samples
         .iter()
         .filter(|sample| sample.is_finite())
-        .fold(0.0f32, |peak, sample| peak.max(sample.abs()))
-        >= 1e-4
+        .fold(0.0f32, |peak, sample| peak.max(sample.abs()));
+    if peak < 0.008 {
+        return false;
+    }
+    let overall_rms = rms(samples);
+    if overall_rms < 0.002 {
+        return false;
+    }
+    let frame_len = ((sample_rate as usize * FRAME_MS) / 1_000).max(1);
+    let active_frames = samples
+        .chunks(frame_len)
+        .filter(|chunk| rms(chunk) >= 0.005)
+        .count();
+    active_frames >= 4
 }
 
 fn transcribe_with_whisper(config: &VoiceInputConfig, samples: &[f32]) -> anyhow::Result<String> {
@@ -885,7 +904,16 @@ fn transcribe_with_whisper(config: &VoiceInputConfig, samples: &[f32]) -> anyhow
     fs::create_dir_all(&root)?;
     let input = root.join("input.wav");
     let output_prefix = root.join("transcript");
-    write_wav(&input, config.sample_rate, samples)?;
+    // Ensure WAV input is at least 1.25s so whisper.cpp mel windowing never hits short-buffer overruns (0xC0000409).
+    let min_whisper_samples = ((config.sample_rate as usize) * 5) / 4;
+    let padded_storage: Option<Vec<f32>> = (samples.len() < min_whisper_samples).then(|| {
+        let mut buf = Vec::with_capacity(min_whisper_samples);
+        buf.extend_from_slice(samples);
+        buf.resize(min_whisper_samples, 0.0);
+        buf
+    });
+    let wav_samples = padded_storage.as_deref().unwrap_or(samples);
+    write_wav(&input, config.sample_rate, wav_samples)?;
 
     let whisper_status = detect_whisper_cli(&config.binary_path);
     let whisper_bin = whisper_status
@@ -1109,7 +1137,7 @@ pub fn detect_whisper_cli(configured: &Path) -> WhisperBinaryStatus {
     } else if cfg!(target_os = "macos") {
         "Install Homebrew then run: brew install whisper-cpp".to_string()
     } else if cfg!(windows) {
-        "Open Settings -> Integrations -> Local Whisper Voice to install whisper-cli automatically, or put whisper-cli.exe in PATH".to_string()
+        "Open Settings -> Advanced & Sync -> Voice Input & TTS, or place whisper-cli.exe (and companion DLLs) into the app whisper/ folder".to_string()
     } else {
         "Build whisper.cpp and place `whisper-cli` in PATH".to_string()
     };
@@ -1148,21 +1176,20 @@ pub fn voice_readiness_issue(config: &VoiceInputConfig) -> Option<VoiceReadiness
 pub fn voice_readiness_message(issue: &VoiceReadinessIssue, chinese: bool) -> String {
     match issue {
         VoiceReadinessIssue::MissingModel if chinese => {
-            "未找到本地语音识别模型（ggml-base-q5_1.bin）。请在 设置 → 集成 → 本地语音识别 下载模型或填写模型路径。"
+            "未找到本地语音识别模型（ggml-base-q5_1.bin）。请前往「偏好设置 → 高级与同步 → 语音输入与完成播报」下载模型或确认应用目录 models/ 下存在模型文件。"
                 .to_string()
         }
         VoiceReadinessIssue::MissingModel => {
-            "No local Whisper model found (ggml-base-q5_1.bin). Download one or set the model path in Settings → Integrations → Local Whisper Voice."
+            "No local Whisper model found (ggml-base-q5_1.bin). Configure or download it in Settings → Advanced & Sync → Voice Input & TTS."
                 .to_string()
         }
-        VoiceReadinessIssue::MissingCli { install_hint } if chinese => {
-            format!(
-                "未找到本地语音识别组件 whisper-cli（{install_hint}）。请在 设置 → 集成 → 本地语音识别 填写 whisper-cli 路径。"
-            )
+        VoiceReadinessIssue::MissingCli { .. } if chinese => {
+            "未检测到本地语音转写组件 whisper-cli.exe。请将 whisper-cli.exe 及依赖 DLL 放入应用安装目录的 whisper/ 子目录，或前往「偏好设置 → 高级与同步 → 语音输入与完成播报」配置转写器路径。"
+                .to_string()
         }
         VoiceReadinessIssue::MissingCli { install_hint } => {
             format!(
-                "Local Whisper binary `whisper-cli` was not found ({install_hint}). Set its path in Settings → Integrations → Local Whisper Voice."
+                "Local Whisper binary `whisper-cli` was not found ({install_hint}). Configure its path in Settings → Advanced & Sync → Voice Input & TTS."
             )
         }
     }
@@ -1180,6 +1207,14 @@ pub fn localize_voice_error(raw: &str, chinese: bool) -> String {
         };
     }
     let lower = trimmed.to_ascii_lowercase();
+    if lower.contains("0xc0000409") {
+        return if chinese {
+            "未检测到清晰语音片段（转写子进程已安全跳过无效静音缓冲），请靠近麦克风重新说话后再试。"
+                .to_string()
+        } else {
+            "No clear speech detected in the audio buffer; please speak into the microphone and try again.".to_string()
+        };
+    }
     if lower.contains("no microphone input device") {
         return if chinese {
             "未检测到可用的麦克风输入设备，请检查麦克风连接与系统声音输入设置。".to_string()

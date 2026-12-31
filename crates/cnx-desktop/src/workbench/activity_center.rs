@@ -1493,7 +1493,10 @@ impl PiDesktopApp {
                                             .truncate()
                                             .text_size(px(11.5))
                                             .text_color(rgba(c.foreground_subtle))
-                                            .child(item.detail),
+                                            .child(cnx_app::triage_inbox::localize_triage_detail(
+                                                &item.detail,
+                                                self.language == Language::Chinese,
+                                            )),
                                     )
                                 }),
                         )

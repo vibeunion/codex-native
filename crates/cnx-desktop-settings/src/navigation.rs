@@ -16,6 +16,7 @@ pub enum SettingsSection {
     Providers,
     AgentConfig,
     AgentCapabilities,
+    Memory,
     Subagents,
     Skills,
     Shortcuts,
@@ -30,6 +31,7 @@ impl SettingsSection {
             Self::Providers => "providers",
             Self::AgentConfig => "agentconfig",
             Self::AgentCapabilities => "agent-capabilities",
+            Self::Memory => "memory",
             Self::Subagents => "subagents",
             Self::Skills => "skills",
             Self::Shortcuts => "shortcuts",
@@ -44,6 +46,7 @@ impl SettingsSection {
             (Self::Providers, Language::Chinese) => "模型与账号",
             (Self::AgentConfig, Language::Chinese) => "高级与同步",
             (Self::AgentCapabilities, Language::Chinese) => "环境与扩展",
+            (Self::Memory, Language::Chinese) => "记忆与迁移",
             (Self::Subagents, Language::Chinese) => "多代理与指令",
             (Self::Skills, Language::Chinese) => "技能",
             (Self::Shortcuts, Language::Chinese) => "快捷键",
@@ -53,6 +56,7 @@ impl SettingsSection {
             (Self::Providers, _) => "Models & Accounts",
             (Self::AgentConfig, _) => "Advanced & Sync",
             (Self::AgentCapabilities, _) => "Environments & MCP",
+            (Self::Memory, _) => "Memory & Migration",
             (Self::Subagents, _) => "Agents & Prompts",
             (Self::Skills, _) => "Skills",
             (Self::Shortcuts, _) => "Shortcuts",
@@ -75,7 +79,10 @@ impl SettingsSection {
                 "查看与自定义全局键盘快捷键、内置终端默认 Shell 及面板焦点切换。"
             }
             (Self::AgentCapabilities, Language::Chinese) => {
-                "管理 MCP 扩展服务、本地记忆库、命令审批护栏、DLP 脱敏与工作区配置。"
+                "管理 MCP 扩展服务、命令审批护栏、DLP 脱敏与工作区配置。"
+            }
+            (Self::Memory, Language::Chinese) => {
+                "查看、搜索、编辑与删除智能体自动提炼的本地记忆，或从其他工具迁移配置与历史。"
             }
             (Self::Skills, Language::Chinese) => {
                 "启用、编辑或从社区仓库安装 SKILL.md 领域技能包。"
@@ -102,7 +109,10 @@ impl SettingsSection {
                 "Customize global keyboard shortcuts, integrated terminal shell, and panel focus bindings."
             }
             (Self::AgentCapabilities, _) => {
-                "Configure MCP servers, local memory, approval guardrails, secret DLP, and workspace configs."
+                "Configure MCP servers, approval guardrails, secret DLP, and workspace configs."
+            }
+            (Self::Memory, _) => {
+                "Inspect, search, edit, or delete local agent memories, and import configs from other tools."
             }
             (Self::Skills, _) => {
                 "Enable, author, or import SKILL.md domain skill packages."
@@ -126,6 +136,7 @@ impl SettingsSection {
             Self::Providers => Glyph::SlidersHorizontal,
             Self::AgentConfig => Glyph::FileKey,
             Self::AgentCapabilities => Glyph::Package,
+            Self::Memory => Glyph::BookOpen,
             Self::Subagents => Glyph::Bot,
             Self::Skills => Glyph::WandSparkles,
             Self::Shortcuts => Glyph::Keyboard,
@@ -157,6 +168,7 @@ pub fn settings_nav_groups() -> [(&'static str, &'static [SettingsSection]); 3] 
             "agent-capabilities",
             &[
                 SettingsSection::AgentCapabilities,
+                SettingsSection::Memory,
                 SettingsSection::Skills,
                 SettingsSection::Subagents,
             ],
@@ -174,6 +186,7 @@ pub fn section_from_key(key: Option<&str>) -> SettingsSection {
         Some("providers") => SettingsSection::Providers,
         Some("agentconfig") => SettingsSection::AgentConfig,
         Some("agent-capabilities") => SettingsSection::AgentCapabilities,
+        Some("memory") => SettingsSection::Memory,
         Some("subagents") => SettingsSection::Subagents,
         Some("skills") => SettingsSection::Skills,
         // Automations is a primary workbench surface, so migrate older persisted selections
@@ -219,17 +232,13 @@ pub fn engine_labels(language: Language) -> Vec<SharedString> {
     let mut labels = Vec::with_capacity(2);
     #[cfg(feature = "codex-harness")]
     labels.push(match language {
-        Language::Chinese => {
-            "Codex 双擎主备（默认 · 优先官方 App-Server，自动回退内置内核）".into()
-        }
-        Language::English => {
-            "Codex Dual-Engine (default · Official App-Server + Built-in fallback)".into()
-        }
+        Language::Chinese => "Codex 双擎主备（默认）".into(),
+        Language::English => "Codex Dual-Engine (Default)".into(),
     });
     #[cfg(feature = "cnx-native")]
     labels.push(match language {
-        Language::Chinese => "Pi 自由模式（纯内置原生内核）".into(),
-        Language::English => "Pi native (built-in runtime)".into(),
+        Language::Chinese => "Pi 自由模式（内置内核）".into(),
+        Language::English => "Pi Native (Built-in)".into(),
     });
     labels
 }
@@ -478,6 +487,7 @@ mod tests {
                 "agent-capabilities",
                 &[
                     SettingsSection::AgentCapabilities,
+                    SettingsSection::Memory,
                     SettingsSection::Skills,
                     SettingsSection::Subagents
                 ][..]
@@ -491,7 +501,7 @@ mod tests {
             )
         );
         let total_nav_items: usize = groups.iter().map(|(_, s)| s.len()).sum();
-        assert_eq!(total_nav_items, 9);
+        assert_eq!(total_nav_items, 10);
         assert!(groups
             .iter()
             .any(|(_, sections)| sections.contains(&SettingsSection::AgentCapabilities)));
@@ -505,6 +515,7 @@ mod tests {
             SettingsSection::Providers,
             SettingsSection::AgentConfig,
             SettingsSection::AgentCapabilities,
+            SettingsSection::Memory,
             SettingsSection::Subagents,
             SettingsSection::Skills,
             SettingsSection::Shortcuts,

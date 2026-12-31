@@ -2189,18 +2189,34 @@ impl PiDesktopApp {
                             ),
                     )
                     .child(
-                        Button::new("toggle-custom-prompt-form-btn")
-                            .secondary()
-                            .small()
-                            .child(if self.settings_ui.custom_prompt_form_open {
-                                self.tr("收起", "Close")
-                            } else {
-                                self.tr("+ 新建模板", "+ New Template")
-                            })
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.settings_ui.custom_prompt_form_open = !this.settings_ui.custom_prompt_form_open;
-                                cx.notify();
-                            })),
+                        div()
+                            .h_flex()
+                            .items_center()
+                            .gap(px(6.))
+                            .child(
+                                Button::new("export-cua-prompts-btn")
+                                    .ghost()
+                                    .small()
+                                    .child(self.tr("导出 Cua 模板", "Export Cua Templates"))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.export_builtin_cua_prompts_to_workspace(cx);
+                                    })),
+                            )
+                            .child(
+                                Button::new("toggle-custom-prompt-form-btn")
+                                    .secondary()
+                                    .small()
+                                    .child(if self.settings_ui.custom_prompt_form_open {
+                                        self.tr("收起", "Close")
+                                    } else {
+                                        self.tr("+ 新建模板", "+ New Template")
+                                    })
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.settings_ui.custom_prompt_form_open =
+                                            !this.settings_ui.custom_prompt_form_open;
+                                        cx.notify();
+                                    })),
+                            ),
                     ),
             )
             .when(self.settings_ui.custom_prompt_form_open, |col| {
@@ -2279,6 +2295,7 @@ impl PiDesktopApp {
                     .gap(px(6.))
                     .children(prompts.iter().map(|tmpl| {
                         let p_del = tmpl.path.clone();
+                        let is_builtin = tmpl.is_builtin();
                         div()
                             .px(px(8.))
                             .py(px(6.))
@@ -2306,15 +2323,27 @@ impl PiDesktopApp {
                                             )),
                                     ),
                             )
-                            .child(
+                            .child(if is_builtin {
+                                div()
+                                    .px(px(6.))
+                                    .py(px(2.))
+                                    .rounded(px(4.))
+                                    .border_1()
+                                    .border_color(rgba(c.settings_border))
+                                    .text_size(px(11.))
+                                    .text_color(rgba(c.foreground_subtle))
+                                    .child(self.tr("内置", "Built-in"))
+                                    .into_any_element()
+                            } else {
                                 Button::new(format!("del-prompt-{}", tmpl.name))
                                     .ghost()
                                     .small()
                                     .child(self.tr("删除", "Delete"))
                                     .on_click(cx.listener(move |this, _, _, cx| {
                                         this.delete_custom_prompt_entry(p_del.clone(), cx);
-                                    })),
-                            )
+                                    }))
+                                    .into_any_element()
+                            })
                     }))
             })
             .into_any_element()

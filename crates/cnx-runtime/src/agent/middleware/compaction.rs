@@ -9,6 +9,19 @@ use super::{MiddlewareFlow, TurnContext, TurnMiddleware};
 
 pub struct CompactionMiddleware;
 
+pub fn is_output_length_limit_error(err: &anyhow::Error) -> bool {
+    let lower = format!("{err:#}").to_ascii_lowercase();
+    [
+        "provider did not complete the response: length",
+        "finish_reason: length",
+        "finish_reason=\"length\"",
+        "max_output_tokens",
+        "output token limit",
+    ]
+    .iter()
+    .any(|needle| lower.contains(needle))
+}
+
 pub fn is_context_overflow_error(err: &anyhow::Error) -> bool {
     let lower = format!("{err:#}").to_ascii_lowercase();
     [
@@ -121,6 +134,13 @@ impl TurnMiddleware for CompactionMiddleware {
         ctx: &mut TurnContext<'_>,
         err: &anyhow::Error,
     ) -> Result<MiddlewareFlow> {
+        if ctx.state.length_continuations < 3 && is_output_length_limit_error(err) {
+            ctx.state.length_continuations += 1;
+            ctx.messages.push(Message::user(
+                "[System: Your previous response hit the model single-turn output token limit (`length`). Continue directly from where you stopped and break large outputs or file edits into smaller incremental steps without repeating prior work.]",
+            ));
+            return Ok(MiddlewareFlow::RetryIteration);
+        }
         if !ctx.state.overflow_recovered && is_context_overflow_error(err) {
             ctx.state.overflow_recovered = true;
             run_compact_lifecycle_hooks(

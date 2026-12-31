@@ -319,7 +319,12 @@ pub(crate) fn compute_work_groups(
             raw_end
         };
 
-        if g_end < window_start || g_start >= window_end || g_end == g_start {
+        let single_completed_before_reply =
+            g_end == g_start && followed_by_non_work && !session_executing;
+        if g_end < window_start
+            || g_start >= window_end
+            || (g_end == g_start && !single_completed_before_reply)
+        {
             continue;
         }
 
@@ -410,11 +415,8 @@ pub(crate) fn compute_work_groups(
         {
             continue;
         }
-        // Keep tiny single-tool error turns ungrouped so a lone failed command stands alone,
-        // while multi-tool runs and folded live-stream prefixes stay stage-grouped with inline error highlights.
-        if !is_live_prefix && error_count > 0 && tool_count <= 1 && step_count <= 2 {
-            continue;
-        }
+        // Completed execution steps (including single-step failures) fold into the stage group by default
+        // so formal assistant replies remain unobstructed unless the user expands the process bar.
 
         let span_ms = min_ts
             .zip(max_ts)
@@ -1067,12 +1069,12 @@ mod tests {
             })
         ));
 
-        // Short 1-step error stays ungrouped; short 2-item streaming tail stays ungrouped.
+        // Completed 1-step error before formal reply folds into a collapsed work group (#490),
+        // while short 2-item streaming tail stays ungrouped.
         let single_err = vec![&u, &call2, &res_err, &reply];
-        assert!(
-            compute_work_groups("s", &single_err, 0, single_err.len(), &completed, false)
-                .is_empty()
-        );
+        let single_grouped =
+            compute_work_groups("s", &single_err, 0, single_err.len(), &completed, false);
+        assert_eq!(single_grouped.len(), 2);
         let short_stream = vec![&u, &call1, &res1];
         assert!(
             compute_work_groups("s", &short_stream, 0, short_stream.len(), &completed, true)

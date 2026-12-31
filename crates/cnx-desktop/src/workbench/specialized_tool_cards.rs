@@ -243,12 +243,16 @@ pub(crate) fn extract_todo_items_from_call(
                 .map(str::trim)
                 .filter(|p| !p.is_empty() && !p.eq_ignore_ascii_case("medium"))
                 .map(str::to_string);
-            parsed.push(TodoStepItem {
-                id,
-                content: content.to_string(),
-                status,
-                priority,
-            });
+            if !parsed.iter().any(|existing: &TodoStepItem| {
+                existing.status == status && existing.content == content
+            }) {
+                parsed.push(TodoStepItem {
+                    id,
+                    content: content.to_string(),
+                    status,
+                    priority,
+                });
+            }
         }
         if !parsed.is_empty() {
             return parsed;
@@ -277,7 +281,11 @@ pub(crate) fn extract_todo_items_from_call(
             Some((id_part, b)) if id_part.len() <= 16 => (id_part.trim().to_string(), b.trim()),
             _ => ((parsed.len() + 1).to_string(), rest),
         };
-        if !body.is_empty() {
+        if !body.is_empty()
+            && !parsed.iter().any(|existing: &TodoStepItem| {
+                existing.status == status && existing.content == body
+            })
+        {
             parsed.push(TodoStepItem {
                 id,
                 content: body.to_string(),
@@ -287,6 +295,19 @@ pub(crate) fn extract_todo_items_from_call(
         }
     }
     parsed
+}
+
+/// Reconstructs the current running turn's `todo` checklist (only messages after the latest user message).
+pub(crate) fn extract_current_turn_todos(messages: &[Message]) -> Vec<TodoStepItem> {
+    let slice = match messages
+        .iter()
+        .rposition(|m| m.role == cnx_runtime::Role::User)
+    {
+        Some(idx) if idx + 1 < messages.len() => &messages[idx + 1..],
+        Some(_) => return Vec::new(),
+        None => messages,
+    };
+    extract_latest_session_todos(slice)
 }
 
 /// Reconstructs the active thread's latest `todo` checklist from `messages`.
@@ -897,7 +918,10 @@ impl PiDesktopApp {
         c: &ThemeColors,
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
-        let todos = extract_latest_session_todos(&self.session.messages);
+        if !self.is_executing {
+            return None;
+        }
+        let todos = extract_current_turn_todos(&self.session.messages);
         if todos.is_empty() {
             return None;
         }
@@ -918,6 +942,13 @@ impl PiDesktopApp {
         let panel_key = format!("composer-todo-panel:{}", self.session.id);
         let expanded = self.transcript_ui.expanded_tools.contains(&panel_key);
         let is_zh = self.language == Language::Chinese;
+        let header_title = if expanded {
+            self.tr("任务进度", "Task Progress").to_string()
+        } else if is_zh {
+            format!("任务进度 · {}", active_step.content)
+        } else {
+            format!("Task Progress · {}", active_step.content)
+        };
         let progress_label = if is_zh {
             format!("{completed}/{total} 已完成")
         } else {
@@ -989,7 +1020,7 @@ impl PiDesktopApp {
                                         .text_size(self.ui_text(12.5))
                                         .font_medium()
                                         .text_color(rgb(c.text_primary))
-                                        .child(active_step.content.clone()),
+                                        .child(header_title),
                                 ),
                         )
                         .child(
@@ -1033,16 +1064,20 @@ impl PiDesktopApp {
                             .border_color(rgba(c.settings_border))
                             .v_flex()
                             .gap(px(5.))
-                            .children(remaining.into_iter().map(|step| {
-                                let is_active =
-                                    show_loading && step.status == TodoStepStatus::InProgress;
+                            .children(todos.iter().map(|step| {
+                                let is_done = step.status.is_settled();
+                                let is_active = !is_done
+                                    && show_loading
+                                    && step.status == TodoStepStatus::InProgress;
                                 div()
                                     .h_flex()
                                     .items_center()
                                     .gap(px(8.))
                                     .min_w_0()
                                     .child(
-                                        Icon::new(if is_active {
+                                        Icon::new(if is_done {
+                                            Glyph::Check
+                                        } else if is_active {
                                             Glyph::LoaderCircle
                                         } else {
                                             Glyph::Circle
@@ -1050,7 +1085,9 @@ impl PiDesktopApp {
                                         .size(px(12.5))
                                         .flex_shrink_0()
                                         .text_color(
-                                            if is_active {
+                                            if is_done {
+                                                rgb(c.accent_green)
+                                            } else if is_active {
                                                 rgb(c.workflow_active)
                                             } else {
                                                 rgba(c.foreground_subtlest)
@@ -1064,7 +1101,10 @@ impl PiDesktopApp {
                                             .truncate()
                                             .text_size(self.ui_text(12.))
                                             .when(is_active, |d| d.font_medium())
-                                            .text_color(if is_active {
+                                            .when(is_done, |d| d.line_through())
+                                            .text_color(if is_done {
+                                                rgba(c.foreground_subtlest)
+                                            } else if is_active {
                                                 rgb(c.text_primary)
                                             } else {
                                                 rgba(c.foreground_subtle)

@@ -1722,8 +1722,8 @@ impl QuickAskView {
         }
         self.appshot_busy = true;
         self.notice = match self.language {
-            Language::Chinese => "请点击目标应用窗口...".into(),
-            Language::English => "Click target window...".into(),
+            Language::Chinese => "请点击目标应用窗口（按 Esc 取消）…".into(),
+            Language::English => "Click target window (press Esc to cancel)…".into(),
         };
         cx.notify();
         let win_handle = window.window_handle();
@@ -1760,16 +1760,43 @@ impl QuickAskView {
                                     });
                                 }
                             }
-                            this.notice.clear();
+                            this.input.update(cx, |s, cx| s.focus(window, cx));
+                            this.notice = match this.language {
+                                Language::Chinese => {
+                                    format!(
+                                        "已附加窗口截图（共 {} 张）",
+                                        this.attached_images.len()
+                                    )
+                                }
+                                Language::English => {
+                                    format!(
+                                        "Window captured ({} attached)",
+                                        this.attached_images.len()
+                                    )
+                                }
+                            };
                         }
                         Ok(Ok(None)) => {
-                            this.notice.clear();
+                            this.notice = match this.language {
+                                Language::Chinese => {
+                                    "已取消窗口抓图，可再次点击「窗口抓图」重试".into()
+                                }
+                                Language::English => {
+                                    "Window capture cancelled; click Appshot to retry".into()
+                                }
+                            };
                         }
                         Ok(Err(err)) => {
-                            this.notice = err.to_string();
+                            this.notice = match this.language {
+                                Language::Chinese => format!("窗口抓图失败：{err}（可点击重试）"),
+                                Language::English => format!("Window capture failed: {err}"),
+                            };
                         }
                         Err(err) => {
-                            this.notice = err.to_string();
+                            this.notice = match this.language {
+                                Language::Chinese => format!("窗口抓图任务异常：{err}"),
+                                Language::English => format!("Window capture error: {err}"),
+                            };
                         }
                     }
                     cx.notify();
@@ -1816,11 +1843,7 @@ impl Render for QuickAskView {
         };
         let is_zh = self.language == Language::Chinese;
         let send_label = if is_zh { "发送" } else { "Ask" };
-        let title_label = if is_zh {
-            "Quick Ask 快速伴随窗 (⌥Space)"
-        } else {
-            "Quick Ask Companion (⌥Space)"
-        };
+        let _ = is_zh;
         let appshot_tip = if is_zh {
             "抓取应用窗口 (Appshot)"
         } else {
@@ -1881,28 +1904,18 @@ impl Render for QuickAskView {
             .gap_2()
             .bg(rgb(colors.root_bg))
             .text_color(rgb(colors.text_primary))
-            .child(
-                div()
-                    .h_flex()
-                    .items_center()
-                    .justify_between()
-                    .child(
-                        div()
-                            .h_flex()
-                            .items_center()
-                            .gap_2()
-                            .child(Icon::new(Glyph::Sparkles).size(px(14.)))
-                            .child(div().text_size(px(12.)).font_semibold().child(title_label)),
-                    )
-                    .when(!self.notice.is_empty(), |row| {
-                        row.child(
-                            div()
-                                .text_size(px(11.))
-                                .text_color(rgb(colors.link))
-                                .child(self.notice.clone()),
-                        )
-                    }),
-            )
+            .when(!self.notice.is_empty(), |col| {
+                col.child(
+                    div()
+                        .h_flex()
+                        .items_center()
+                        .gap_1p5()
+                        .text_size(px(11.))
+                        .text_color(rgb(colors.link))
+                        .child(Icon::new(Glyph::Sparkles).size(px(12.)))
+                        .child(self.notice.clone()),
+                )
+            })
             .child(
                 div()
                     .h_flex()

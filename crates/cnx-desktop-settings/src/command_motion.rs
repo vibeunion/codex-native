@@ -142,7 +142,7 @@ fn padding_box_background(
 }
 
 fn command_observer(button: &mut Button) -> Div {
-    let mut observer = div().h_flex().flex_shrink_0();
+    let mut observer = div().relative().cursor_pointer().h_flex().flex_shrink_0();
     let outer = observer.style();
     let inner = button.style();
     // Parent-facing layout belongs to the shell; paint and activation stay native.

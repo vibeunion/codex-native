@@ -608,7 +608,7 @@ pub async fn handle_mcp_jsonrpc_request(req: Value, state: &McpServerState) -> O
             }
         }
         "prompts/list" => {
-            let prompts = cnx_runtime::custom_prompts::discover_custom_prompts(
+            let prompts = cnx_runtime::custom_prompts::discover_custom_prompts_with_builtins(
                 &state.default_workspace,
                 cnx_runtime::workspace_context::user_home_dir().as_deref(),
             );
@@ -631,7 +631,7 @@ pub async fn handle_mcp_jsonrpc_request(req: Value, state: &McpServerState) -> O
         }
         "prompts/get" => {
             let name = params.get("name").and_then(Value::as_str).unwrap_or("");
-            let prompts = cnx_runtime::custom_prompts::discover_custom_prompts(
+            let prompts = cnx_runtime::custom_prompts::discover_custom_prompts_with_builtins(
                 &state.default_workspace,
                 cnx_runtime::workspace_context::user_home_dir().as_deref(),
             );
@@ -1019,6 +1019,7 @@ mod tests {
         .unwrap();
         let plist = p_list["result"]["prompts"].as_array().unwrap();
         assert!(plist.iter().any(|p| p["name"] == "review-module"));
+        assert!(plist.iter().any(|p| p["name"] == "cua-bridge"));
 
         let p_get = handle_mcp_jsonrpc_request(
             json!({"jsonrpc":"2.0","id":13,"method":"prompts/get","params":{"name":"review_module","arguments":{"module":"mcp_server"}}}),

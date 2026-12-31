@@ -30,6 +30,7 @@ pub(crate) struct CrashArtifactSummary {
 
 static STARTUP_WINDOW_OPENED: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
+static PANIC_RECORDED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 pub(crate) fn mark_startup_window_opened() {
     STARTUP_WINDOW_OPENED.store(true, std::sync::atomic::Ordering::Release);
@@ -313,21 +314,17 @@ pub(crate) fn init_process_crash_sentinel() -> cnx_app::crash_sentinel::CrashSen
     let dumps = windows_crash_dumps_dir()
         .map(|dir| scan_crash_dumps_in_dir(&dir, &current_exe_stem()))
         .unwrap_or_default();
-    let prior_log_tail = if prev.in_progress {
+    let inspect_prev = prev.in_progress || prev.pending_signal_reason.is_some();
+    let hint = inspect_unclean_exit_hint_in_paths(
+        &state_root,
+        prev.last_started_at_epoch_secs,
+        crash_path.as_deref(),
+        &dumps,
+    );
+    let prior_log_tail = if inspect_prev || hint.has_fresh_crash_log {
         read_prior_log_tail(BACKFILL_PRIOR_LOG_LINES)
     } else {
-        let _ = std::fs::remove_file(signal_breadcrumb_path_in_root(&state_root));
         String::new()
-    };
-    let hint = if prev.in_progress {
-        inspect_unclean_exit_hint_in_paths(
-            &state_root,
-            prev.last_started_at_epoch_secs,
-            crash_path.as_deref(),
-            &dumps,
-        )
-    } else {
-        cnx_app::crash_sentinel::UncleanExitHint::default()
     };
     let (sentinel, recorded_incident) =
         cnx_app::crash_sentinel::ensure_process_startup_marked_in_root(
@@ -384,6 +381,13 @@ pub(crate) fn init_process_crash_sentinel() -> cnx_app::crash_sentinel::CrashSen
 
 /// Marks the desktop process as cleanly exited and removes any transient signal breadcrumb.
 pub(crate) fn finalize_process_clean_shutdown() {
+    if PANIC_RECORDED.load(std::sync::atomic::Ordering::Acquire) {
+        tracing::warn!(
+            pid = std::process::id(),
+            "Skipping clean shutdown marker because a panic occurred during this session"
+        );
+        return;
+    }
     let state_root = desktop_state::state_root();
     let _ = std::fs::remove_file(signal_breadcrumb_path_in_root(&state_root));
     let state =
@@ -474,6 +478,7 @@ pub(crate) fn install_panic_hook() {
     HOOK_ONCE.call_once(|| {
         let prev = std::panic::take_hook();
         std::panic::set_hook(Box::new(move |info| {
+            PANIC_RECORDED.store(true, std::sync::atomic::Ordering::SeqCst);
             let unix_secs = std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .unwrap_or_default()
@@ -979,6 +984,7 @@ impl Write for TeeGuard {
         let _ = io::stderr().write_all(buf);
         if let Ok(mut file) = self.file.lock() {
             let _ = file.write_all(buf);
+            let _ = file.flush();
         }
         Ok(buf.len())
     }

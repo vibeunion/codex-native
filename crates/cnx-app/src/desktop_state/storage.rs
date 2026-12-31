@@ -709,15 +709,131 @@ impl Store {
         }
     }
 
-    pub fn workspace_hash_hex(workspace: &Path) -> String {
-        // Fixed FNV-1a isolates workspaces without storing chat history inside Git repositories.
-        let hash = workspace
-            .to_string_lossy()
-            .bytes()
-            .fold(0xcbf29ce484222325u64, |hash, byte| {
-                (hash ^ u64::from(byte)).wrapping_mul(0x100000001b3)
-            });
+    fn raw_str_fnv1a_hex(raw: &str) -> String {
+        let hash = raw.bytes().fold(0xcbf29ce484222325u64, |hash, byte| {
+            (hash ^ u64::from(byte)).wrapping_mul(0x100000001b3)
+        });
         format!("{hash:016x}")
+    }
+
+    pub fn workspace_hash_hex(workspace: &Path) -> String {
+        // Fixed FNV-1a over normalized non-verbatim path prevents duplicate hashes on Windows.
+        let norm = normalize_workspace_identity_path(workspace);
+        Self::raw_str_fnv1a_hex(&norm.to_string_lossy())
+    }
+
+    fn legacy_workspace_hash_variants(workspace: &Path) -> Vec<String> {
+        let primary = Self::workspace_hash_hex(workspace);
+        let raw = workspace.to_string_lossy().to_string();
+        let norm = normalize_workspace_identity_path(workspace)
+            .to_string_lossy()
+            .to_string();
+        let mut variants = Vec::new();
+        let mut push_hash = |s: &str| {
+            if s.is_empty() {
+                return;
+            }
+            let h = Self::raw_str_fnv1a_hex(s);
+            if h != primary && !variants.contains(&h) {
+                variants.push(h);
+            }
+        };
+        push_hash(&raw);
+        push_hash(&norm);
+        if norm.as_bytes().get(1) == Some(&b':') {
+            let win_bs = norm.replace('/', "\\");
+            let win_fs = norm.replace('\\', "/");
+            push_hash(&win_bs);
+            push_hash(&win_fs);
+            push_hash(&format!(r"\\?\{win_bs}"));
+            let lower_drive = {
+                let mut ch = win_bs.chars();
+                match ch.next() {
+                    Some(c) => format!("{}{}", c.to_ascii_lowercase(), ch.as_str()),
+                    None => win_bs.clone(),
+                }
+            };
+            push_hash(&lower_drive);
+            push_hash(&format!(r"\\?\{lower_drive}"));
+            push_hash(&lower_drive.replace('\\', "/"));
+        } else if let Some(unc) = norm.strip_prefix(r"\\") {
+            push_hash(&format!(r"\\?\UNC\{unc}"));
+        }
+        variants
+    }
+
+    fn merge_legacy_workspace_dirs_into(root: &Path, workspace: &Path, dst_ws_dir: &Path) {
+        let variants = Self::legacy_workspace_hash_variants(workspace);
+        if variants.is_empty() {
+            return;
+        }
+        for legacy_hash in variants {
+            let legacy_dir = root.join(&legacy_hash);
+            if legacy_dir == dst_ws_dir || !legacy_dir.is_dir() {
+                continue;
+            }
+            let legacy_json = legacy_dir.join("desktop.json");
+            let dst_json = dst_ws_dir.join("desktop.json");
+            if !dst_json.is_file() {
+                let _ = cnx_protocol::paths::migrate_workspace_state_dir(&legacy_dir, dst_ws_dir);
+                continue;
+            }
+            let legacy_sessions_dir = legacy_dir.join("sessions");
+            let dst_sessions_dir = dst_ws_dir.join("sessions");
+            if legacy_sessions_dir.is_dir() && fs::create_dir_all(&dst_sessions_dir).is_ok() {
+                if let Ok(entries) = fs::read_dir(&legacy_sessions_dir) {
+                    for entry in entries.flatten() {
+                        let src_file = entry.path();
+                        if !src_file.is_file() {
+                            continue;
+                        }
+                        let dst_file = dst_sessions_dir.join(entry.file_name());
+                        if !dst_file.exists() {
+                            let _ = fs::copy(&src_file, &dst_file);
+                        }
+                    }
+                }
+            }
+            if let (Ok(dst_bytes), Ok(leg_bytes)) = (fs::read(&dst_json), fs::read(&legacy_json)) {
+                if let (Ok(mut dst_val), Ok(leg_val)) = (
+                    serde_json::from_slice::<serde_json::Value>(&dst_bytes),
+                    serde_json::from_slice::<serde_json::Value>(&leg_bytes),
+                ) {
+                    let mut changed = false;
+                    for map_key in [
+                        "sessions",
+                        "session_summaries",
+                        "session_files",
+                        "task_states",
+                        "drafts",
+                    ] {
+                        if let Some(leg_obj) = leg_val.get(map_key).and_then(|v| v.as_object()) {
+                            if leg_obj.is_empty() {
+                                continue;
+                            }
+                            if dst_val.get(map_key).is_none() {
+                                dst_val[map_key] = serde_json::json!({});
+                            }
+                            if let Some(dst_obj) =
+                                dst_val.get_mut(map_key).and_then(|v| v.as_object_mut())
+                            {
+                                for (k, v) in leg_obj {
+                                    if !dst_obj.contains_key(k) {
+                                        dst_obj.insert(k.clone(), v.clone());
+                                        changed = true;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if changed {
+                        if let Ok(encoded) = serde_json::to_vec_pretty(&dst_val) {
+                            let _ = write_atomic_file(dst_ws_dir, &dst_json, &encoded, false);
+                        }
+                    }
+                }
+            }
+        }
     }
 
     pub fn for_workspace(workspace: &Path) -> Self {
@@ -745,6 +861,7 @@ impl Store {
     ) -> Self {
         let hash_hex = Self::workspace_hash_hex(workspace);
         let primary_ws_dir = root.join(&hash_hex);
+        Self::merge_legacy_workspace_dirs_into(root, workspace, &primary_ws_dir);
         let primary_json = primary_ws_dir.join("desktop.json");
         let mut candidates: Vec<(PathBuf, PathBuf)> = Vec::new();
         for fb_root in fallback_roots {
@@ -856,7 +973,9 @@ impl Store {
 
     pub fn for_workspace_in_root(root: &Path, workspace: &Path) -> Self {
         let hash_hex = Self::workspace_hash_hex(workspace);
-        Self::for_path(root.join(format!("{hash_hex}/desktop.json")))
+        let ws_dir = root.join(&hash_hex);
+        Self::merge_legacy_workspace_dirs_into(root, workspace, &ws_dir);
+        Self::for_path(ws_dir.join("desktop.json"))
     }
 
     pub fn path(&self) -> &Path {
@@ -1941,20 +2060,84 @@ impl ProjectRegistry {
     }
 
     fn find_entry_index(&self, path: &Path) -> Option<(usize, Option<PathBuf>)> {
-        if let Some(idx) = self.entries.iter().position(|entry| entry.path == path) {
+        let target_key = workspace_identity_key(path);
+        if let Some(idx) = self
+            .entries
+            .iter()
+            .position(|entry| workspace_identity_key(&entry.path) == target_key)
+        {
             return Some((idx, None));
         }
         let canonical = self.canonical_cache.get_or_resolve(path);
-        if canonical.is_some() {
-            let idx = self
-                .entries
-                .iter()
-                .position(|entry| self.canonical_cache.get_or_resolve(&entry.path) == canonical);
+        if let Some(ref canon_path) = canonical {
+            let canon_key = workspace_identity_key(canon_path);
+            let idx = self.entries.iter().position(|entry| {
+                self.canonical_cache
+                    .get_or_resolve(&entry.path)
+                    .as_deref()
+                    .map(workspace_identity_key)
+                    .as_deref()
+                    == Some(canon_key.as_str())
+            });
             if let Some(idx) = idx {
                 return Some((idx, canonical));
             }
         }
         None
+    }
+
+    pub fn deduplicate_in_place(&mut self) -> bool {
+        let mut merged: Vec<ProjectRegistryEntry> = Vec::with_capacity(self.entries.len());
+        let mut changed = false;
+        for entry in std::mem::take(&mut self.entries) {
+            let clean_path = normalize_workspace_identity_path(&entry.path);
+            if clean_path != entry.path {
+                changed = true;
+            }
+            let key = workspace_identity_key(&clean_path);
+            let canon_key = self
+                .canonical_cache
+                .get_or_resolve(&clean_path)
+                .as_deref()
+                .map(workspace_identity_key);
+            if let Some(existing) = merged.iter_mut().find(|cand| {
+                workspace_identity_key(&cand.path) == key
+                    || (canon_key.is_some()
+                        && self
+                            .canonical_cache
+                            .get_or_resolve(&cand.path)
+                            .as_deref()
+                            .map(workspace_identity_key)
+                            == canon_key)
+            }) {
+                changed = true;
+                existing.last_opened_at = existing.last_opened_at.max(entry.last_opened_at);
+                if existing.name.as_deref().unwrap_or("").trim().is_empty() {
+                    existing.name = entry.name.filter(|n| !n.trim().is_empty());
+                }
+                if existing
+                    .codex_project_id
+                    .as_deref()
+                    .unwrap_or("")
+                    .trim()
+                    .is_empty()
+                {
+                    existing.codex_project_id =
+                        entry.codex_project_id.filter(|id| !id.trim().is_empty());
+                }
+                existing.allow_offline |= entry.allow_offline;
+            } else {
+                merged.push(ProjectRegistryEntry {
+                    path: clean_path,
+                    name: entry.name.filter(|n| !n.trim().is_empty()),
+                    codex_project_id: entry.codex_project_id.filter(|id| !id.trim().is_empty()),
+                    last_opened_at: entry.last_opened_at,
+                    allow_offline: entry.allow_offline,
+                });
+            }
+        }
+        self.entries = merged;
+        changed
     }
 
     pub fn upsert_with_offline(
@@ -1965,8 +2148,10 @@ impl ProjectRegistry {
         opened_at: u64,
         allow_offline: bool,
     ) -> PathBuf {
-        if let Some((idx, _)) = self.find_entry_index(&path) {
+        let clean_input = normalize_workspace_identity_path(&path);
+        if let Some((idx, _)) = self.find_entry_index(&clean_input) {
             let existing = &mut self.entries[idx];
+            existing.path = normalize_workspace_identity_path(&existing.path);
             if let Some(name) = name.filter(|n| !n.trim().is_empty()) {
                 existing.name = Some(name);
             }
@@ -1979,8 +2164,10 @@ impl ProjectRegistry {
             existing.last_opened_at = existing.last_opened_at.max(opened_at);
             return existing.path.clone();
         }
-        let canonical = self.canonical_cache.get_or_resolve(&path);
-        let stored = canonical.clone().unwrap_or(path);
+        let canonical = self.canonical_cache.get_or_resolve(&clean_input);
+        let stored = normalize_workspace_identity_path(
+            canonical.as_deref().unwrap_or(clean_input.as_path()),
+        );
         let stored_ret = stored.clone();
         self.canonical_cache.insert(stored.clone(), canonical);
         self.entries.push(ProjectRegistryEntry {
@@ -2038,7 +2225,13 @@ impl ProjectRegistryStore {
 
     pub fn load(&self) -> anyhow::Result<ProjectRegistry> {
         match fs::read(&self.path) {
-            Ok(bytes) => Ok(serde_json::from_slice(&bytes)?),
+            Ok(bytes) => {
+                let mut reg: ProjectRegistry = serde_json::from_slice(&bytes)?;
+                if reg.deduplicate_in_place() {
+                    let _ = self.save(&reg);
+                }
+                Ok(reg)
+            }
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
                 Ok(ProjectRegistry::default())
             }
@@ -2055,6 +2248,59 @@ impl ProjectRegistryStore {
         let encoded = serde_json::to_vec_pretty(registry)?;
         write_atomic_file(parent, &self.path, &encoded, true)
     }
+}
+
+pub fn normalize_workspace_identity_path(path: &Path) -> PathBuf {
+    let raw = path.to_string_lossy();
+    let mut s = if let Some(unc) = raw.strip_prefix(r"\\?\UNC\") {
+        format!(r"\\{unc}")
+    } else if let Some(rest) = raw.strip_prefix(r"\\?\") {
+        rest.to_string()
+    } else {
+        raw.into_owned()
+    };
+    let is_win_drive = s.as_bytes().get(1) == Some(&b':')
+        && s.as_bytes().first().is_some_and(u8::is_ascii_alphabetic);
+    let is_unc = s.starts_with(r"\\");
+    if is_win_drive || is_unc || cfg!(windows) {
+        s = s.replace('/', "\\");
+    }
+    if is_win_drive {
+        let mut chars = s.chars();
+        if let Some(first) = chars.next() {
+            s = format!("{}{}", first.to_ascii_uppercase(), chars.as_str());
+        }
+        while s.len() > 3 && s.ends_with('\\') {
+            s.pop();
+        }
+    } else if is_unc {
+        while s.len() > 2 && s.ends_with('\\') {
+            s.pop();
+        }
+    } else {
+        while s.len() > 1 && s.ends_with('/') {
+            s.pop();
+        }
+    }
+    PathBuf::from(s)
+}
+
+pub fn workspace_identity_key(path: &Path) -> String {
+    let norm = normalize_workspace_identity_path(path)
+        .to_string_lossy()
+        .to_string();
+    let is_win_like = (norm.as_bytes().get(1) == Some(&b':')
+        && norm.as_bytes().first().is_some_and(u8::is_ascii_alphabetic))
+        || norm.starts_with(r"\\");
+    if is_win_like || cfg!(any(windows, target_os = "macos")) {
+        norm.to_lowercase()
+    } else {
+        norm
+    }
+}
+
+pub fn same_workspace_identity(a: &Path, b: &Path) -> bool {
+    workspace_identity_key(a) == workspace_identity_key(b)
 }
 
 pub(super) fn resolve_state_root(

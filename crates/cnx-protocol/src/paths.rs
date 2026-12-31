@@ -330,6 +330,64 @@ pub fn remove_file_clearing_readonly(path: &Path) -> std::io::Result<()> {
     }
 }
 
+/// Atomically replaces `target` with `payload` using a temp file created in `parent`.
+/// Preserves existing file permissions on Unix when `target` already exists.
+pub fn atomic_replace_bytes(
+    parent: &Path,
+    target: &Path,
+    payload: &[u8],
+    sync: bool,
+) -> std::io::Result<()> {
+    use std::io::Write as _;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+    fs::create_dir_all(parent)?;
+    let stem = target
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("file");
+    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let temp = parent.join(format!(".{stem}.{}.{seq}.tmp", std::process::id()));
+
+    let mut options = fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+        let mode = fs::metadata(target)
+            .map(|m| m.permissions().mode() & 0o777)
+            .unwrap_or(0o600);
+        options.mode(mode);
+    }
+
+    let mut temp_file = options.open(&temp)?;
+    let stage = (|| -> std::io::Result<()> {
+        temp_file.write_all(payload)?;
+        if sync {
+            temp_file.sync_all()?;
+        }
+        Ok(())
+    })();
+    drop(temp_file);
+    if let Err(err) = stage {
+        let _ = fs::remove_file(&temp);
+        return Err(err);
+    }
+
+    match fs::rename(&temp, target) {
+        Ok(()) => Ok(()),
+        Err(_) => {
+            let _ = remove_file_clearing_readonly(target);
+            if fs::rename(&temp, target).is_ok() {
+                return Ok(());
+            }
+            let _ = fs::remove_file(&temp);
+            write_target_in_place(target, payload, sync)
+        }
+    }
+}
+
 /// Atomically writes `payload` to `target` with private permissions (`0o700` dir / `0o600` file
 /// on Unix), automatic read-only attribute clearing, exponential backoff retries across Windows
 /// `os error 5` / `32` / `33` (antivirus / indexer transient locks), and in-place write+sync

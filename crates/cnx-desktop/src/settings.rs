@@ -72,6 +72,7 @@ impl PiDesktopApp {
             Section::AgentConfig => self.advanced_and_sync_settings(c, cx),
             Section::Shortcuts => self.shortcut_settings(window, c, cx),
             Section::AgentCapabilities => self.agent_capabilities_settings(master_narrow, c, cx),
+            Section::Memory => self.memory_and_migration_settings(c, cx),
             Section::Subagents => self.subagents_settings(narrow, c, cx),
             Section::Skills => self.skills_settings(c, cx),
             Section::Activity => self.activity_settings(c, cx),

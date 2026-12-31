@@ -622,6 +622,7 @@ impl PiDesktopApp {
             }
         }
 
+        let mut auto_attach_cua_skill = false;
         if let Some(cmd) = crate::workbench::parse_slash_command(&prompt) {
             match cmd {
                 crate::workbench::SlashCommand::Compact => {
@@ -2011,17 +2012,124 @@ impl PiDesktopApp {
                     cx.notify();
                     return;
                 }
+                crate::workbench::SlashCommand::CuaFlow { arg } => {
+                    let is_zh = self.language == Language::Chinese;
+                    let raw = arg.as_deref().map(str::trim).unwrap_or("");
+                    if raw.is_empty()
+                        || raw.eq_ignore_ascii_case("list")
+                        || raw.eq_ignore_ascii_case("help")
+                    {
+                        let md = cnx_runtime::format_cua_templates_catalog_markdown(is_zh);
+                        self.session.messages.push(Message::assistant(md));
+                        self.persist_active_session();
+                        self.notify_transcript(cx);
+                        cx.notify();
+                        return;
+                    }
+                    if matches!(
+                        raw.to_ascii_lowercase().as_str(),
+                        "install" | "export" | "init"
+                    ) {
+                        let ws = self.active_workspace_dir();
+                        match cnx_runtime::install_builtin_cua_prompts(&ws) {
+                            Ok(written) => {
+                                self.refresh_custom_prompts();
+                                let msg = if written.is_empty() {
+                                    if is_zh {
+                                        "当前工作区 `.codex/prompts/cua-*.md` 已存在，未覆盖现有自定义模板。".to_string()
+                                    } else {
+                                        "`.codex/prompts/cua-*.md` already exists in this workspace; preserved existing templates.".to_string()
+                                    }
+                                } else {
+                                    let names = written
+                                        .iter()
+                                        .filter_map(|p| p.file_name().and_then(|s| s.to_str()))
+                                        .map(|f| format!("`.codex/prompts/{f}`"))
+                                        .collect::<Vec<_>>()
+                                        .join(", ");
+                                    if is_zh {
+                                        format!(
+                                            "已导出 {} 个 Cua 2.0 跨应用斜杠模板至工作区：{names}",
+                                            written.len()
+                                        )
+                                    } else {
+                                        format!("Exported {} Cua 2.0 cross-app slash templates to workspace: {names}", written.len())
+                                    }
+                                };
+                                self.session.messages.push(Message::assistant(msg));
+                                self.persist_active_session();
+                                self.notify_transcript(cx);
+                            }
+                            Err(err) => {
+                                self.run_error = Some(err.to_string());
+                            }
+                        }
+                        cx.notify();
+                        return;
+                    }
+                    let (sub_tok, sub_args) =
+                        raw.split_once(char::is_whitespace).unwrap_or((raw, ""));
+                    if let Some(slug) = cnx_runtime::resolve_cua_subcommand_slug(sub_tok) {
+                        if self
+                            .skill_prompt
+                            .custom_prompts
+                            .iter()
+                            .all(|p| !p.name.eq_ignore_ascii_case(slug))
+                        {
+                            self.refresh_custom_prompts();
+                        }
+                        if let Some((idx, tmpl)) = self
+                            .skill_prompt
+                            .custom_prompts
+                            .iter()
+                            .enumerate()
+                            .find(|(_, p)| p.name.eq_ignore_ascii_case(slug))
+                            .map(|(i, p)| (i, p.clone()))
+                        {
+                            if sub_args.trim().is_empty()
+                                && !cnx_runtime::extract_template_variables(&tmpl.body).is_empty()
+                            {
+                                self.skill_prompt.prompt_library_open = true;
+                                self.select_prompt_library_template(idx, window, cx);
+                                return;
+                            }
+                            auto_attach_cua_skill = true;
+                            prompt = cnx_runtime::custom_prompts::expand_prompt_template(
+                                &tmpl.body, sub_args,
+                            );
+                        }
+                    } else {
+                        let md = cnx_runtime::format_cua_templates_catalog_markdown(is_zh);
+                        self.session.messages.push(Message::assistant(md));
+                        self.persist_active_session();
+                        self.notify_transcript(cx);
+                        cx.notify();
+                        return;
+                    }
+                }
             }
         } else if let Some(rest_cmd) = prompt.trim_start().strip_prefix('/') {
             let (name_tok, args) = rest_cmd
                 .split_once(char::is_whitespace)
                 .unwrap_or((rest_cmd, ""));
-            if let Some(tmpl) = self
+            if let Some((idx, tmpl)) = self
                 .skill_prompt
                 .custom_prompts
                 .iter()
-                .find(|p| p.name.eq_ignore_ascii_case(name_tok.trim()))
+                .enumerate()
+                .find(|(_, p)| p.name.eq_ignore_ascii_case(name_tok.trim()))
+                .map(|(i, p)| (i, p.clone()))
             {
+                if args.trim().is_empty()
+                    && !cnx_runtime::extract_template_variables(&tmpl.body).is_empty()
+                {
+                    self.skill_prompt.prompt_library_open = true;
+                    self.select_prompt_library_template(idx, window, cx);
+                    return;
+                }
+                if tmpl.requires_cua_skill() {
+                    auto_attach_cua_skill = true;
+                }
                 prompt = cnx_runtime::custom_prompts::expand_prompt_template(&tmpl.body, args);
             }
         }
@@ -2031,6 +2139,13 @@ impl PiDesktopApp {
             .draft_skills
             .remove(&self.session.id)
             .unwrap_or_default();
+        if auto_attach_cua_skill
+            && !skills
+                .iter()
+                .any(|s| s == cnx_runtime::CUA_COMPUTER_USE_SKILL_ID)
+        {
+            skills.push(cnx_runtime::CUA_COMPUTER_USE_SKILL_ID.to_string());
+        }
         if prompt.contains("@plugin/") || prompt.contains("@plugin:") {
             for raw_tok in prompt.split_whitespace() {
                 let tok = raw_tok.trim_matches(|c: char| ",.;:!?()[]{}".contains(c));

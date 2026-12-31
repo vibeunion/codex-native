@@ -534,10 +534,14 @@ impl PiDesktopApp {
         let session_uses_cu = crate::workbench::mentions::prompt_requests_computer_use(&draft)
             || self.session.messages.iter().rev().take(12).any(|m| {
                 crate::workbench::mentions::prompt_requests_computer_use(&m.content)
-                    || m.tool_calls.iter().flatten().any(|tc| tc.name == "desktop")
-                    || m.tool_result
-                        .as_ref()
-                        .is_some_and(|tr| tr.name == "desktop")
+                    || m.tool_calls.iter().flatten().any(|tc| {
+                        tc.name == "desktop"
+                            || cnx_runtime::cua_env::is_cua_driver_mcp_tool_name(&tc.name)
+                    })
+                    || m.tool_result.as_ref().is_some_and(|tr| {
+                        tr.name == "desktop"
+                            || cnx_runtime::cua_env::is_cua_driver_mcp_tool_name(&tr.name)
+                    })
             });
         if !session_uses_cu {
             return None;
@@ -678,11 +682,47 @@ impl PiDesktopApp {
     }
 }
 
+pub(super) fn extract_automation_action_impl(
+    tool_name: &str,
+    arguments: &serde_json::Value,
+) -> Option<String> {
+    if matches!(tool_name, "browser" | "desktop") {
+        let action = arguments
+            .get("action")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("run");
+        return Some(action.to_string());
+    }
+    if let Some(remote) = cnx_runtime::cua_env::extract_cua_driver_remote_tool(tool_name) {
+        if matches!(
+            remote.to_ascii_lowercase().as_str(),
+            "apps" | "computer" | "browser"
+        ) {
+            if let Some(sub) = arguments
+                .get("action")
+                .or_else(|| arguments.get("op"))
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                return Some(sub.to_string());
+            }
+        }
+        return Some(remote.to_string());
+    }
+    None
+}
+
 pub fn extract_automation_target_detail(tool_name: &str, arguments: &serde_json::Value) -> String {
-    if !matches!(tool_name, "browser" | "desktop") {
+    if !matches!(tool_name, "browser" | "desktop")
+        && !cnx_runtime::cua_env::is_cua_driver_mcp_tool_name(tool_name)
+    {
         return String::new();
     }
     let mut parts: Vec<String> = Vec::new();
+    let mut has_target = false;
     for key in ["app", "app_name", "window_title", "bundle_id", "url"] {
         if let Some(val) = arguments
             .get(key)
@@ -692,7 +732,17 @@ pub fn extract_automation_target_detail(tool_name: &str, arguments: &serde_json:
         {
             let short: String = val.chars().take(24).collect();
             parts.push(short);
+            has_target = true;
             break;
+        }
+    }
+    if !has_target {
+        if let Some(pid) = arguments
+            .get("pid")
+            .and_then(|v| v.as_u64())
+            .filter(|&p| p > 0)
+        {
+            parts.push(format!("pid:{pid}"));
         }
     }
     if let (Some(x), Some(y)) = (
@@ -701,7 +751,7 @@ pub fn extract_automation_target_detail(tool_name: &str, arguments: &serde_json:
     ) {
         parts.push(format!("({:.0},{:.0})", x, y));
     } else {
-        for key in ["selector", "node_id", "key", "keys"] {
+        for key in ["element_token", "selector", "node_id", "key", "keys"] {
             if let Some(val) = arguments
                 .get(key)
                 .and_then(|v| v.as_str())

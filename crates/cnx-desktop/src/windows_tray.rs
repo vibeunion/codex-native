@@ -342,7 +342,7 @@ mod imp {
         w_param: Wparam,
         l_param: Lparam,
     ) -> Lresult {
-        match msg {
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| match msg {
             WM_TRAY_CALLBACK => {
                 let event = (l_param as u32) & 0xFFFF;
                 if event == WM_LBUTTONUP || event == WM_LBUTTONDBLCLK {
@@ -371,7 +371,8 @@ mod imp {
                 0
             }
             _ => DefWindowProcW(hwnd, msg, w_param, l_param),
-        }
+        }))
+        .unwrap_or(0)
     }
 
     fn load_tray_icon(h_inst: Hinstance) -> (Hicon, bool) {

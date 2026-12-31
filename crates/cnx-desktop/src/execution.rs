@@ -693,7 +693,8 @@ impl PiDesktopApp {
         let needs_title = !existing_session
             .messages
             .iter()
-            .any(|m| m.role == cnx_runtime::Role::User);
+            .any(|m| m.role == cnx_runtime::Role::User)
+            && cnx_protocol::is_default_new_task_title(&existing_session.title);
         let new_title: Option<String> = needs_title.then(|| {
             let trimmed = prompt.trim();
             if trimmed.is_empty() && !images.is_empty() {
@@ -1310,12 +1311,10 @@ impl PiDesktopApp {
         if self.is_session_executing(&self.session.id) {
             return;
         }
-        if self
-            .run_error
-            .as_deref()
-            .and_then(crate::workbench::run_notice::parse_iteration_limit_error)
-            .is_some()
-        {
+        if self.run_error.as_deref().is_some_and(|err| {
+            crate::workbench::run_notice::parse_iteration_limit_error(err).is_some()
+                || crate::workbench::run_notice::is_output_length_limit_error(err)
+        }) {
             let cont = self
                 .tr(
                     "请接着刚才已完成的操作进度继续执行并完成剩余任务，无需重复已经完成的步骤。",

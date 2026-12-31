@@ -250,6 +250,24 @@ pub fn collect_cross_project_triage_inbox(
     )
 }
 
+pub fn localize_triage_detail(detail: &str, chinese: bool) -> String {
+    if !chinese {
+        return detail.to_string();
+    }
+    if detail == "Modified files ready for diff review" {
+        return "文件改动待审阅".to_string();
+    }
+    if detail == "Tool execution reported an error" {
+        return "工具执行发生错误".to_string();
+    }
+    if let Some(rest) = detail.strip_prefix("Worktree branch `") {
+        if let Some(branch) = rest.strip_suffix("` ready for review") {
+            return format!("独立工作树分支 `{branch}` 待审阅");
+        }
+    }
+    detail.to_string()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

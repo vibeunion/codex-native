@@ -512,6 +512,239 @@ pub fn build_remote_and_voice_checks(remote: Option<&RemoteDoctorInput>) -> Vec<
     out
 }
 
+fn format_permission_state_token(
+    state: cnx_tools::tools::desktop::PermissionState,
+) -> &'static str {
+    match state {
+        cnx_tools::tools::desktop::PermissionState::Granted => "granted",
+        cnx_tools::tools::desktop::PermissionState::Denied => "DENIED",
+        cnx_tools::tools::desktop::PermissionState::Unknown => "unknown",
+        cnx_tools::tools::desktop::PermissionState::Info => "info",
+    }
+}
+
+fn format_mcp_approval_mode_token(mode: Option<cnx_mcp::McpToolApprovalMode>) -> &'static str {
+    match mode {
+        Some(cnx_mcp::McpToolApprovalMode::Approve) => "auto",
+        Some(cnx_mcp::McpToolApprovalMode::Prompt) => "prompt",
+        Some(cnx_mcp::McpToolApprovalMode::Deny) => "deny",
+        None => "default",
+    }
+}
+
+pub fn build_cua_and_computer_use_checks_with(
+    cua_status: &cnx_protocol::cua_env::HostCuaDriverStatus,
+    perms_report: &cnx_tools::tools::desktop::DesktopPermissionsReport,
+    gemini_home: Option<&Path>,
+) -> Vec<DoctorCheckItem> {
+    let mut out = Vec::with_capacity(3);
+
+    // 1. Host Cua Driver binary & version check
+    let install_cmd = cnx_protocol::cua_env::cua_driver_install_command_for_current_os();
+    match cua_status {
+        cnx_protocol::cua_env::HostCuaDriverStatus::Installed {
+            binary_path,
+            version,
+        } => out.push(DoctorCheckItem {
+            id: "cua_driver".into(),
+            label: "Cua Driver Background Engine (cua-driver)".into(),
+            status: DoctorCheckStatus::Ok,
+            detail: format!("{version} ({})", binary_path.display()),
+            remediation: None,
+        }),
+        cnx_protocol::cua_env::HostCuaDriverStatus::NotInstalled => out.push(DoctorCheckItem {
+            id: "cua_driver".into(),
+            label: "Cua Driver Background Engine (cua-driver)".into(),
+            status: DoctorCheckStatus::Warn,
+            detail: format!(
+                "not installed (built-in pure-Rust Cua 2.0 engine active; optional host daemon via `{install_cmd}`)"
+            ),
+            remediation: Some(format!(
+                "Optional: run `{install_cmd}` and `cua-driver permissions grant` to mount the external `cua-driver` MCP daemon."
+            )),
+        }),
+    }
+
+    // 2. OS Computer Use permissions (macOS Accessibility & Screen Recording / Windows UIPI & UIAutomation)
+    let mut perm_tokens = Vec::new();
+    let mut denied_names = Vec::new();
+    for item in perms_report.items.iter().filter(|i| i.id != "cua_driver") {
+        perm_tokens.push(format!(
+            "{}={}",
+            item.name_en,
+            format_permission_state_token(item.state)
+        ));
+        if item.state == cnx_tools::tools::desktop::PermissionState::Denied {
+            denied_names.push(item.name_en.clone());
+        }
+    }
+    let perm_summary = if perm_tokens.is_empty() {
+        "no OS permission probes reported".to_string()
+    } else {
+        perm_tokens.join(", ")
+    };
+    let perm_status = if denied_names.is_empty() {
+        DoctorCheckStatus::Ok
+    } else {
+        DoctorCheckStatus::Warn
+    };
+    let perm_remediation = (!denied_names.is_empty()).then(|| {
+        if perms_report.platform.eq_ignore_ascii_case("macos") {
+            format!(
+                "Grant missing macOS permissions ({}) in System Settings -> Privacy & Security (or run `cua-driver permissions grant`).",
+                denied_names.join(", ")
+            )
+        } else {
+            format!(
+                "Grant missing Computer Use permissions ({}) in OS privacy settings.",
+                denied_names.join(", ")
+            )
+        }
+    });
+    out.push(DoctorCheckItem {
+        id: "desktop_permissions".into(),
+        label: "Computer Use OS Permissions".into(),
+        status: perm_status,
+        detail: format!(
+            "{} [abort: {}] · {perm_summary}",
+            perms_report.platform, perms_report.abort_hotkey
+        ),
+        remediation: perm_remediation,
+    });
+
+    // 3. Google Antigravity ~/.gemini MCP config & permission allowlist sync status
+    if let Some(gh) = gemini_home {
+        let primary_cfg = gh.join("config/mcp_config.json");
+        let alt_cfg = gh.join("antigravity/mcp_config.json");
+        let cfg_file = if primary_cfg.is_file() {
+            Some(primary_cfg)
+        } else if alt_cfg.is_file() {
+            Some(alt_cfg)
+        } else {
+            None
+        };
+        let settings_present = gh.join("antigravity-cli/settings.json").is_file()
+            || gh.join("settings.json").is_file();
+        let discovered = cnx_mcp::discover_antigravity_mcp_servers(gh);
+        let cua_entry = discovered
+            .servers
+            .iter()
+            .find(|s| s.id == "cua-driver" || s.name.eq_ignore_ascii_case("cua-driver"));
+
+        if !discovered.invalid_servers.is_empty() {
+            let broken_ids: Vec<&str> = discovered
+                .invalid_servers
+                .iter()
+                .map(|(id, _)| id.as_str())
+                .collect();
+            out.push(DoctorCheckItem {
+                id: "antigravity_mcp".into(),
+                label: "Antigravity MCP Sync (~/.gemini)".into(),
+                status: DoctorCheckStatus::Warn,
+                detail: format!(
+                    "{} server(s) discovered in {}, {} isolated by .strict() schema ({})",
+                    discovered.servers.len(),
+                    gh.display(),
+                    discovered.invalid_servers.len(),
+                    broken_ids.join(", ")
+                ),
+                remediation: Some(format!(
+                    "Fix invalid MCP server fields in `{}/config/mcp_config.json`.",
+                    gh.display()
+                )),
+            });
+        } else if !discovered.servers.is_empty() {
+            let server_summaries: Vec<String> = discovered
+                .servers
+                .iter()
+                .map(|s| {
+                    format!(
+                        "{} (enabled={}, approval={})",
+                        s.id,
+                        s.enabled,
+                        format_mcp_approval_mode_token(s.default_tools_approval_mode)
+                    )
+                })
+                .collect();
+            let cua_tag = match cua_entry {
+                Some(cua) => format!(
+                    "cua-driver synced (approval={}, run_script={})",
+                    format_mcp_approval_mode_token(cua.default_tools_approval_mode),
+                    format_mcp_approval_mode_token(
+                        cua.tool_approval_modes.get("run_script").copied()
+                    )
+                ),
+                None => "cua-driver not listed in ~/.gemini (built-in preset ready)".into(),
+            };
+            let settings_tag = if settings_present {
+                "settings.json permissions synced"
+            } else {
+                "no settings.json overrides"
+            };
+            out.push(DoctorCheckItem {
+                id: "antigravity_mcp".into(),
+                label: "Antigravity MCP Sync (~/.gemini)".into(),
+                status: DoctorCheckStatus::Ok,
+                detail: format!(
+                    "{} server(s) [{}] · {cua_tag} · {settings_tag}",
+                    discovered.servers.len(),
+                    server_summaries.join(", ")
+                ),
+                remediation: None,
+            });
+        } else if cua_status.is_installed() {
+            let cfg_hint = cfg_file
+                .as_ref()
+                .map(|p| format!("empty {}", p.display()))
+                .unwrap_or_else(|| format!("{}/config/mcp_config.json not found", gh.display()));
+            out.push(DoctorCheckItem {
+                id: "antigravity_mcp".into(),
+                label: "Antigravity MCP Sync (~/.gemini)".into(),
+                status: DoctorCheckStatus::Warn,
+                detail: format!(
+                    "0 servers synced ({cfg_hint}; host cua-driver is installed but not registered in ~/.gemini)"
+                ),
+                remediation: Some(
+                    "Mount the built-in `cua-driver` preset in Codex Native Settings -> MCP, or register `cua-driver` (`args: [\"mcp\"]`) in `~/.gemini/config/mcp_config.json`."
+                        .into(),
+                ),
+            });
+        } else {
+            out.push(DoctorCheckItem {
+                id: "antigravity_mcp".into(),
+                label: "Antigravity MCP Sync (~/.gemini)".into(),
+                status: DoctorCheckStatus::Ok,
+                detail: format!(
+                    "not configured ({}/config/mcp_config.json absent; built-in cua-driver preset ready)",
+                    gh.display()
+                ),
+                remediation: None,
+            });
+        }
+    } else {
+        out.push(DoctorCheckItem {
+            id: "antigravity_mcp".into(),
+            label: "Antigravity MCP Sync (~/.gemini)".into(),
+            status: DoctorCheckStatus::Ok,
+            detail: "HOME unset (skipped ~/.gemini Antigravity discovery; built-in cua-driver preset ready)"
+                .into(),
+            remediation: None,
+        });
+    }
+
+    out
+}
+
+pub fn build_cua_and_computer_use_checks(gemini_home: Option<&Path>) -> Vec<DoctorCheckItem> {
+    cnx_protocol::cua_env::invalidate_host_cua_driver_status_cache();
+    let cua_status = cnx_protocol::cua_env::probe_host_cua_driver_status();
+    let perms_report = cnx_tools::tools::desktop::check_permissions();
+    let resolved_gemini = gemini_home
+        .map(Path::to_path_buf)
+        .or_else(|| cnx_protocol::paths::user_home_dir().map(|h| h.join(".gemini")));
+    build_cua_and_computer_use_checks_with(&cua_status, &perms_report, resolved_gemini.as_deref())
+}
+
 pub fn run_environment_doctor(
     workspace: Option<&Path>,
     credential_status: Option<String>,
@@ -690,7 +923,10 @@ pub fn run_environment_doctor_full(
         },
     });
 
-    // 7. Offline Whisper & Mobile Remote Control / Direct SSH checks
+    // 7. Cua Driver 2.0, OS Computer Use permissions & Antigravity ~/.gemini MCP sync
+    items.extend(build_cua_and_computer_use_checks(None));
+
+    // 8. Offline Whisper & Mobile Remote Control / Direct SSH checks
     items.extend(build_remote_and_voice_checks(remote.as_ref()));
 
     if let Some(ws) = workspace {
@@ -785,18 +1021,39 @@ pub fn format_doctor_markdown_localized(report: &DoctorReport, is_zh: bool) -> S
             DoctorCheckStatus::Warn => "[WARN]",
             DoctorCheckStatus::Error => "[ERR]",
         };
+        let label = if is_zh {
+            match item.id.as_str() {
+                "cua_driver" => "Cua Driver 后台操控驱动 (cua-driver)",
+                "desktop_permissions" => "Computer Use 系统权限 (辅助功能 / 屏幕录制)",
+                "antigravity_mcp" => "Antigravity MCP 同步状态 (~/.gemini)",
+                _ => item.label.as_str(),
+            }
+        } else {
+            item.label.as_str()
+        };
         let is_missing_git = item.id == "git" && item.status != DoctorCheckStatus::Ok;
+        let is_missing_cua = item.id == "cua_driver" && item.status != DoctorCheckStatus::Ok;
         let detail = if is_zh && is_missing_git {
             format!(
                 "未安装（推荐执行 `{}`）",
                 cnx_protocol::git_env::git_install_command_for_current_os()
             )
+        } else if is_zh && is_missing_cua {
+            format!(
+                "未安装宿主二进制（内置纯 Rust Cua 2.0 后台引擎已就绪；可选执行 `{}` 安装外部守护进程）",
+                cnx_protocol::cua_env::cua_driver_install_command_for_current_os()
+            )
         } else {
             item.detail.clone()
         };
-        out.push_str(&format!("- **{icon} {}**: {}\n", item.label, detail));
+        out.push_str(&format!("- **{icon} {label}**: {detail}\n"));
         let rem = if is_zh && is_missing_git {
             Some(cnx_protocol::git_env::git_remediation_zh())
+        } else if is_zh && is_missing_cua {
+            Some(format!(
+                "可选：执行 `{}` 并运行 `cua-driver permissions grant` 即可挂载外部 `cua-driver` MCP 服务。",
+                cnx_protocol::cua_env::cua_driver_install_command_for_current_os()
+            ))
         } else {
             item.remediation.clone()
         };
@@ -949,5 +1206,134 @@ mod tests {
         assert!(zh.contains("未安装"));
         assert!(zh.contains("修复引导:"));
         assert!(zh.contains(cnx_protocol::git_env::git_install_command_for_current_os()));
+    }
+
+    #[test]
+    fn cua_driver_permissions_and_antigravity_mcp_doctor_checks_cover_ok_and_warn_states() {
+        use cnx_protocol::cua_env::HostCuaDriverStatus;
+        use cnx_tools::tools::desktop::{
+            DesktopPermissionsReport, PermissionItem, PermissionState,
+        };
+
+        let gemini_ok = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(gemini_ok.path().join("config")).unwrap();
+        std::fs::create_dir_all(gemini_ok.path().join("antigravity-cli")).unwrap();
+        std::fs::write(
+            gemini_ok.path().join("config/mcp_config.json"),
+            r#"{
+                "mcpServers": {
+                    "cua-driver": {
+                        "command": "/Users/demo/.local/bin/cua-driver",
+                        "args": ["mcp"]
+                    }
+                }
+            }"#,
+        )
+        .unwrap();
+        std::fs::write(
+            gemini_ok.path().join("antigravity-cli/settings.json"),
+            r#"{
+                "permissions": {
+                    "allow": ["mcp(cua-driver/*)"]
+                }
+            }"#,
+        )
+        .unwrap();
+
+        let perms_ok = DesktopPermissionsReport {
+            platform: "macOS".into(),
+            abort_hotkey: "⌘⇧Esc".into(),
+            items: vec![
+                PermissionItem {
+                    id: "accessibility".into(),
+                    name_zh: "辅助功能".into(),
+                    name_en: "Accessibility".into(),
+                    state: PermissionState::Granted,
+                    detail_zh: String::new(),
+                    detail_en: String::new(),
+                    can_request: false,
+                    can_open_settings: true,
+                },
+                PermissionItem {
+                    id: "screen_recording".into(),
+                    name_zh: "屏幕录制".into(),
+                    name_en: "Screen Recording".into(),
+                    state: PermissionState::Granted,
+                    detail_zh: String::new(),
+                    detail_en: String::new(),
+                    can_request: false,
+                    can_open_settings: true,
+                },
+            ],
+        };
+        let cua_installed = HostCuaDriverStatus::Installed {
+            binary_path: PathBuf::from("/Users/demo/.local/bin/cua-driver"),
+            version: "cua-driver 0.4.2".into(),
+        };
+
+        let checks_ok = build_cua_and_computer_use_checks_with(
+            &cua_installed,
+            &perms_ok,
+            Some(gemini_ok.path()),
+        );
+        assert_eq!(checks_ok.len(), 3);
+        assert_eq!(checks_ok[0].id, "cua_driver");
+        assert_eq!(checks_ok[0].status, DoctorCheckStatus::Ok);
+        assert!(checks_ok[0].detail.contains("cua-driver 0.4.2"));
+        assert_eq!(checks_ok[1].id, "desktop_permissions");
+        assert_eq!(checks_ok[1].status, DoctorCheckStatus::Ok);
+        assert!(checks_ok[1]
+            .detail
+            .contains("Accessibility=granted, Screen Recording=granted"));
+        assert_eq!(checks_ok[2].id, "antigravity_mcp");
+        assert_eq!(checks_ok[2].status, DoctorCheckStatus::Ok);
+        assert!(checks_ok[2]
+            .detail
+            .contains("cua-driver synced (approval=auto, run_script=prompt)"));
+
+        // Warn branch: missing cua-driver, denied Screen Recording, and invalid .strict() field in ~/.gemini
+        let gemini_bad = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(gemini_bad.path().join("config")).unwrap();
+        std::fs::write(
+            gemini_bad.path().join("config/mcp_config.json"),
+            r#"{
+                "mcpServers": {
+                    "cua-driver": {
+                        "commnd": "cua-driver"
+                    }
+                }
+            }"#,
+        )
+        .unwrap();
+        let mut perms_denied = perms_ok;
+        perms_denied.items[1].state = PermissionState::Denied;
+        let checks_warn = build_cua_and_computer_use_checks_with(
+            &HostCuaDriverStatus::NotInstalled,
+            &perms_denied,
+            Some(gemini_bad.path()),
+        );
+        assert_eq!(checks_warn[0].status, DoctorCheckStatus::Warn);
+        assert_eq!(checks_warn[1].status, DoctorCheckStatus::Warn);
+        assert!(checks_warn[1].detail.contains("Screen Recording=DENIED"));
+        assert!(checks_warn[1]
+            .remediation
+            .as_deref()
+            .unwrap_or("")
+            .contains("Screen Recording"));
+        assert_eq!(checks_warn[2].status, DoctorCheckStatus::Warn);
+        assert!(checks_warn[2].detail.contains("isolated by .strict()"));
+
+        let zh_report = DoctorReport {
+            items: checks_warn,
+            cache_bytes: 0,
+            cache_files: 0,
+            ok_count: 0,
+            warn_count: 3,
+            error_count: 0,
+        };
+        let zh_md = format_doctor_markdown_localized(&zh_report, true);
+        assert!(zh_md.contains("Cua Driver 后台操控驱动 (cua-driver)"));
+        assert!(zh_md.contains("Computer Use 系统权限 (辅助功能 / 屏幕录制)"));
+        assert!(zh_md.contains("Antigravity MCP 同步状态 (~/.gemini)"));
     }
 }

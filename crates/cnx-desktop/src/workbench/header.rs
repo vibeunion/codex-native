@@ -403,11 +403,11 @@ impl PiDesktopApp {
                             let is_header_renaming = self.sidebar.selected_nav == "chat"
                                 && self.sidebar.renaming_session_id.as_deref()
                                     == Some(active_sid.as_str());
-                            let sb_overridden_to_full = chrome.sandbox_pill
-                                && self.preferences.sandbox_mode
-                                    != cnx_runtime::SandboxMode::FullAccess
+                            let sb_overridden_to_full = self.preferences.sandbox_mode
+                                != cnx_runtime::SandboxMode::FullAccess
                                 && self.effective_sandbox_config().mode
                                     == cnx_runtime::SandboxMode::FullAccess;
+                            let sb_pill_full_label = chrome.sandbox_pill;
 
                             title_row
                                 .when(is_header_renaming, |row| {
@@ -462,12 +462,15 @@ impl PiDesktopApp {
                                             .min_w_0()
                                             .flex_1()
                                             .flex_shrink(1.)
+                                            .overflow_hidden()
                                             .child(
                                                 div()
                                                     .h_full()
                                                     .h_flex()
                                                     .items_center()
                                                     .min_w_0()
+                                                    .flex_shrink(1.)
+                                                    .overflow_hidden()
                                                     .text_size(self.ui_text(14.))
                                                     .font_semibold()
                                                     .text_color(rgb(c.text_primary))
@@ -478,20 +481,22 @@ impl PiDesktopApp {
                                             )
                                             .when(self.sidebar.selected_nav == "chat", |trow| {
                                                 trow.child(
-                                                    icon_button(
-                                                        "header-rename-session",
-                                                        self.tr("重命名会话", "Rename thread"),
-                                                        Glyph::SquarePen,
-                                                    )
-                                                    .on_click(cx.listener(
-                                                        move |this, _, window, cx| {
-                                                            this.start_rename_conversation(
-                                                                &rename_sid,
-                                                                window,
-                                                                cx,
-                                                            );
-                                                        },
-                                                    )),
+                                                    div().flex_shrink_0().child(
+                                                        icon_button(
+                                                            "header-rename-session",
+                                                            self.tr("重命名会话", "Rename thread"),
+                                                            Glyph::SquarePen,
+                                                        )
+                                                        .on_click(cx.listener(
+                                                            move |this, _, window, cx| {
+                                                                this.start_rename_conversation(
+                                                                    &rename_sid,
+                                                                    window,
+                                                                    cx,
+                                                                );
+                                                            },
+                                                        )),
+                                                    ),
                                                 )
                                             })
                                             .child(crate::ui_primitives::window_drag_spacer()),
@@ -538,32 +543,40 @@ impl PiDesktopApp {
                                     },
                                 )
                                 .when(sb_overridden_to_full, |row| {
+                                    let sb_lbl = if sb_pill_full_label {
+                                        self.tr("⚠ 无沙箱隔离", "⚠ Sandbox Overridden")
+                                    } else {
+                                        self.tr("⚠ 无沙箱", "⚠ No Sandbox")
+                                    };
                                     row.child(
-                                        Button::new("header-sandbox-overridden-pill")
-                                            .ghost()
-                                            .xsmall()
-                                            .h(px(22.))
-                                            .px(px(8.))
-                                            .rounded_full()
-                                            .bg(rgba(c.destructive_surface))
-                                            .child(
-                                                div()
-                                                    .text_size(px(11.))
-                                                    .font_medium()
-                                                    .whitespace_nowrap()
-                                                    .text_color(rgb(c.workflow_error))
-                                                    .child(self.tr(
-                                                        "⚠ 无沙箱隔离",
-                                                        "⚠ Sandbox Overridden",
-                                                    )),
-                                            )
-                                            .on_click(cx.listener(|this, _, _, cx| {
+                                        div().flex_shrink_0().child(
+                                            Button::new("header-sandbox-overridden-pill")
+                                                .ghost()
+                                                .xsmall()
+                                                .h(px(22.))
+                                                .px(px(if sb_pill_full_label { 8. } else { 6. }))
+                                                .rounded_full()
+                                                .bg(rgba(c.destructive_surface))
+                                                .tooltip(self.tr(
+                                                    "当前执行策略已覆盖沙箱为完全访问模式（无隔离保护），点击查看安全与沙箱设置",
+                                                    "Sandbox isolation is overridden to Full Access; click to review security settings",
+                                                ))
+                                                .child(
+                                                    div()
+                                                        .text_size(px(11.))
+                                                        .font_medium()
+                                                        .whitespace_nowrap()
+                                                        .text_color(rgb(c.workflow_error))
+                                                        .child(sb_lbl),
+                                                )
+                                                .on_click(cx.listener(|this, _, _, cx| {
                                                 this.settings_ui.show_settings = true;
                                                 this.settings_ui.settings_section =
                                                     crate::ui_primitives::SettingsSection::General;
-                                                this.settings_ui.general_category_filter = 2;
-                                                cx.notify();
-                                            })),
+                                                    this.settings_ui.general_category_filter = 2;
+                                                    cx.notify();
+                                                })),
+                                        ),
                                     )
                                 })
 
@@ -695,7 +708,7 @@ impl PiDesktopApp {
                                                                 .child(self.tr("移交本地 ▾", "Hand off ▾")),
                                                         )
                                                         .dropdown_menu_with_anchor(
-                                                            Anchor::BottomLeft,
+                                                            Anchor::TopLeft,
                                                             move |menu, _, _| {
                                                                 let app_handoff = app.clone();
                                                                 let handoff_lbl = if is_zh {
@@ -952,17 +965,7 @@ impl PiDesktopApp {
                         });
                         let is_zh = self.language == Language::Chinese;
                         let cur_scope = self.session.package_scope.clone();
-                        let can_crystallize = self
-                            .session
-                            .messages
-                            .iter()
-                            .any(|m| m.role == cnx_runtime::Role::User)
-                            && self
-                                .session
-                                .messages
-                                .iter()
-                                .any(|m| m.role == cnx_runtime::Role::Assistant);
-                        let mut bar = if !pkgs.is_empty() {
+                        let bar = if !pkgs.is_empty() {
                             let scope_app = cx.entity().downgrade();
                             let scope_lbl = cur_scope
                                 .as_deref()
@@ -997,7 +1000,7 @@ impl PiDesktopApp {
                                             .child(scope_lbl),
                                     )
                                     .dropdown_menu_with_anchor(
-                                        Anchor::BottomRight,
+                                        Anchor::TopRight,
                                         move |mut menu, _, _| {
                                             let all_app = scope_app.clone();
                                             let all_lbl = if is_zh {
@@ -1042,133 +1045,9 @@ impl PiDesktopApp {
                         } else {
                             bar
                         };
-                        let wb_mode = self.preferences.workbench_mode;
-                        let is_office_wb = wb_mode == cnx_runtime::WorkbenchMode::OfficeResearch;
-                        let wb_lbl = if is_zh {
-                            wb_mode.label_zh()
-                        } else {
-                            wb_mode.label_en()
-                        };
-                        bar = bar
-                            .child(
-                                Button::new("hdr-workbench-mode-btn")
-                                    .ghost()
-                                    .small()
-                                    .h(px(28.))
-                                    .px(px(7.))
-                                    .rounded(px(8.))
-                                    .selected(is_office_wb)
-                                    .tooltip(self.tr(
-                                        "切换研发模式 / 办公研究模式 (⌘⇧E / Ctrl+Shift+E)：自适应面板与首屏引导",
-                                        "Toggle Coding vs. Office & Research mode (⌘⇧E / Ctrl+Shift+E)",
-                                    ))
-                                    .child(
-                                        div()
-                                            .h_flex()
-                                            .items_center()
-                                            .gap(px(4.))
-                                            .text_size(self.ui_text(11.5))
-                                            .text_color(rgba(c.foreground_subtle))
-                                            .child(
-                                                Icon::new(if is_office_wb {
-                                                    Glyph::BookOpen
-                                                } else {
-                                                    Glyph::Code
-                                                })
-                                                .size(px(12.)),
-                                            )
-                                            .child(wb_lbl),
-                                    )
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        let next = match this.preferences.workbench_mode {
-                                            cnx_runtime::WorkbenchMode::Coding => {
-                                                cnx_runtime::WorkbenchMode::OfficeResearch
-                                            }
-                                            cnx_runtime::WorkbenchMode::OfficeResearch => {
-                                                cnx_runtime::WorkbenchMode::Coding
-                                            }
-                                        };
-                                        this.set_workbench_mode_action(next, cx);
-                                    })),
-                            )
-                            .child(
-                                Button::new("hdr-design-check-btn")
-                                    .ghost()
-                                    .small()
-                                    .h(px(28.))
-                                    .px(px(6.))
-                                    .rounded(px(8.))
-                                    .selected(
-                                        self.overlay_ui
-                                            .last_design_audit
-                                            .as_ref()
-                                            .is_some_and(|r| !r.findings.is_empty()),
-                                    )
-                                    .tooltip(self.tr(
-                                        "执行设计系统与无障碍规范巡检 (/design-check)",
-                                        "Run design-system & accessibility audit (/design-check)",
-                                    ))
-                                    .child(Icon::new(Glyph::Eye).size(px(13.)))
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        this.run_workspace_design_audit_action(
-                                            false,
-                                            Some(window),
-                                            cx,
-                                        );
-                                    })),
-                            );
-                        bar = bar.child(
-                            Button::new("hdr-local-env-config-btn")
-                                .ghost()
-                                .small()
-                                .h(px(28.))
-                                .px(px(6.))
-                                .rounded(px(8.))
-                                .selected(self.overlay_ui.local_env_editor_open)
-                                .tooltip(self.tr(
-                                    "可视化配置本地环境 (.codex/environment.toml)",
-                                    "Configure Local Environment (.codex/environment.toml)",
-                                ))
-                                .child(Icon::new(Glyph::SlidersHorizontal).size(px(13.)))
-                                .on_click(cx.listener(|this, _, window, cx| {
-                                    this.toggle_local_env_editor(window, cx);
-                                })),
-                        );
-                        if can_crystallize {
-                            bar = bar.child(
-                                Button::new("hdr-crystallize-skill-btn")
-                                    .ghost()
-                                    .small()
-                                    .h(px(28.))
-                                    .px(px(7.))
-                                    .rounded(px(8.))
-                                    .tooltip(self.tr(
-                                        "将当前会话轨迹一键提炼为项目共享技能 (.codex/skills/*/SKILL.md)",
-                                        "Crystallize session into a DLP-redacted project skill (.codex/skills/*/SKILL.md)",
-                                    ))
-                                    .accessibility_label(self.tr("提炼技能", "Save Skill"))
-                                    .child(
-                                        div()
-                                            .h_flex()
-                                            .items_center()
-                                            .gap(px(4.))
-                                            .text_size(self.ui_text(11.5))
-                                            .text_color(rgba(c.foreground_subtle))
-                                            .child(Icon::new(Glyph::Sparkles).size(px(12.)))
-                                            .child(self.tr("提炼技能", "Save Skill")),
-                                    )
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        let _ = this.crystallize_active_session_to_skill_action(
-                                            cnx_runtime::skill_crystallizer::SkillSaveScope::WorkspaceShared,
-                                            None,
-                                            cx,
-                                        );
-                                    })),
-                            );
-                        }
                         bar
                     })
-                    // Official Local Environment Actions (`.codex/environment.toml` / auto-detected Run & Test)
+                    // Official Local Environment Actions (explicit `.codex/environment.toml` only)
                     .when(!compact && !self.is_standalone_active_workspace(), |bar| {
                         thread_local! {
                             static ENV_ACTIONS_CACHE: std::cell::RefCell<
@@ -1184,7 +1063,11 @@ impl PiDesktopApp {
                                     return cached_acts.clone();
                                 }
                             }
-                            let loaded = cnx_runtime::worktree::load_or_detect_local_environment_actions(&active_dir);
+                            let loaded = if active_dir.join(".codex/environment.toml").is_file() {
+                                cnx_runtime::worktree::load_or_detect_local_environment_actions(&active_dir)
+                            } else {
+                                Vec::new()
+                            };
                             *guard = Some((active_dir.clone(), bucket, loaded.clone()));
                             loaded
                         });
@@ -1305,7 +1188,7 @@ impl PiDesktopApp {
                                             .text_color(rgba(c.foreground_subtle)),
                                     )
                                     .dropdown_menu_with_anchor(
-                                        Anchor::BottomRight,
+                                        Anchor::TopRight,
                                         move |mut menu, _, _| {
                                             for target in &targets {
                                                 let target = *target;
@@ -1352,15 +1235,39 @@ impl PiDesktopApp {
                             })),
                         )
                     })
-                    .child(
-                        icon_button(
-                            "toggle-terminal",
-                            self.tr("终端", "Toggle terminal"),
-                            Glyph::Terminal,
-                        )
-                        .selected(self.terminal_ui.terminal_visible)
-                        .on_click(cx.listener(|this, _, _, cx| this.toggle_terminal(cx))),
-                    )
+                    .child({
+                        let logs_open = self.terminal_ui.terminal_visible;
+                        let logs_tip = if logs_open {
+                            self.tr("关闭命令与日志", "Close Commands & Logs")
+                        } else {
+                            self.tr("打开命令与日志", "Open Commands & Logs")
+                        };
+                        let logs_lbl = if compact {
+                            self.tr("日志", "Logs")
+                        } else {
+                            self.tr("命令与日志", "Commands & Logs")
+                        };
+                        Button::new("toggle-terminal")
+                            .ghost()
+                            .small()
+                            .h(px(28.))
+                            .px(px(7.))
+                            .rounded(px(8.))
+                            .selected(logs_open)
+                            .tooltip(logs_tip)
+                            .accessibility_label(logs_tip)
+                            .child(
+                                div()
+                                    .h_flex()
+                                    .items_center()
+                                    .gap(px(4.))
+                                    .text_size(self.ui_text(11.5))
+                                    .text_color(rgba(c.foreground_subtle))
+                                    .child(Icon::new(Glyph::Terminal).size(px(13.5)))
+                                    .child(logs_lbl),
+                            )
+                            .on_click(cx.listener(|this, _, _, cx| this.toggle_terminal(cx)))
+                    })
                     .child({
                         let pane_open = self.review_ui.review_visible
                             || self.workflow_pane_active()
@@ -1458,21 +1365,21 @@ impl PiDesktopApp {
                         }
                     })
                     .child({
+                        let is_zh = self.language == Language::Chinese;
+                        let can_crystallize = self
+                            .session
+                            .messages
+                            .iter()
+                            .any(|m| m.role == cnx_runtime::Role::User)
+                            && self
+                                .session
+                                .messages
+                                .iter()
+                                .any(|m| m.role == cnx_runtime::Role::Assistant);
+                        let wb_mode_cur = self.preferences.workbench_mode;
                         let zen_active = !self.sidebar.sidebar_visible
                             && !self.review_ui.review_visible
                             && self.aux_ui.conversation_only_saved_chrome.is_some();
-                        let focus_tip = self.tr(
-                            "纯对话专注模式 (⌘⇧O / Ctrl+X O)：一键收起或恢复左右侧栏，保持输入草稿与光标不丢失",
-                            "Conversation-Only Focus (⌘⇧O / Ctrl+X O): hide/restore both sidebars while preserving composer draft",
-                        );
-                        icon_button("toggle-conversation-only", focus_tip, Glyph::Maximize)
-                            .selected(zen_active)
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.toggle_conversation_only_mode(cx);
-                            }))
-                    })
-                    .child({
-                        let is_zh = self.language == Language::Chinese;
                         let lang = self.language;
                         let app = cx.entity().downgrade();
                         let outline_open = self.aux_ui.thread_outline_open;
@@ -1520,8 +1427,103 @@ impl PiDesktopApp {
                                         )
                                     }),
                             )
-                            .dropdown_menu_with_anchor(Anchor::BottomRight, move |menu, _, _| {
+                            .dropdown_menu_with_anchor(Anchor::TopRight, move |menu, _, _| {
                                 let mut m = menu;
+                                let app_wb = app.clone();
+                                let wb_menu_lbl = match (is_zh, wb_mode_cur) {
+                                    (true, cnx_runtime::WorkbenchMode::Coding) => {
+                                        "切换为办公研究模式 (Ctrl+Shift+E)"
+                                    }
+                                    (true, cnx_runtime::WorkbenchMode::OfficeResearch) => {
+                                        "✓ 办公研究模式（点击切回研发模式）"
+                                    }
+                                    (false, cnx_runtime::WorkbenchMode::Coding) => {
+                                        "Switch to Office & Research Mode"
+                                    }
+                                    (false, cnx_runtime::WorkbenchMode::OfficeResearch) => {
+                                        "✓ Office & Research Mode (Switch to Coding)"
+                                    }
+                                };
+                                m = m.item(PopupMenuItem::new(wb_menu_lbl).on_click(
+                                    move |_, _, cx| {
+                                        let _ = app_wb.update(cx, |this, cx| {
+                                            let next = match this.preferences.workbench_mode {
+                                                cnx_runtime::WorkbenchMode::Coding => {
+                                                    cnx_runtime::WorkbenchMode::OfficeResearch
+                                                }
+                                                cnx_runtime::WorkbenchMode::OfficeResearch => {
+                                                    cnx_runtime::WorkbenchMode::Coding
+                                                }
+                                            };
+                                            this.set_workbench_mode_action(next, cx);
+                                        });
+                                    },
+                                ));
+                                let app_zen = app.clone();
+                                let zen_lbl = match (is_zh, zen_active) {
+                                    (true, true) => "✓ 纯对话专注模式",
+                                    (true, false) => "纯对话专注模式",
+                                    (false, true) => "✓ Conversation-Only Focus",
+                                    (false, false) => "Conversation-Only Focus",
+                                };
+                                m = m.item(PopupMenuItem::new(zen_lbl).on_click(
+                                    move |_, _, cx| {
+                                        let _ = app_zen.update(cx, |this, cx| {
+                                            this.toggle_conversation_only_mode(cx);
+                                        });
+                                    },
+                                ));
+                                if can_crystallize {
+                                    let app_cryst = app.clone();
+                                    let cryst_lbl = if is_zh {
+                                        "提炼当前会话为项目技能"
+                                    } else {
+                                        "Save Session as Project Skill"
+                                    };
+                                    m = m.item(PopupMenuItem::new(cryst_lbl).on_click(
+                                        move |_, _, cx| {
+                                            let _ = app_cryst.update(cx, |this, cx| {
+                                                let _ = this.crystallize_active_session_to_skill_action(
+                                                    cnx_runtime::skill_crystallizer::SkillSaveScope::WorkspaceShared,
+                                                    None,
+                                                    cx,
+                                                );
+                                            });
+                                        },
+                                    ));
+                                }
+                                let app_env = app.clone();
+                                let env_lbl = if is_zh {
+                                    "配置本地环境 (.codex/environment.toml)"
+                                } else {
+                                    "Configure Local Environment"
+                                };
+                                m = m.item(PopupMenuItem::new(env_lbl).on_click(
+                                    move |_, window, cx| {
+                                        let _ = app_env.update(cx, |this, cx| {
+                                            this.toggle_local_env_editor(window, cx);
+                                        });
+                                    },
+                                ));
+                                let app_audit = app.clone();
+                                let audit_lbl = if is_zh {
+                                    "界面与无障碍规范巡检 (/design-check)"
+                                } else {
+                                    "Design & Accessibility Audit"
+                                };
+                                m = m
+                                    .item(PopupMenuItem::new(audit_lbl).on_click(
+                                        move |_, window, cx| {
+                                            let _ = app_audit.update(cx, |this, cx| {
+                                                this.run_workspace_design_audit_action(
+                                                    false,
+                                                    Some(window),
+                                                    cx,
+                                                );
+                                            });
+                                        },
+                                    ))
+                                    .separator();
                                 if has_messages {
                                     let app_outline = app.clone();
                                     let outline_lbl = match (is_zh, outline_open) {

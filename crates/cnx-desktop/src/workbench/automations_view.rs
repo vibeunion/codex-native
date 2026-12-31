@@ -161,15 +161,20 @@ impl PiDesktopApp {
 
         div()
             .id("automations-scroll")
+            .w_full()
+            .min_w_0()
             .flex_1()
             .min_h_0()
             .overflow_y_scroll()
             .v_flex()
-            .p_6()
+            .px_4()
+            .py_5()
             .gap_4()
-            // Clean Official Header: Title + [规则 / 收件箱] Segmented Control + [+ 新建自动化] + [⋯]
+            // Clean Official Header: Title + Segmented Control + New Automation + More menu
             .child(
                 div()
+                    .w_full()
+                    .min_w_0()
                     .h_flex()
                     .flex_wrap()
                     .items_center()
@@ -177,9 +182,11 @@ impl PiDesktopApp {
                     .gap_3()
                     .child(
                         div()
+                            .min_w_0()
                             .h_flex()
+                            .flex_wrap()
                             .items_center()
-                            .gap_3()
+                            .gap_2()
                             .child(heading(self.t().automations))
                             .child(
                                 div()
@@ -264,7 +271,9 @@ impl PiDesktopApp {
                     )
                     .child(
                         div()
+                            .min_w_0()
                             .h_flex()
+                            .flex_wrap()
                             .items_center()
                             .gap_2()
                             .child(

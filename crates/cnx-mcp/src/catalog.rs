@@ -66,6 +66,8 @@ pub fn localized_mcp_category_label(category: &str, chinese: bool) -> &'static s
     match (category, chinese) {
         ("All", true) => "全部",
         ("All", false) => "All",
+        ("Desktop & OS", true) => "桌面与系统操控",
+        ("Desktop & OS", false) => "Desktop & OS",
         ("Browser", true) => "浏览器自动化",
         ("Browser", false) => "Browser",
         ("Git & Issues", true) => "Git 与工单",
@@ -127,7 +129,17 @@ pub fn builtin_catalog() -> Vec<McpCatalogEntry> {
         }
     };
 
+    let cua_cfg = super::protocol::cua_driver_default_preset();
     vec![
+        McpCatalogEntry {
+            category: "Desktop & OS".into(),
+            category_zh: "桌面与系统操控".into(),
+            name_zh: "Cua Driver 后台桌面操控".into(),
+            description: "Antigravity-compatible background OS & app Computer Use over Accessibility tree, snapshot element tokens, and virtual agent cursor".into(),
+            description_zh: "对标 Google Antigravity 的后台无抢占原生桌面操控（无障碍树 + 快照 element_token + 独立虚拟光标，兼容 macOS/Windows/Linux）".into(),
+            env_hints: Vec::new(),
+            config: cua_cfg,
+        },
         entry(
             "Browser",
             "浏览器自动化",
@@ -502,7 +514,16 @@ mod catalog_i18n_tests {
     #[test]
     fn builtin_mcp_catalog_has_complete_bilingual_names_categories_and_descriptions() {
         let items = builtin_catalog();
-        assert_eq!(items.len(), 21);
+        assert_eq!(items.len(), 22);
+        let cua = items
+            .iter()
+            .find(|e| e.config.id == "cua-driver")
+            .expect("cua-driver catalog entry present");
+        assert_eq!(cua.config.tool_timeout_sec, Some(180));
+        assert_eq!(
+            cua.config.default_tools_approval_mode,
+            Some(crate::McpToolApprovalMode::Approve)
+        );
         for item in &items {
             assert!(!item.localized_name(true).trim().is_empty());
             assert!(!item.localized_name(false).trim().is_empty());

@@ -71,7 +71,7 @@ struct IShellLinkWVtbl {
         unsafe extern "system" fn(*mut IShellLinkW, *const Guid, *mut *mut c_void) -> i32,
     add_ref: unsafe extern "system" fn(*mut IShellLinkW) -> u32,
     release: unsafe extern "system" fn(*mut IShellLinkW) -> u32,
-    get_path: usize,
+    get_path: unsafe extern "system" fn(*mut IShellLinkW, *mut u16, i32, *mut c_void, u32) -> i32,
     get_id_list: usize,
     set_id_list: usize,
     get_description: usize,
@@ -105,7 +105,7 @@ struct IPersistFileVtbl {
     release: unsafe extern "system" fn(*mut IPersistFile) -> u32,
     get_class_id: usize,
     is_dirty: usize,
-    load: usize,
+    load: unsafe extern "system" fn(*mut IPersistFile, *const u16, u32) -> i32,
     save: unsafe extern "system" fn(*mut IPersistFile, *const u16, i32) -> i32,
     save_completed: usize,
     get_cur_file: usize,
@@ -294,6 +294,101 @@ pub(super) fn read_registered_install_dir(app_name: &str) -> Option<PathBuf> {
     query_hkcu_reg_sz(INNO_APP_KEY, "InstallLocation")
         .or_else(|| query_hkcu_reg_sz(&custom_key, "InstallLocation"))
         .map(PathBuf::from)
+}
+
+/// Reads the target executable path stored inside an existing Windows `.lnk` file via COM.
+pub(super) fn read_windows_shortcut_target(shortcut_path: &Path) -> Option<PathBuf> {
+    const RPC_E_CHANGED_MODE: i32 = 0x8001_0106_u32 as i32;
+    const STGM_READ: u32 = 0x0000_0000;
+    const SLGP_RAWPATH: u32 = 0x0000_0004;
+    if !shortcut_path.is_file() {
+        return None;
+    }
+    let lnk_w = to_wide_null(&shortcut_path.to_string_lossy());
+    unsafe {
+        let hr_init = CoInitializeEx(null(), COINIT_APARTMENTTHREADED);
+        if hr_init < 0 && hr_init != RPC_E_CHANGED_MODE {
+            return None;
+        }
+        let _com_guard = ComInitGuard {
+            should_uninit: hr_init == 0 || hr_init == 1,
+        };
+        let mut raw_link: *mut c_void = null_mut();
+        let hr = CoCreateInstance(
+            &CLSID_SHELL_LINK,
+            null_mut(),
+            CLSCTX_INPROC_SERVER,
+            &IID_ISHELL_LINK_W,
+            &mut raw_link,
+        );
+        if hr < 0 || raw_link.is_null() {
+            return None;
+        }
+        let shell_link = raw_link.cast::<IShellLinkW>();
+        let out = (|| -> Option<PathBuf> {
+            let vtbl = &*(*shell_link).lp_vtbl;
+            let mut raw_persist: *mut c_void = null_mut();
+            let hr_qi = (vtbl.query_interface)(shell_link, &IID_IPERSIST_FILE, &mut raw_persist);
+            if hr_qi < 0 || raw_persist.is_null() {
+                return None;
+            }
+            let persist = raw_persist.cast::<IPersistFile>();
+            let p_vtbl = &*(*persist).lp_vtbl;
+            let hr_load = (p_vtbl.load)(persist, lnk_w.as_ptr(), STGM_READ);
+            let _ = (p_vtbl.release)(persist);
+            if hr_load < 0 {
+                return None;
+            }
+            let mut buf = [0u16; 1024];
+            let hr_get = (vtbl.get_path)(
+                shell_link,
+                buf.as_mut_ptr(),
+                buf.len() as i32,
+                null_mut(),
+                SLGP_RAWPATH,
+            );
+            if hr_get < 0 {
+                return None;
+            }
+            let nul = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+            let decoded = String::from_utf16_lossy(&buf[..nul]).trim().to_string();
+            (!decoded.is_empty()).then(|| PathBuf::from(decoded))
+        })();
+        let _ = ((*(*shell_link).lp_vtbl).release)(shell_link);
+        out
+    }
+}
+
+/// Removes dead legacy brand `.lnk` files (e.g. `Anyong DSH.lnk`) whose target binary no longer exists.
+pub(super) fn cleanup_dead_legacy_brand_shortcuts(
+    dirs: &[PathBuf],
+    current_app_name: &str,
+) -> Vec<PathBuf> {
+    let mut removed = Vec::new();
+    let candidate_stems = [
+        "Anyong DSH",
+        "Anyong",
+        "西谷智灯暗涌平台",
+        "Codex Native",
+        current_app_name,
+    ];
+    for dir in dirs {
+        if !dir.is_dir() {
+            continue;
+        }
+        for stem in candidate_stems {
+            let lnk = dir.join(format!("{stem}.lnk"));
+            if !lnk.is_file() {
+                continue;
+            }
+            if let Some(target) = read_windows_shortcut_target(&lnk) {
+                if !target.exists() && std::fs::remove_file(&lnk).is_ok() {
+                    removed.push(lnk);
+                }
+            }
+        }
+    }
+    removed
 }
 
 /// Creates a `.lnk` Windows Shell shortcut via pure Win32 COM (`IShellLinkW` + `IPersistFile`).

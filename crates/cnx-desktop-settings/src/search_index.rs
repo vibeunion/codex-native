@@ -508,6 +508,7 @@ mod tests {
             "providers",
             "shortcuts",
             "agent-capabilities",
+            "memory",
             "skills",
             "subagents",
             "activity",

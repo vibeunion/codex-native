@@ -227,9 +227,9 @@ impl ThemeColors {
             workflow_node_bg: 0x0d0d0d08,
             workflow_node_hover: 0x0d0d0d14,
             workflow_active: 0xe07b00,
-            workflow_error: 0xe03131,
-            destructive_surface: 0xe031311a,
-            destructive_border: 0xe031314d,
+            workflow_error: 0xb91c1c,
+            destructive_surface: 0xb91c1c14,
+            destructive_border: 0xb91c1c45,
             workflow_connector: 0xa7a7a7,
             workflow_avatars: [
                 0x54b9a6, 0xf19d38, 0x6464ef, 0x885cf5, 0x3c82f6, 0xed712e, 0xeb4699, 0x5bc67a,
@@ -247,7 +247,7 @@ impl ThemeColors {
             remote_continuity_subtle: 0x94a3b8,
             git_modified: 0xc97a00,
             git_added: 0x1e8a3e,
-            git_deleted: 0xe03131,
+            git_deleted: 0xb91c1c,
             git_renamed: 0x0284c7,
             git_untracked: 0x16a34a,
             git_ignored: 0x0d0d0d61,
@@ -519,9 +519,9 @@ mod tests {
     fn destructive_tokens_follow_theme_cascade() {
         let light = ThemeColors::light();
         assert_eq!(light.card_border, 0x0d0d0d1a);
-        assert_eq!(light.workflow_error, 0xe03131);
-        assert_eq!(light.destructive_surface, 0xe031311a);
-        assert_eq!(light.destructive_border, 0xe031314d);
+        assert_eq!(light.workflow_error, 0xb91c1c);
+        assert_eq!(light.destructive_surface, 0xb91c1c14);
+        assert_eq!(light.destructive_border, 0xb91c1c45);
 
         let dark = ThemeColors::dark();
         assert_eq!(dark.card_border, 0xffffff1a);

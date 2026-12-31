@@ -388,10 +388,14 @@ impl PiDesktopApp {
                                 let eval_id = skill.id.clone();
                                 let active_eval = self.skill_prompt.skill_eval_target_id == eval_id;
                                 Button::new(format!("settings-eval-sel-{}", skill.id))
-                                    .ghost()
+                                    .secondary()
                                     .xsmall()
                                     .selected(active_eval)
-                                    .child("Eval")
+                                    .tooltip(self.tr(
+                                        "测试该技能能否在合适的场景下被正确调用",
+                                        "Test whether this skill triggers on matching prompts",
+                                    ))
+                                    .child(self.tr("技能评测", "Eval"))
                                     .on_click(cx.listener(move |this, _, _, cx| {
                                         this.select_skill_eval_target_action(eval_id.clone(), cx);
                                     }))
@@ -414,9 +418,9 @@ impl PiDesktopApp {
                                 .child(div().text_size(self.ui_text(14.)).font_semibold().child(
                                     format!(
                                         "{} ({})",
-                                        self.tr("Skill 触发评测工坊", "Skill Eval Playground"),
+                                        self.tr("技能触发测试", "Skill Trigger Eval"),
                                         if target_id.is_empty() {
-                                            "none"
+                                            self.tr("未选择技能", "none")
                                         } else {
                                             target_id.as_str()
                                         }
@@ -441,12 +445,21 @@ impl PiDesktopApp {
                                                 .secondary()
                                                 .xsmall()
                                                 .disabled(target_id.is_empty() || self.is_executing)
-                                                .child(self.tr("实战 A/B 评测", "Run Live A/B"))
+                                                .child(self.tr("效果对比测试", "Live A/B Eval"))
                                                 .on_click(cx.listener(|this, _, _, cx| {
                                                     this.run_skill_ab_eval_action(cx);
                                                 })),
                                         ),
                                 ),
+                        )
+                        .child(
+                            div()
+                                .text_size(self.ui_text(11.5))
+                                .text_color(rgba(c.foreground_subtle))
+                                .child(self.tr(
+                                    "填写示例：每行一条，`+ 帮我审查这段策略的过拟合风险`（应触发）或 `- 今天天气怎么样`（不应触发）。",
+                                    "Example: one prompt per line, `+ review this strategy` (should trigger) or `- hello` (should not trigger).",
+                                )),
                         )
                         .when_some(self.skill_prompt.inputs.as_ref(), |col, sp_inputs| {
                             col.child(
@@ -1889,24 +1902,68 @@ impl PiDesktopApp {
                                     this.set_preferred_terminal_shell_action(String::new(), cx);
                                 })),
                         )
-                        .children(shells.into_iter().enumerate().map(|(idx, sh)| {
-                            let is_sel = current_shell == sh;
-                            let sh_set = sh.clone();
-                            let label = std::path::Path::new(&sh)
-                                .file_name()
-                                .and_then(|n| n.to_str())
-                                .unwrap_or(&sh)
-                                .to_string();
-                            Button::new(("pty-shell-opt", idx))
-                                .ghost()
-                                .small()
-                                .selected(is_sel)
-                                .tooltip(sh.clone())
-                                .child(label)
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.set_preferred_terminal_shell_action(sh_set.clone(), cx);
-                                }))
-                        }))
+                        .children({
+                            let mut base_counts: std::collections::HashMap<String, usize> =
+                                std::collections::HashMap::new();
+                            for sh in &shells {
+                                let base = std::path::Path::new(sh)
+                                    .file_name()
+                                    .and_then(|n| n.to_str())
+                                    .unwrap_or(sh.as_str())
+                                    .to_ascii_lowercase();
+                                *base_counts.entry(base).or_insert(0) += 1;
+                            }
+                            let current_key =
+                                crate::pty_terminal::normalize_shell_identity_key(&current_shell);
+                            let cx_for_list = &mut *cx;
+                            shells.into_iter().enumerate().map(move |(idx, sh)| {
+                                let is_sel = !current_key.is_empty()
+                                    && crate::pty_terminal::normalize_shell_identity_key(&sh)
+                                        == current_key;
+                                let sh_set = sh.clone();
+                                let path_obj = std::path::Path::new(&sh);
+                                let base_name = path_obj
+                                    .file_name()
+                                    .and_then(|n| n.to_str())
+                                    .unwrap_or(&sh);
+                                let is_dup = base_counts
+                                    .get(&base_name.to_ascii_lowercase())
+                                    .copied()
+                                    .unwrap_or(0)
+                                    > 1;
+                                let label = if is_dup {
+                                    let parent_hint = path_obj
+                                        .parent()
+                                        .and_then(|p| {
+                                            p.file_name()
+                                                .and_then(|n| n.to_str())
+                                                .filter(|s| !s.is_empty())
+                                                .map(str::to_string)
+                                                .or_else(|| Some(p.to_string_lossy().into_owned()))
+                                        })
+                                        .unwrap_or_default();
+                                    if parent_hint.is_empty() {
+                                        base_name.to_string()
+                                    } else {
+                                        format!("{base_name} ({parent_hint})")
+                                    }
+                                } else {
+                                    base_name.to_string()
+                                };
+                                Button::new(("pty-shell-opt", idx))
+                                    .ghost()
+                                    .small()
+                                    .selected(is_sel)
+                                    .tooltip(sh.clone())
+                                    .child(label)
+                                    .on_click(cx_for_list.listener(move |this, _, _, cx| {
+                                        this.set_preferred_terminal_shell_action(
+                                            sh_set.clone(),
+                                            cx,
+                                        );
+                                    }))
+                            })
+                        })
                         .into_any_element(),
                     false,
                     c,

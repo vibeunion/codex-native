@@ -230,7 +230,7 @@ impl PiDesktopApp {
             } else {
                 None
             };
-            let custom_prompts = cnx_runtime::custom_prompts::discover_custom_prompts(
+            let custom_prompts = cnx_runtime::custom_prompts::discover_custom_prompts_with_builtins(
                 &probe_ws,
                 cnx_runtime::workspace_context::user_home_dir().as_deref(),
             );

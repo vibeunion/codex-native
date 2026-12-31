@@ -41,6 +41,8 @@ pub struct UiNode {
     pub width: i32,
     pub height: i32,
     pub depth: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub element_token: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
@@ -215,6 +217,76 @@ pub struct DesktopPermissionsReport {
     pub items: Vec<PermissionItem>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ActuatorEffectStatus {
+    Confirmed,
+    Partial,
+    Unverifiable,
+    SuspectedNoop,
+    Refused,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ActuatorReceipt {
+    pub status: ActuatorEffectStatus,
+    pub action: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub app: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub element_token: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub readback_value: Option<String>,
+    pub detail: String,
+}
+
+pub(crate) fn cua_driver_permission_item() -> PermissionItem {
+    match cnx_protocol::cua_env::probe_host_cua_driver_status() {
+        cnx_protocol::cua_env::HostCuaDriverStatus::Installed {
+            binary_path,
+            version,
+        } => PermissionItem {
+            id: "cua_driver".into(),
+            name_zh: "Cua Driver 原生后台驱动 (Cua 2.0)".into(),
+            name_en: "Cua Driver Background Engine (Cua 2.0)".into(),
+            state: PermissionState::Granted,
+            detail_zh: format!(
+                "已检测到宿主 Cua Driver（{}，路径：{}），可同时使用内置纯 Rust 引擎与 cua-driver MCP 服务。",
+                version,
+                binary_path.display()
+            ),
+            detail_en: format!(
+                "Detected host Cua Driver ({} at {}); both built-in Rust desktop engine and cua-driver MCP are ready.",
+                version,
+                binary_path.display()
+            ),
+            can_request: true,
+            can_open_settings: false,
+        },
+        cnx_protocol::cua_env::HostCuaDriverStatus::NotInstalled => {
+            let install_cmd = cnx_protocol::cua_env::cua_driver_install_command_for_current_os();
+            PermissionItem {
+                id: "cua_driver".into(),
+                name_zh: "Cua Driver 原生后台驱动 (可选 MCP)".into(),
+                name_en: "Cua Driver Background Engine (Optional MCP)".into(),
+                state: PermissionState::Info,
+                detail_zh: format!(
+                    "内置纯 Rust 后台操控引擎已就绪；如需挂载外部 cua-driver MCP，可执行：`{install_cmd}`"
+                ),
+                detail_en: format!(
+                    "Built-in pure-Rust background desktop engine is active; optional host cua-driver MCP can be installed via `{install_cmd}`"
+                ),
+                can_request: false,
+                can_open_settings: false,
+            }
+        }
+    }
+}
+
+pub(crate) fn request_cua_driver_permission() -> Result<()> {
+    cnx_protocol::cua_env::spawn_cua_driver_permissions_grant().map_err(anyhow::Error::msg)
+}
+
 /// Checks whether a target process/window is an OS privilege or TCC security prompt
 /// (macOS `SecurityAgent` / `UniversalAccessAuthWarn`, Windows `consent.exe` / `CredentialUIBroker`).
 /// Note: Terminal apps (`Terminal`, `iTerm2`, `Warp`, `pwsh`, `cmd`, `WindowsTerminal`) are
@@ -312,6 +384,31 @@ pub trait DesktopBackend: Send + Sync {
         _background: bool,
     ) -> Result<String> {
         self.hotkey(keys).await
+    }
+    async fn set_value(
+        &self,
+        text: &str,
+        app: Option<&str>,
+        target_node: Option<&UiNode>,
+        background: bool,
+    ) -> Result<ActuatorReceipt> {
+        let detail = self
+            .type_text_with_options(text, app, target_node, background)
+            .await?;
+        Ok(ActuatorReceipt {
+            status: ActuatorEffectStatus::Unverifiable,
+            action: "set_value".into(),
+            app: app.map(str::to_string),
+            element_token: target_node.and_then(|n| n.element_token.clone()),
+            readback_value: None,
+            detail,
+        })
+    }
+    async fn invoke_menu(&self, path: &[String], app: Option<&str>) -> Result<ActuatorReceipt> {
+        bail!(
+            "invoke_menu ({}) is not supported by this desktop backend (app={app:?})",
+            path.join(" -> ")
+        )
     }
 }
 
@@ -790,9 +887,25 @@ pub fn format_compact_ui_tree(nodes: &[UiNode]) -> String {
             " @({},{},{}x{})",
             node.x, node.y, node.width, node.height
         ));
+        if let Some(tok) = node
+            .element_token
+            .as_deref()
+            .map(str::trim)
+            .filter(|t| !t.is_empty())
+        {
+            line.push_str(&format!(" token={tok}"));
+        }
         lines.push(line);
     }
     lines.join("\n")
+}
+
+pub fn parse_snapshot_element_token(raw: &str) -> Option<(u64, usize)> {
+    let rest = raw.trim().strip_prefix('s')?;
+    let (gen_str, idx_str) = rest.split_once(':')?;
+    let gen = gen_str.parse::<u64>().ok()?;
+    let idx = idx_str.parse::<usize>().ok()?;
+    (gen > 0 && idx > 0).then_some((gen, idx))
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -808,7 +921,9 @@ pub struct VirtualCursorState {
 
 #[derive(Default)]
 struct DesktopStateCache {
+    snapshot_generation: u64,
     last_nodes: HashMap<String, UiNode>,
+    last_tokens: HashMap<String, UiNode>,
     last_app: Option<String>,
     last_transform: Option<ScreenshotTransform>,
     virtual_cursor: Option<VirtualCursorState>,
@@ -918,15 +1033,76 @@ impl DesktopTool {
         });
     }
 
-    fn cache_nodes(&self, nodes: &[UiNode], app: Option<&str>) {
+    fn cache_nodes(&self, nodes: &[UiNode], app: Option<&str>) -> (u64, Vec<UiNode>) {
         let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        guard.snapshot_generation = guard.snapshot_generation.saturating_add(1);
+        let gen = guard.snapshot_generation;
         guard.last_nodes.clear();
-        for node in nodes {
-            guard.last_nodes.insert(node.id.clone(), node.clone());
+        guard.last_tokens.clear();
+        let mut stamped = Vec::with_capacity(nodes.len());
+        for (idx, node) in nodes.iter().enumerate() {
+            let mut copy = node.clone();
+            let token = format!("s{:08}:{}", gen, idx + 1);
+            copy.element_token = Some(token.clone());
+            guard.last_nodes.insert(copy.id.clone(), copy.clone());
+            guard.last_tokens.insert(token, copy.clone());
+            stamped.push(copy);
         }
         if let Some(target_app) = app.map(str::trim).filter(|s| !s.is_empty()) {
             guard.last_app = Some(target_app.to_string());
         }
+        (gen, stamped)
+    }
+
+    fn resolve_element_token(&self, token: &str) -> Result<UiNode> {
+        let clean = token.trim();
+        let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(hit) = guard.last_tokens.get(clean) {
+            return Ok(hit.clone());
+        }
+        if let Some((tok_gen, _)) = parse_snapshot_element_token(clean) {
+            if guard.snapshot_generation == 0 {
+                bail!(
+                    "element_token '{clean}' cannot be resolved before taking a snapshot. Call action='get_window_state' or action='ui_tree' first."
+                );
+            }
+            if tok_gen < guard.snapshot_generation {
+                bail!(
+                    "Stale element_token '{clean}' (belongs to snapshot s{:08}, current snapshot is s{:08}). Fail-closed safety blocked actuating an outdated UI snapshot; call action='get_window_state' for fresh element_token handles.",
+                    tok_gen,
+                    guard.snapshot_generation
+                );
+            }
+        }
+        bail!(
+            "Unknown element_token '{clean}' in current snapshot s{:08}. Call action='get_window_state' or action='ui_tree' to refresh tokens.",
+            guard.snapshot_generation
+        )
+    }
+
+    fn resolve_optional_target_node(&self, arguments: &Value) -> Result<Option<UiNode>> {
+        if let Some(tok) = arguments
+            .get("element_token")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            return Ok(Some(self.resolve_element_token(tok)?));
+        }
+        if let Some(nid) = arguments
+            .get("node_id")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            let node = self.cached_node(nid).ok_or_else(|| {
+                anyhow::anyhow!(
+                    "UI node '{nid}' not found. Run get_window_state, ui_tree, or screenshot with annotate=true first."
+                )
+            })?;
+            return Ok(Some(node));
+        }
+        Ok(None)
     }
 
     fn set_last_app(&self, app: &str) {
@@ -988,15 +1164,71 @@ impl DesktopTool {
             })
     }
 
+    async fn resolve_effective_app_or_pid(
+        &self,
+        arguments: &Value,
+        inherit_cached: bool,
+    ) -> Result<Option<String>> {
+        if let Some(explicit) = arguments
+            .get("app")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            return Ok(Some(explicit.to_string()));
+        }
+        if let Some(pid) = arguments
+            .get("pid")
+            .and_then(Value::as_u64)
+            .filter(|&p| p > 0)
+        {
+            let wins = self.backend.list_windows().await?;
+            let win_idx = arguments
+                .get("window_id")
+                .and_then(Value::as_u64)
+                .map(|v| v as usize);
+            let matched = if let Some(idx) = win_idx {
+                wins.get(idx)
+                    .filter(|w| w.pid == pid as u32)
+                    .or_else(|| wins.iter().find(|w| w.pid == pid as u32))
+            } else {
+                wins.iter().find(|w| w.pid == pid as u32)
+            };
+            let win = matched.ok_or_else(|| {
+                anyhow::anyhow!("No visible window found for pid {pid}. Call list_windows first.")
+            })?;
+            let resolved = if !win.app.trim().is_empty() {
+                win.app.clone()
+            } else {
+                win.title.clone()
+            };
+            return Ok(Some(resolved));
+        }
+        if inherit_cached {
+            return Ok(self.effective_target_app(None));
+        }
+        Ok(None)
+    }
+
     fn resolve_point_or_node(
         &self,
         arguments: &Value,
         action_name: &str,
     ) -> Result<(f64, f64, Option<UiNode>)> {
-        if let Some(node_id) = arguments.get("node_id").and_then(Value::as_str) {
+        if let Some(token) = arguments
+            .get("element_token")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            let cached = self.resolve_element_token(token)?;
+            let cx = cached.x as f64 + cached.width as f64 / 2.0;
+            let cy = cached.y as f64 + cached.height as f64 / 2.0;
+            Ok((cx, cy, Some(cached)))
+        } else if let Some(node_id) = arguments.get("node_id").and_then(Value::as_str) {
             let cached = self.cached_node(node_id).ok_or_else(|| {
                 anyhow::anyhow!(
-                    "UI node '{node_id}' not found. Run ui_tree or screenshot with annotate=true first."
+                    "UI node '{node_id}' not found. Run get_window_state, ui_tree, or screenshot with annotate=true first."
                 )
             })?;
             let cx = cached.x as f64 + cached.width as f64 / 2.0;
@@ -1004,10 +1236,14 @@ impl DesktopTool {
             Ok((cx, cy, Some(cached)))
         } else {
             let raw_x = arguments.get("x").and_then(Value::as_f64).ok_or_else(|| {
-                anyhow::anyhow!("{action_name} requires 'node_id', 'target_text', or 'x'")
+                anyhow::anyhow!(
+                    "{action_name} requires 'element_token', 'node_id', 'target_text', or 'x'"
+                )
             })?;
             let raw_y = arguments.get("y").and_then(Value::as_f64).ok_or_else(|| {
-                anyhow::anyhow!("{action_name} requires 'node_id', 'target_text', or 'y'")
+                anyhow::anyhow!(
+                    "{action_name} requires 'element_token', 'node_id', 'target_text', or 'y'"
+                )
             })?;
             let coord_space = arguments
                 .get("coord_space")
@@ -1064,8 +1300,8 @@ impl DesktopTool {
             }
             if let Ok(raw_nodes) = self.backend.ui_tree(app, 5, 160).await {
                 let pruned = prune_ui_tree(raw_nodes);
-                self.cache_nodes(&pruned, app);
-                if let Some(hit) = find_in_nodes(&pruned) {
+                let (_, stamped) = self.cache_nodes(&pruned, app);
+                if let Some(hit) = find_in_nodes(&stamped) {
                     return Ok((
                         hit.x as f64 + hit.width as f64 / 2.0,
                         hit.y as f64 + hit.height as f64 / 2.0,
@@ -1245,13 +1481,12 @@ impl Tool for DesktopTool {
     }
 
     fn description(&self) -> &str {
-        "Automate native desktop windows and applications on macOS and Windows (including non-intrusive background computer use on macOS & Windows with background=true). \
-         Supports actions: permissions, list_windows, focus_app, launch_app, ui_tree (returns persistent [u1] IDs across turns and unlocks Electron/Chromium AX trees), \
-         screenshot (full screen, region, or background single-window capture via app=... with optional Set-of-Mark annotate=true), \
-         zoom (1:1 un-downscaled Retina magnification of a target point/region for fine icon/table clicking), \
-         ocr (OS-native Apple Vision / Windows.Media.Ocr text + screen bounding-box extraction), \
-         click (supports node_id, target_text via AX+OCR, or x/y), hover, scroll, drag, type_text, hotkey, wait_for, and batch (1-10 sequential steps in one turn). \
-         Supports coord_space='screen' (default), 'screenshot' (HiDPI/zoom auto-backprojection), 'ui_tars' (0..1000), or 'normalized' (0..1)."
+        "Automate native desktop windows and applications on macOS and Windows with Cua Driver 2.0 / Antigravity background Computer-Use parity (background=true avoids stealing focus or moving the physical cursor). \
+         Supports actions: permissions, list_windows, get_window_state (structured AX/UIA snapshot issuing fail-closed element_token handles like s00000001:1 plus optional window screenshot and degraded-canvas detection), \
+         focus_app, launch_app, ui_tree, screenshot (full screen, region, or single-window capture with Set-of-Mark annotate=true), \
+         zoom (1:1 Retina magnification), ocr (Apple Vision / Windows.Media.Ocr), click (supports element_token, node_id, target_text, or x/y), \
+         set_value (direct AXValue / UIValuePattern write with readback ActuatorReceipt), invoke_menu (native menu bar path traversal without cursor movement), \
+         hover, scroll, drag, type_text, hotkey, wait_for, verify_state (post-action state assertion), virtual_cursor, and batch / run_steps (1-10 sequential steps)."
     }
 
     fn parameters_schema(&self) -> Value {
@@ -1263,6 +1498,7 @@ impl Tool for DesktopTool {
                     "enum": [
                         "permissions",
                         "list_windows",
+                        "get_window_state",
                         "focus_app",
                         "launch_app",
                         "ui_tree",
@@ -1270,31 +1506,85 @@ impl Tool for DesktopTool {
                         "zoom",
                         "ocr",
                         "click",
+                        "set_value",
+                        "invoke_menu",
                         "hover",
                         "scroll",
                         "drag",
                         "type_text",
                         "hotkey",
                         "wait_for",
+                        "verify_state",
                         "virtual_cursor",
-                        "batch"
+                        "batch",
+                        "run_steps"
                     ],
                     "description": "Desktop automation action to run"
                 },
                 "steps": {
                     "type": "array",
                     "items": { "type": "object" },
-                    "description": "For action='batch': 1..=10 sequential desktop action objects (inheriting top-level app/background/coord_space defaults), short-circuiting on error or hardware abort hotkey"
+                    "description": "For action='batch' or 'run_steps': 1..=10 sequential desktop action objects (inheriting top-level app/pid/background/coord_space defaults; run_steps defaults background=true)"
                 },
                 "coord_space": {
                     "type": "string",
                     "enum": ["screen", "screenshot", "ui_tars", "normalized"],
-                    "description": "Coordinate space for x/y/to_x/to_y when node_id is omitted: 'screen' (OS logical pixels, default), 'screenshot' (pixels on last captured screenshot), 'ui_tars' (ByteDance UI-TARS 0..1000 space), or 'normalized' (0.0..1.0)",
+                    "description": "Coordinate space for x/y/to_x/to_y when element_token/node_id is omitted: 'screen' (OS logical pixels, default), 'screenshot' (pixels on last captured screenshot), 'ui_tars' (ByteDance UI-TARS 0..1000 space), or 'normalized' (0.0..1.0)",
                     "default": "screen"
                 },
                 "app": {
                     "type": "string",
-                    "description": "Application/window name or executable path for focus_app, launch_app, ui_tree, wait_for, ocr, window-only background screenshot, or background click/hover/scroll/type_text/hotkey"
+                    "description": "Application/window name or executable path for get_window_state, focus_app, launch_app, ui_tree, set_value, invoke_menu, verify_state, wait_for, ocr, screenshot, or background actions"
+                },
+                "pid": {
+                    "type": "integer",
+                    "description": "Target process ID from list_windows (Cua Driver pid target selector)"
+                },
+                "window_id": {
+                    "type": "integer",
+                    "description": "Optional window index from list_windows when disambiguating multiple windows of the same pid/app"
+                },
+                "element_token": {
+                    "type": "string",
+                    "description": "Snapshot-bound element handle from get_window_state or ui_tree (e.g. 's00000001:3'); stale tokens from older snapshots fail closed"
+                },
+                "to_element_token": {
+                    "type": "string",
+                    "description": "Destination snapshot-bound element_token for drag"
+                },
+                "include_screenshot": {
+                    "type": "boolean",
+                    "description": "For get_window_state: attach a single-window screenshot alongside the structured AX/UIA tree (default false for low token latency)",
+                    "default": false
+                },
+                "value": {
+                    "type": "string",
+                    "description": "Value string to write for action='set_value' (or expected value for verify_state)"
+                },
+                "path": {
+                    "type": "array",
+                    "items": { "type": "string" },
+                    "description": "Menu hierarchy path for action='invoke_menu', e.g. [\"File\", \"New Window\"]"
+                },
+                "menu_path": {
+                    "type": "string",
+                    "description": "Alternative '>' separated menu path for invoke_menu, e.g. \"File > Save As...\""
+                },
+                "expected_text": {
+                    "type": "string",
+                    "description": "Substring expected to appear in UI tree for action='verify_state'"
+                },
+                "absent_text": {
+                    "type": "string",
+                    "description": "Substring expected to be absent from UI tree for action='verify_state'"
+                },
+                "expected_value": {
+                    "type": "string",
+                    "description": "Expected control value substring for action='verify_state'"
+                },
+                "window_title": {
+                    "type": "string",
+                    "description": "Expected window title substring for action='verify_state'"
                 },
                 "background": {
                     "type": "boolean",
@@ -1452,42 +1742,50 @@ impl Tool for DesktopTool {
             .and_then(Value::as_str)
             .ok_or_else(|| anyhow::anyhow!("Missing required 'action' argument"))?;
 
-        if action == "batch" {
+        if action == "batch" || action == "run_steps" {
+            let is_run_steps = action == "run_steps";
             let steps = arguments
                 .get("steps")
                 .and_then(Value::as_array)
                 .ok_or_else(|| {
-                    anyhow::anyhow!("desktop batch requires a non-empty 'steps' array")
+                    anyhow::anyhow!("desktop {action} requires a non-empty 'steps' array")
                 })?;
             if steps.is_empty() || steps.len() > 10 {
                 bail!(
-                    "desktop batch supports 1..=10 steps per call (got {})",
+                    "desktop {action} supports 1..=10 steps per call (got {})",
                     steps.len()
                 );
             }
             let total = steps.len();
             let mut summaries = Vec::with_capacity(total);
             let mut images = Vec::new();
-            let inherited_keys = ["app", "background", "coord_space", "allow_self"];
+            let inherited_keys = [
+                "app",
+                "pid",
+                "window_id",
+                "background",
+                "coord_space",
+                "allow_self",
+            ];
 
             for (idx, raw_step) in steps.iter().enumerate() {
                 if is_global_abort_hotkey_pressed() {
                     bail!(
-                        "Desktop batch aborted before step {}/{total} by kill-switch hotkey ({})",
+                        "Desktop {action} aborted before step {}/{total} by kill-switch hotkey ({})",
                         idx + 1,
                         abort_hotkey_label()
                     );
                 }
                 let mut step_obj = raw_step.as_object().cloned().ok_or_else(|| {
-                    anyhow::anyhow!("batch step {} must be a JSON object", idx + 1)
+                    anyhow::anyhow!("{action} step {} must be a JSON object", idx + 1)
                 })?;
                 let step_action = step_obj
                     .get("action")
                     .and_then(Value::as_str)
-                    .ok_or_else(|| anyhow::anyhow!("batch step {} missing 'action'", idx + 1))?
+                    .ok_or_else(|| anyhow::anyhow!("{action} step {} missing 'action'", idx + 1))?
                     .to_string();
-                if step_action == "batch" {
-                    bail!("Nested 'batch' inside desktop batch is not allowed");
+                if step_action == "batch" || step_action == "run_steps" {
+                    bail!("Nested '{step_action}' inside desktop {action} is not allowed");
                 }
                 for key in inherited_keys {
                     if !step_obj.contains_key(key) {
@@ -1496,12 +1794,15 @@ impl Tool for DesktopTool {
                         }
                     }
                 }
+                if is_run_steps && !step_obj.contains_key("background") {
+                    step_obj.insert("background".to_string(), Value::Bool(true));
+                }
                 let out = self
                     .execute_single_action(Value::Object(step_obj))
                     .await
                     .map_err(|err| {
                         anyhow::anyhow!(
-                            "Desktop batch step {}/{total} ('{step_action}') failed: {err:#}",
+                            "Desktop {action} step {}/{total} ('{step_action}') failed: {err:#}",
                             idx + 1
                         )
                     })?;
@@ -1510,7 +1811,11 @@ impl Tool for DesktopTool {
             }
 
             let combined = summaries.join("\n");
-            let batch_app = self.effective_target_app(arguments.get("app").and_then(Value::as_str));
+            let batch_app = self
+                .resolve_effective_app_or_pid(&arguments, true)
+                .await
+                .ok()
+                .flatten();
             let mut final_out = self
                 .maybe_attach_visual_receipt(combined, &arguments, batch_app.as_deref(), None, "B")
                 .await?;
@@ -1580,7 +1885,8 @@ impl DesktopTool {
                 ))
             }
             "ui_tree" => {
-                let app = arguments.get("app").and_then(Value::as_str);
+                let resolved_app = self.resolve_effective_app_or_pid(&arguments, false).await?;
+                let app = resolved_app.as_deref();
                 let max_depth = arguments
                     .get("max_depth")
                     .and_then(Value::as_u64)
@@ -1594,8 +1900,8 @@ impl DesktopTool {
                     .and_then(Value::as_str)
                     .unwrap_or("compact");
                 let raw_nodes = self.backend.ui_tree(app, max_depth, max_nodes).await?;
-                let nodes = prune_ui_tree(raw_nodes);
-                self.cache_nodes(&nodes, app);
+                let pruned = prune_ui_tree(raw_nodes);
+                let (_, nodes) = self.cache_nodes(&pruned, app);
                 let text = if format.eq_ignore_ascii_case("json") {
                     serde_json::to_string_pretty(&nodes)?
                 } else {
@@ -1603,8 +1909,109 @@ impl DesktopTool {
                 };
                 Ok(ToolExecutionOutput::text(text))
             }
+            "get_window_state" => {
+                let resolved_app = self.resolve_effective_app_or_pid(&arguments, true).await?;
+                let max_depth = arguments
+                    .get("max_depth")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(5) as usize;
+                let max_nodes = arguments
+                    .get("max_nodes")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(160) as usize;
+                let include_screenshot = arguments
+                    .get("include_screenshot")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                let windows = self.backend.list_windows().await.unwrap_or_default();
+                let requested_pid = arguments
+                    .get("pid")
+                    .and_then(Value::as_u64)
+                    .filter(|&p| p > 0)
+                    .map(|p| p as u32);
+                let matched_win = if let Some(pid) = requested_pid {
+                    windows.iter().find(|w| w.pid == pid).cloned()
+                } else if let Some(ref target) = resolved_app {
+                    let needle = target.to_ascii_lowercase();
+                    windows
+                        .iter()
+                        .find(|w| {
+                            w.app.to_ascii_lowercase().contains(&needle)
+                                || w.title.to_ascii_lowercase().contains(&needle)
+                        })
+                        .cloned()
+                } else {
+                    windows.iter().find(|w| w.is_focused).cloned()
+                };
+                let effective_app = resolved_app
+                    .or_else(|| matched_win.as_ref().map(|w| w.app.clone()))
+                    .filter(|s| !s.trim().is_empty());
+                let raw_nodes = self
+                    .backend
+                    .ui_tree(effective_app.as_deref(), max_depth, max_nodes)
+                    .await
+                    .unwrap_or_default();
+                let pruned = prune_ui_tree(raw_nodes);
+                let (gen, stamped) = self.cache_nodes(&pruned, effective_app.as_deref());
+                let snapshot_id = format!("s{gen:08}");
+                let degraded = stamped.is_empty();
+                let escalation_hint = degraded.then_some(
+                    "Accessibility tree returned 0 actionable elements (custom GPU canvas or unexposed renderer). Re-call get_window_state with include_screenshot=true or run action='ocr' / action='screenshot' with annotate=true.",
+                );
+                let mut images = Vec::new();
+                let mut screenshot_meta = Value::Null;
+                if include_screenshot {
+                    if let Ok(shot) = self
+                        .backend
+                        .screenshot(
+                            None,
+                            None,
+                            DesktopScreenshotOptions {
+                                format: "jpeg".into(),
+                                max_edge: DEFAULT_MAX_IMAGE_EDGE,
+                                annotate_nodes: Vec::new(),
+                                app: effective_app.clone(),
+                            },
+                        )
+                        .await
+                    {
+                        self.set_last_transform(shot.transform());
+                        screenshot_meta = serde_json::json!({
+                            "width": shot.width,
+                            "height": shot.height,
+                            "logical_width": shot.logical_width,
+                            "logical_height": shot.logical_height,
+                            "origin_x": shot.origin_x,
+                            "origin_y": shot.origin_y,
+                        });
+                        images.push(ImageAttachment {
+                            mime_type: shot.mime_type,
+                            data_base64: shot.data_base64,
+                            width: shot.width,
+                            height: shot.height,
+                        });
+                    }
+                }
+                let payload = serde_json::json!({
+                    "snapshot_id": snapshot_id,
+                    "target_app": effective_app,
+                    "window": matched_win,
+                    "node_count": stamped.len(),
+                    "degraded": degraded,
+                    "escalation_hint": escalation_hint,
+                    "screenshot": screenshot_meta,
+                    "compact_tree": format_compact_ui_tree(&stamped),
+                    "nodes": stamped,
+                });
+                let text = serde_json::to_string_pretty(&payload)?;
+                if images.is_empty() {
+                    Ok(ToolExecutionOutput::text(text))
+                } else {
+                    Ok(ToolExecutionOutput::with_images(text, images))
+                }
+            }
             "wait_for" => {
-                let app = self.effective_target_app(arguments.get("app").and_then(Value::as_str));
+                let app = self.resolve_effective_app_or_pid(&arguments, true).await?;
                 let text_needle = arguments
                     .get("text")
                     .and_then(Value::as_str)
@@ -1627,7 +2034,7 @@ impl DesktopTool {
                 loop {
                     if let Ok(raw) = self.backend.ui_tree(app.as_deref(), 5, 160).await {
                         let nodes = prune_ui_tree(raw);
-                        if let Some(hit) = nodes.iter().find(|n| {
+                        if let Some(pos) = nodes.iter().position(|n| {
                             let role_ok = role_needle
                                 .as_ref()
                                 .is_none_or(|r| n.role.to_lowercase().contains(r));
@@ -1639,10 +2046,15 @@ impl DesktopTool {
                             });
                             role_ok && text_ok
                         }) {
-                            let matched = hit.clone();
-                            self.cache_nodes(&nodes, app.as_deref());
+                            let (_, stamped) = self.cache_nodes(&nodes, app.as_deref());
+                            let matched = &stamped[pos];
+                            let tok_suffix = matched
+                                .element_token
+                                .as_deref()
+                                .map(|t| format!(" token={t}"))
+                                .unwrap_or_default();
                             return Ok(ToolExecutionOutput::text(format!(
-                                "Matched [{}] {} \"{}\" @({},{},{}x{})",
+                                "Matched [{}] {} \"{}\" @({},{},{}x{}){tok_suffix}",
                                 matched.id,
                                 matched.role,
                                 matched.name,
@@ -1694,19 +2106,16 @@ impl DesktopTool {
                     .get("annotate")
                     .and_then(Value::as_bool)
                     .unwrap_or(false);
-                let app = arguments
-                    .get("app")
-                    .and_then(Value::as_str)
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty());
+                let resolved_app = self.resolve_effective_app_or_pid(&arguments, false).await?;
+                let app = resolved_app.as_deref();
 
                 let annotate_nodes = if annotate {
                     let cached = self.cached_nodes_vec();
                     if cached.is_empty() || app.is_some() {
                         if let Ok(raw) = self.backend.ui_tree(app, 4, 80).await {
                             let pruned = prune_ui_tree(raw);
-                            self.cache_nodes(&pruned, app);
-                            pruned
+                            let (_, stamped) = self.cache_nodes(&pruned, app);
+                            stamped
                         } else {
                             Vec::new()
                         }
@@ -1920,16 +2329,9 @@ impl DesktopTool {
                     .get("background")
                     .and_then(Value::as_bool)
                     .unwrap_or(false);
-                let app = if background {
-                    self.effective_target_app(arguments.get("app").and_then(Value::as_str))
-                } else {
-                    arguments
-                        .get("app")
-                        .and_then(Value::as_str)
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
-                        .map(str::to_string)
-                };
+                let app = self
+                    .resolve_effective_app_or_pid(&arguments, background)
+                    .await?;
                 let (x, y, target_node) = self
                     .resolve_point_node_or_text(&arguments, app.as_deref(), "click")
                     .await?;
@@ -1982,16 +2384,9 @@ impl DesktopTool {
                     .get("background")
                     .and_then(Value::as_bool)
                     .unwrap_or(false);
-                let app = if background {
-                    self.effective_target_app(arguments.get("app").and_then(Value::as_str))
-                } else {
-                    arguments
-                        .get("app")
-                        .and_then(Value::as_str)
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
-                        .map(str::to_string)
-                };
+                let app = self
+                    .resolve_effective_app_or_pid(&arguments, background)
+                    .await?;
                 let (x, y, _) = self
                     .resolve_point_node_or_text(&arguments, app.as_deref(), "hover")
                     .await?;
@@ -2014,17 +2409,11 @@ impl DesktopTool {
                     .get("background")
                     .and_then(Value::as_bool)
                     .unwrap_or(false);
-                let app = if background {
-                    self.effective_target_app(arguments.get("app").and_then(Value::as_str))
-                } else {
-                    arguments
-                        .get("app")
-                        .and_then(Value::as_str)
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
-                        .map(str::to_string)
-                };
-                let (x, y, _) = if arguments.get("node_id").is_some()
+                let app = self
+                    .resolve_effective_app_or_pid(&arguments, background)
+                    .await?;
+                let (x, y, _) = if arguments.get("element_token").is_some()
+                    || arguments.get("node_id").is_some()
                     || arguments.get("target_text").is_some()
                     || (arguments.get("x").is_some() && arguments.get("y").is_some())
                 {
@@ -2058,16 +2447,20 @@ impl DesktopTool {
                     .await
             }
             "drag" => {
-                let app = arguments
-                    .get("app")
+                let app = self.resolve_effective_app_or_pid(&arguments, false).await?;
+                let (from_x, from_y, _) = self.resolve_point_or_node(&arguments, "drag")?;
+                let (to_x, to_y) = if let Some(to_tok) = arguments
+                    .get("to_element_token")
                     .and_then(Value::as_str)
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
-                    .map(str::to_string);
-                let (from_x, from_y, _) = self.resolve_point_or_node(&arguments, "drag")?;
-                let (to_x, to_y) = if let Some(to_nid) =
-                    arguments.get("to_node_id").and_then(Value::as_str)
                 {
+                    let cached = self.resolve_element_token(to_tok)?;
+                    (
+                        cached.x as f64 + cached.width as f64 / 2.0,
+                        cached.y as f64 + cached.height as f64 / 2.0,
+                    )
+                } else if let Some(to_nid) = arguments.get("to_node_id").and_then(Value::as_str) {
                     let cached = self.cached_node(to_nid).ok_or_else(|| {
                         anyhow::anyhow!("Destination UI node '{to_nid}' not found")
                     })?;
@@ -2079,11 +2472,19 @@ impl DesktopTool {
                     let tx = arguments
                         .get("to_x")
                         .and_then(Value::as_f64)
-                        .ok_or_else(|| anyhow::anyhow!("drag requires 'to_node_id' or 'to_x'"))?;
+                        .ok_or_else(|| {
+                            anyhow::anyhow!(
+                                "drag requires 'to_element_token', 'to_node_id', or 'to_x'"
+                            )
+                        })?;
                     let ty = arguments
                         .get("to_y")
                         .and_then(Value::as_f64)
-                        .ok_or_else(|| anyhow::anyhow!("drag requires 'to_node_id' or 'to_y'"))?;
+                        .ok_or_else(|| {
+                            anyhow::anyhow!(
+                                "drag requires 'to_element_token', 'to_node_id', or 'to_y'"
+                            )
+                        })?;
                     let coord_space = arguments
                         .get("coord_space")
                         .and_then(Value::as_str)
@@ -2131,20 +2532,10 @@ impl DesktopTool {
                     .get("background")
                     .and_then(Value::as_bool)
                     .unwrap_or(false);
-                let app = if background {
-                    self.effective_target_app(arguments.get("app").and_then(Value::as_str))
-                } else {
-                    arguments
-                        .get("app")
-                        .and_then(Value::as_str)
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
-                        .map(str::to_string)
-                };
-                let target_node = arguments
-                    .get("node_id")
-                    .and_then(Value::as_str)
-                    .and_then(|nid| self.cached_node(nid));
+                let app = self
+                    .resolve_effective_app_or_pid(&arguments, background)
+                    .await?;
+                let target_node = self.resolve_optional_target_node(&arguments)?;
                 let pt = target_node.as_ref().map(|n| {
                     (
                         n.x as f64 + n.width as f64 / 2.0,
@@ -2160,22 +2551,229 @@ impl DesktopTool {
                 self.maybe_attach_visual_receipt(msg, &arguments, app.as_deref(), pt, "T")
                     .await
             }
+            "set_value" => {
+                let val = arguments
+                    .get("value")
+                    .or_else(|| arguments.get("text"))
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| anyhow::anyhow!("set_value requires 'value' (or 'text')"))?;
+                let background = arguments
+                    .get("background")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(true);
+                let app = self
+                    .resolve_effective_app_or_pid(&arguments, background)
+                    .await?;
+                let target_node = self.resolve_optional_target_node(&arguments)?;
+                let pt = target_node.as_ref().map(|n| {
+                    (
+                        n.x as f64 + n.width as f64 / 2.0,
+                        n.y as f64 + n.height as f64 / 2.0,
+                    )
+                });
+                self.check_target_safety(app.as_deref(), pt, allow_self)
+                    .await?;
+                let receipt = self
+                    .backend
+                    .set_value(val, app.as_deref(), target_node.as_ref(), background)
+                    .await?;
+                let json_msg = serde_json::to_string_pretty(&receipt)?;
+                self.maybe_attach_visual_receipt(json_msg, &arguments, app.as_deref(), pt, "V")
+                    .await
+            }
+            "invoke_menu" => {
+                let menu_path: Vec<String> =
+                    if let Some(arr) = arguments.get("path").and_then(Value::as_array) {
+                        arr.iter()
+                            .filter_map(Value::as_str)
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(str::to_string)
+                            .collect()
+                    } else if let Some(raw) = arguments.get("menu_path").and_then(Value::as_str) {
+                        raw.split('>')
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(str::to_string)
+                            .collect()
+                    } else {
+                        Vec::new()
+                    };
+                if menu_path.is_empty() {
+                    bail!("invoke_menu requires a non-empty 'path' array (e.g. [\"File\", \"New Window\"]) or 'menu_path' string");
+                }
+                let app = self.resolve_effective_app_or_pid(&arguments, true).await?;
+                self.check_target_safety(app.as_deref(), None, allow_self)
+                    .await?;
+                let receipt = self.backend.invoke_menu(&menu_path, app.as_deref()).await?;
+                let json_msg = serde_json::to_string_pretty(&receipt)?;
+                self.maybe_attach_visual_receipt(json_msg, &arguments, app.as_deref(), None, "M")
+                    .await
+            }
+            "verify_state" => {
+                let app = self.resolve_effective_app_or_pid(&arguments, true).await?;
+                let expected_text = arguments
+                    .get("expected_text")
+                    .or_else(|| arguments.get("text"))
+                    .and_then(Value::as_str)
+                    .map(|s| s.trim().to_lowercase())
+                    .filter(|s| !s.is_empty());
+                let absent_text = arguments
+                    .get("absent_text")
+                    .and_then(Value::as_str)
+                    .map(|s| s.trim().to_lowercase())
+                    .filter(|s| !s.is_empty());
+                let role_needle = arguments
+                    .get("role")
+                    .and_then(Value::as_str)
+                    .map(|s| s.trim().to_lowercase())
+                    .filter(|s| !s.is_empty());
+                let expected_value = arguments
+                    .get("expected_value")
+                    .or_else(|| arguments.get("value"))
+                    .and_then(Value::as_str)
+                    .map(|s| s.trim().to_lowercase())
+                    .filter(|s| !s.is_empty());
+                let expected_title = arguments
+                    .get("window_title")
+                    .and_then(Value::as_str)
+                    .map(|s| s.trim().to_lowercase())
+                    .filter(|s| !s.is_empty());
+                let prior_target = self.resolve_optional_target_node(&arguments)?;
+                let timeout_ms = arguments
+                    .get("timeout_ms")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(1_500)
+                    .min(15_000);
+                let deadline = Instant::now() + Duration::from_millis(timeout_ms);
+                loop {
+                    let wins = self.backend.list_windows().await.unwrap_or_default();
+                    let matched_win = if let Some(ref target) = app {
+                        let needle = target.to_ascii_lowercase();
+                        wins.iter()
+                            .find(|w| {
+                                w.app.to_ascii_lowercase().contains(&needle)
+                                    || w.title.to_ascii_lowercase().contains(&needle)
+                            })
+                            .cloned()
+                    } else {
+                        wins.iter().find(|w| w.is_focused).cloned()
+                    };
+                    let raw = self
+                        .backend
+                        .ui_tree(app.as_deref(), 5, 160)
+                        .await
+                        .unwrap_or_default();
+                    let pruned = prune_ui_tree(raw);
+                    let (gen, stamped) = self.cache_nodes(&pruned, app.as_deref());
+                    let title_ok = expected_title.as_ref().is_none_or(|t| {
+                        matched_win
+                            .as_ref()
+                            .is_some_and(|w| w.title.to_lowercase().contains(t))
+                    });
+                    let absent_ok = absent_text.as_ref().is_none_or(|abs| {
+                        !stamped.iter().any(|n| {
+                            n.name.to_lowercase().contains(abs)
+                                || n.value
+                                    .as_deref()
+                                    .is_some_and(|v| v.to_lowercase().contains(abs))
+                        })
+                    });
+                    let has_node_pred = expected_text.is_some()
+                        || role_needle.is_some()
+                        || expected_value.is_some()
+                        || prior_target.is_some();
+                    let matched_node = if has_node_pred {
+                        stamped
+                            .iter()
+                            .find(|n| {
+                                let prior_ok = prior_target.as_ref().is_none_or(|pt| {
+                                    n.role == pt.role && (pt.name.is_empty() || n.name == pt.name)
+                                });
+                                let role_ok = role_needle
+                                    .as_ref()
+                                    .is_none_or(|r| n.role.to_lowercase().contains(r));
+                                let text_ok = expected_text.as_ref().is_none_or(|t| {
+                                    n.name.to_lowercase().contains(t)
+                                        || n.value
+                                            .as_deref()
+                                            .is_some_and(|v| v.to_lowercase().contains(t))
+                                });
+                                let val_ok = expected_value.as_ref().is_none_or(|ev| {
+                                    n.value
+                                        .as_deref()
+                                        .is_some_and(|v| v.to_lowercase().contains(ev))
+                                        || n.name.to_lowercase().contains(ev)
+                                });
+                                prior_ok && role_ok && text_ok && val_ok
+                            })
+                            .cloned()
+                    } else {
+                        None
+                    };
+                    let verified =
+                        title_ok && absent_ok && (!has_node_pred || matched_node.is_some());
+                    if verified || Instant::now() >= deadline {
+                        let status = if verified {
+                            ActuatorEffectStatus::Confirmed
+                        } else {
+                            ActuatorEffectStatus::SuspectedNoop
+                        };
+                        let payload = serde_json::json!({
+                            "verified": verified,
+                            "status": status,
+                            "snapshot_id": format!("s{gen:08}"),
+                            "target_app": app,
+                            "window": matched_win,
+                            "matched_node": matched_node,
+                            "node_count": stamped.len(),
+                        });
+                        return Ok(ToolExecutionOutput::text(serde_json::to_string_pretty(
+                            &payload,
+                        )?));
+                    }
+                    tokio::time::sleep(Duration::from_millis(150)).await;
+                }
+            }
+            "virtual_cursor" => {
+                let sid = arguments
+                    .get("session_id")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or(&self.session_id);
+                if arguments
+                    .get("clear")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false)
+                {
+                    clear_session_virtual_cursor(sid);
+                }
+                let cursor = if sid == self.session_id {
+                    self.state
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .virtual_cursor
+                        .clone()
+                } else {
+                    inspect_session_virtual_cursor(sid)
+                };
+                Ok(ToolExecutionOutput::text(serde_json::to_string_pretty(
+                    &serde_json::json!({
+                        "session_id": sid,
+                        "virtual_cursor": cursor,
+                    }),
+                )?))
+            }
             "hotkey" => {
                 let keys = parse_hotkey_tokens(&arguments)?;
                 let background = arguments
                     .get("background")
                     .and_then(Value::as_bool)
                     .unwrap_or(false);
-                let app = if background {
-                    self.effective_target_app(arguments.get("app").and_then(Value::as_str))
-                } else {
-                    arguments
-                        .get("app")
-                        .and_then(Value::as_str)
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
-                        .map(str::to_string)
-                };
+                let app = self
+                    .resolve_effective_app_or_pid(&arguments, background)
+                    .await?;
                 self.check_target_safety(app.as_deref(), None, allow_self)
                     .await?;
                 Ok(ToolExecutionOutput::text(
@@ -2257,13 +2855,42 @@ mod tests {
                 id: "u1".into(),
                 role: "AXButton".into(),
                 name: "Save".into(),
-                value: None,
+                value: Some("ready".into()),
                 x: 50,
                 y: 60,
                 width: 80,
                 height: 24,
                 depth: 1,
+                element_token: None,
             }])
+        }
+
+        async fn set_value(
+            &self,
+            text: &str,
+            app: Option<&str>,
+            target_node: Option<&UiNode>,
+            _background: bool,
+        ) -> Result<ActuatorReceipt> {
+            Ok(ActuatorReceipt {
+                status: ActuatorEffectStatus::Confirmed,
+                action: "set_value".into(),
+                app: app.map(str::to_string),
+                element_token: target_node.and_then(|n| n.element_token.clone()),
+                readback_value: Some(text.to_string()),
+                detail: format!("AXValue confirmed '{text}'"),
+            })
+        }
+
+        async fn invoke_menu(&self, path: &[String], app: Option<&str>) -> Result<ActuatorReceipt> {
+            Ok(ActuatorReceipt {
+                status: ActuatorEffectStatus::Confirmed,
+                action: "invoke_menu".into(),
+                app: app.map(str::to_string),
+                element_token: None,
+                readback_value: None,
+                detail: format!("invoked menu {}", path.join(" > ")),
+            })
         }
 
         async fn screenshot(
@@ -2614,6 +3241,7 @@ mod tests {
                 width: 400,
                 height: 300,
                 depth: 0,
+                element_token: None,
             },
             UiNode {
                 id: "u2".into(),
@@ -2625,6 +3253,7 @@ mod tests {
                 width: 0,
                 height: 20,
                 depth: 1,
+                element_token: None,
             },
             UiNode {
                 id: "u3".into(),
@@ -2636,6 +3265,7 @@ mod tests {
                 width: 80,
                 height: 30,
                 depth: 1,
+                element_token: None,
             },
         ]);
         assert_eq!(pruned.len(), 1);
@@ -2643,5 +3273,84 @@ mod tests {
         assert_eq!(pruned[0].name, "OK");
         let compact = format_compact_ui_tree(&pruned);
         assert!(compact.contains("[u1] AXButton \"OK\" @(100,120,80x30)"));
+    }
+
+    #[tokio::test]
+    async fn cua_driver_2_primitives_enforce_snapshot_tokens_and_actuator_receipts() {
+        let dir = tempfile::tempdir().unwrap();
+        let tool = DesktopTool::with_backend(dir.path(), Arc::new(MockDesktopBackend));
+
+        let snap1 = tool
+            .execute_rich(json!({"action": "get_window_state", "pid": 42}))
+            .await
+            .unwrap();
+        let parsed1: Value = serde_json::from_str(&snap1.text).unwrap();
+        assert_eq!(parsed1["snapshot_id"], "s00000001");
+        assert_eq!(parsed1["degraded"], false);
+        assert_eq!(parsed1["nodes"][0]["element_token"], "s00000001:1");
+
+        let set_val = tool
+            .execute_rich(json!({
+                "action": "set_value",
+                "pid": 42,
+                "element_token": "s00000001:1",
+                "value": "quarterly-report"
+            }))
+            .await
+            .unwrap();
+        let receipt: ActuatorReceipt = serde_json::from_str(&set_val.text).unwrap();
+        assert_eq!(receipt.status, ActuatorEffectStatus::Confirmed);
+        assert_eq!(receipt.readback_value.as_deref(), Some("quarterly-report"));
+
+        let menu_out = tool
+            .execute_rich(json!({
+                "action": "invoke_menu",
+                "pid": 42,
+                "path": ["File", "Save"]
+            }))
+            .await
+            .unwrap();
+        let menu_receipt: ActuatorReceipt = serde_json::from_str(&menu_out.text).unwrap();
+        assert_eq!(menu_receipt.status, ActuatorEffectStatus::Confirmed);
+        assert!(menu_receipt.detail.contains("File > Save"));
+
+        // Refreshing window state rotates snapshot generation to s00000002 and invalidates s00000001:1.
+        let snap2 = tool
+            .execute_rich(json!({"action": "get_window_state", "pid": 42}))
+            .await
+            .unwrap();
+        let parsed2: Value = serde_json::from_str(&snap2.text).unwrap();
+        assert_eq!(parsed2["snapshot_id"], "s00000002");
+
+        let stale_err = tool
+            .execute_rich(json!({
+                "action": "click",
+                "pid": 42,
+                "element_token": "s00000001:1",
+                "background": true
+            }))
+            .await
+            .unwrap_err();
+        assert!(stale_err.to_string().contains("Stale element_token"));
+
+        let steps_out = tool
+            .execute_rich(json!({
+                "action": "run_steps",
+                "pid": 42,
+                "steps": [
+                    {"action": "click", "element_token": "s00000002:1"},
+                    {"action": "verify_state", "expected_text": "Save", "expected_value": "ready"}
+                ]
+            }))
+            .await
+            .unwrap();
+        assert!(steps_out.text.contains("bg-click Left 90,72"));
+        assert!(steps_out.text.contains("\"verified\": true"));
+
+        let vcursor = tool
+            .execute_rich(json!({"action": "virtual_cursor"}))
+            .await
+            .unwrap();
+        assert!(vcursor.text.contains("\"background\": true"));
     }
 }

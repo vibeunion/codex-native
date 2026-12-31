@@ -1900,6 +1900,8 @@ impl PiDesktopApp {
                     q.is_empty()
                         || contains_ignore_case(&p.name, &q)
                         || contains_ignore_case(&p.description, &q)
+                        || contains_ignore_case(&p.description_zh, &q)
+                        || contains_ignore_case(&p.description_en, &q)
                 })
                 .take(5)
                 .cloned()
