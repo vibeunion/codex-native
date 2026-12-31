@@ -1158,7 +1158,8 @@ mod tests {
             let style = label.style();
             assert_eq!(style.min_size.width, Some(px(0.).into()));
             assert_eq!(style.text.font_weight, Some(FontWeight::MEDIUM));
-            assert_eq!(style.text.white_space, Some(WhiteSpace::Nowrap));
+            assert_eq!(style.flex_grow, Some(1.));
+            assert!(style.text.white_space.is_none());
             assert!(style.size.height.is_none());
         }
     }
