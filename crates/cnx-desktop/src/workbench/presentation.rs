@@ -293,6 +293,80 @@ pub(super) fn user_message_line_height(font_size: Pixels) -> Pixels {
     font_size * 1.5
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct UserInlineAttachment {
+    pub kind: String,
+    pub title: String,
+    pub meta: String,
+    pub content: String,
+}
+
+/// Splits composer-pasted/attached file blocks (`[Attached file: ...]`, `[Pasted text: ...]`,
+/// `[Context: ...]`) out of a user message body so the chat bubble can render the user's
+/// typed command first and show attachment contents as collapsed chips instead of inline text.
+pub(crate) fn split_user_inline_attachments(text: &str) -> (String, Vec<UserInlineAttachment>) {
+    let lines: Vec<&str> = text.lines().collect();
+    let mut body_lines: Vec<&str> = Vec::new();
+    let mut attachments: Vec<UserInlineAttachment> = Vec::new();
+    let mut idx = 0usize;
+    while idx < lines.len() {
+        let line = lines[idx];
+        let trimmed = line.trim();
+        let header = ["[Attached file: ", "[Pasted text: ", "[Context: "]
+            .into_iter()
+            .find_map(|prefix| {
+                trimmed
+                    .strip_prefix(prefix)
+                    .and_then(|rest| rest.strip_suffix(']'))
+                    .map(|inner| (prefix, inner))
+            });
+        if let Some((_, inner)) = header {
+            // Header parts are joined by " · ": title · N lines · M bytes
+            let parts: Vec<&str> = inner.split(" · ").collect();
+            let has_fence = lines
+                .get(idx + 1)
+                .is_some_and(|l| l.trim_start().starts_with("```"));
+            if has_fence {
+                let mut end_idx = None;
+                for j in (idx + 2)..lines.len() {
+                    if lines[j].trim() == "```" {
+                        end_idx = Some(j);
+                        break;
+                    }
+                }
+                if let Some(end) = end_idx {
+                    let content = lines[(idx + 2)..end].join("\n");
+                    let kind = if trimmed.starts_with("[Attached file: ") {
+                        "附件"
+                    } else if trimmed.starts_with("[Context: ") {
+                        "上下文"
+                    } else {
+                        "粘贴文本"
+                    };
+                    let title = parts.first().copied().unwrap_or("").to_string();
+                    let meta = if parts.len() > 1 {
+                        parts[1..].join(" · ")
+                    } else {
+                        String::new()
+                    };
+                    attachments.push(UserInlineAttachment {
+                        kind: kind.to_string(),
+                        title,
+                        meta,
+                        content,
+                    });
+                    idx = end + 1;
+                    continue;
+                }
+            }
+        }
+        body_lines.push(line);
+        idx += 1;
+    }
+    let body = body_lines.join("\n").trim().to_string();
+    (body, attachments)
+}
+
 /// Separates the user's prompt text from an engine-injected epilogue (e.g., quality
 /// standards, result JSON schema, or engine instructions).
 ///
@@ -2102,6 +2176,8 @@ pub(super) fn sync_component_theme(
     Theme::update(cx, |theme| {
         theme.colors = palette;
         theme.font_size = font_size;
+        theme.font_family = crate::theme::UI_FONT_FAMILY.into();
+        theme.mono_font_family = crate::theme::MONO_FONT_FAMILY.into();
     });
 }
 

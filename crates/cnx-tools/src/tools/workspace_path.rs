@@ -84,7 +84,7 @@ impl WorkspacePath {
             Ok(path)
         } else {
             bail!(
-                "Path escapes the workspace: {}",
+                "Path escapes the workspace: {}\nWorkspace boundary blocked this path; do not retry the same path or bypass the boundary with shell tools. Tell the user the file belongs to another project and suggest switching to that project.",
                 display_path_for_error(&path)
             );
         }

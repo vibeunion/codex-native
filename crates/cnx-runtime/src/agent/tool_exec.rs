@@ -14,7 +14,7 @@ use anyhow::{Context as _, Result};
 use futures::StreamExt;
 use std::time::Duration;
 use tokio::sync::{mpsc, oneshot};
-use tracing::error;
+use tracing::info;
 
 #[cfg(test)]
 use std::collections::HashSet;
@@ -279,7 +279,7 @@ impl PiAgent {
                             tool_start.elapsed().as_millis() as u64,
                         )
                         .await?;
-                    error!("Tool {} blocked: {:?}", tc.name, err);
+                    info!(target: "agent_tool", "Tool {} blocked: {:?}", tc.name, err);
                     results.push(BatchItem::Blocked(bidx, tc, format!("Error: {:#}", err)));
                 }
                 ToolGateVerdict::Proceed => {
@@ -321,7 +321,7 @@ impl PiAgent {
                     let (mut output, images, is_error) = match output_res {
                         Ok(out) => (out.text, out.images, false),
                         Err(err) => {
-                            error!("Tool {} execution failed: {:?}", tc.name, err);
+                            info!(target: "agent_tool", "Tool {} execution failed: {:?}", tc.name, err);
                             (format!("Error: {:#}", err), Vec::new(), true)
                         }
                     };
@@ -548,7 +548,7 @@ impl PiAgent {
                         tool_start.elapsed().as_millis() as u64,
                     )
                     .await?;
-                error!("Tool {} blocked: {:?}", tc.name, err);
+                info!(target: "agent_tool", "Tool {} blocked: {:?}", tc.name, err);
                 (format!("Error: {:#}", err), Vec::new(), true)
             }
             ToolGateVerdict::Proceed | ToolGateVerdict::RewriteArgs(_) => {
@@ -571,7 +571,7 @@ impl PiAgent {
                 let (mut output, mut images, mut is_error) = match output_res {
                     Ok(out) => (out.text, out.images, false),
                     Err(err) => {
-                        error!("Tool {} execution failed: {:?}", tc.name, err);
+                        info!(target: "agent_tool", "Tool {} execution failed: {:?}", tc.name, err);
                         (format!("Error: {:#}", err), Vec::new(), true)
                     }
                 };

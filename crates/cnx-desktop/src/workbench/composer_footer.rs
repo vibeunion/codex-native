@@ -610,16 +610,33 @@ impl PiDesktopApp {
                                                 .child(err_msg),
                                         )
                                         .child(
-                                            Button::new("composer-voice-error-dismiss")
-                                                .ghost()
-                                                .xsmall()
-                                                .child(self.tr("关闭", "Dismiss"))
-                                                .on_click(cx.listener(|this, _, _, cx| {
-                                                    this.native_ui.voice_status =
-                                                        voice_input::VoiceStatus::Idle;
-                                                    this.notify_composer(cx);
-                                                    cx.notify();
-                                                })),
+                                            div()
+                                                .h_flex()
+                                                .items_center()
+                                                .gap(px(4.))
+                                                .child(
+                                                    Button::new("composer-voice-error-retry")
+                                                        .secondary()
+                                                        .xsmall()
+                                                        .child(self.tr("重试", "Retry"))
+                                                        .on_click(cx.listener(
+                                                            |this, _, window, cx| {
+                                                                this.start_voice_ptt(window, cx);
+                                                            },
+                                                        )),
+                                                )
+                                                .child(
+                                                    Button::new("composer-voice-error-dismiss")
+                                                        .ghost()
+                                                        .xsmall()
+                                                        .child(self.tr("关闭", "Dismiss"))
+                                                        .on_click(cx.listener(|this, _, _, cx| {
+                                                            this.native_ui.voice_status =
+                                                                voice_input::VoiceStatus::Idle;
+                                                            this.notify_composer(cx);
+                                                            cx.notify();
+                                                        })),
+                                                ),
                                         ),
                                 )
                             })
@@ -2457,6 +2474,39 @@ impl PiDesktopApp {
             return div().into_any_element();
         }
         let collapsed = self.aux_ui.composer_ext_status_collapsed;
+        if let Some(reconnecting) = slots
+            .iter()
+            .find(|s| {
+                self.aux_ui
+                    .reconnecting_extension_ids
+                    .contains(&s.extension_id)
+            })
+            .cloned()
+        {
+            let lbl = if self.language == Language::Chinese {
+                format!("{} 正在重新连接…", reconnecting.title)
+            } else {
+                format!("{} reconnecting…", reconnecting.title)
+            };
+            return Button::new("composer-ext-slot-reconnecting")
+                .ghost()
+                .xsmall()
+                .h(px(24.))
+                .px(px(7.))
+                .rounded_full()
+                .disabled(true)
+                .child(
+                    div()
+                        .h_flex()
+                        .items_center()
+                        .gap(px(4.))
+                        .text_size(self.ui_text(11.))
+                        .text_color(rgb(c.workflow_active))
+                        .child(Icon::new(Glyph::RotateCcw).size(px(11.)))
+                        .child(lbl),
+                )
+                .into_any_element();
+        }
         let stopped_slot = slots.iter().find(|s| s.needs_reload_action()).cloned();
         if let Some(stopped) = stopped_slot {
             let reload_id = stopped.extension_id.clone();

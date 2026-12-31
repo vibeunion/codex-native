@@ -281,8 +281,13 @@ impl PiDesktopApp {
             }
         };
         let has_diff_lines = !diff_lines.is_empty();
+        let approval_call_id = pending.call.id.clone();
 
         let outbound_preview = cnx_runtime::extract_outbound_submission_preview(&pending.call);
+        let is_outbound = outbound_preview.is_some();
+        let tech_key = format!("approval-tech:{}:{approval_call_id}", self.session.id);
+        let tech_open = self.transcript_ui.expanded_tools.contains(&tech_key);
+        let tech_key_toggle = tech_key.clone();
         let title = if outbound_preview.is_some() {
             self.tr("外发提交预览与确认", "Confirm External Submission")
         } else {
@@ -680,7 +685,50 @@ impl PiDesktopApp {
                                     }),
                             )
                         })
-                        .child(
+                        .when(is_outbound, |card| {
+                            card.child(
+                                div()
+                                    .w_full()
+                                    .h_flex()
+                                    .justify_end()
+                                    .child(
+                                        Button::new("approval-tech-toggle")
+                                            .ghost()
+                                            .xsmall()
+                                            .child(if tech_open {
+                                                self.tr("收起技术详情 ▾", "Hide technical details ▾")
+                                            } else {
+                                                self.tr("查看技术详情 ▸", "Show technical details ▸")
+                                            })
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                if !this
+                                                    .transcript_ui
+                                                    .expanded_tools
+                                                    .remove(&tech_key_toggle)
+                                                {
+                                                    this.transcript_ui
+                                                        .expanded_tools
+                                                        .insert(tech_key_toggle.clone());
+                                                }
+                                                cx.notify();
+                                            })),
+                                    ),
+                            )
+                        })
+                        .when(is_outbound, |card| {
+                            card.child(
+                                div()
+                                    .w_full()
+                                    .text_size(self.ui_text(11.5))
+                                    .text_color(rgb(c.workflow_active))
+                                    .child(self.tr(
+                                        "将向外部仓库发布上述内容，提交后不可撤回。",
+                                        "The content above will be published to the external repository and cannot be undone.",
+                                    )),
+                            )
+                        })
+                        .when(!is_outbound || tech_open, |card| {
+                            card.child(
                             div()
                                 .id("tool-approval-preview")
                                 .w_full()
@@ -726,7 +774,8 @@ impl PiDesktopApp {
                                         preview,
                                     ))
                                 }),
-                        )
+                            )
+                        })
                         .child(
                             div()
                                 .w_full()

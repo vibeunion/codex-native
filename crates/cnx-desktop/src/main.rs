@@ -353,6 +353,13 @@ fn main() {
     });
     application.run(move |cx| {
         gpui_kit::init(cx);
+        // Replace gpui-kit's built-in placeholder font family with the real platform
+        // UI/mono fonts so production builds never try to load the debug
+        // "gpui-kit-font-that-is-not-installed" family at startup.
+        Theme::update(cx, |theme| {
+            theme.font_family = crate::theme::UI_FONT_FAMILY.into();
+            theme.mono_font_family = crate::theme::MONO_FONT_FAMILY.into();
+        });
         interactions::bind_keys(cx);
         let visible_display_size = if headless_test {
             None

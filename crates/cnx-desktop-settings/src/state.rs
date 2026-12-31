@@ -798,7 +798,7 @@ impl SyncRemoteState {
             memory_content_input: new_input(t.ph_memory_content, window, cx),
             memory_search_input: new_input(
                 if t.settings == "设置" {
-                    "过滤记忆…"
+                    "筛选记忆…"
                 } else {
                     "Filter memories..."
                 },

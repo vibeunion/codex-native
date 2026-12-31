@@ -139,7 +139,7 @@ impl VoiceInputConfig {
     pub fn validate_model(&self) -> anyhow::Result<&Path> {
         let model = self.model_path.as_deref().ok_or_else(|| {
             anyhow::anyhow!(
-                "Whisper base model is not configured; set WHISPER_MODEL_PATH to ggml-base-q5_1.bin"
+                "Whisper model is not configured; set WHISPER_MODEL_PATH to a GGML model (e.g. ggml-small-q5_1.bin)"
             )
         })?;
         anyhow::ensure!(
@@ -1214,11 +1214,11 @@ pub fn voice_readiness_issue(config: &VoiceInputConfig) -> Option<VoiceReadiness
 pub fn voice_readiness_message(issue: &VoiceReadinessIssue, chinese: bool) -> String {
     match issue {
         VoiceReadinessIssue::MissingModel if chinese => {
-            "未找到本地语音识别模型（ggml-base-q5_1.bin）。请前往「偏好设置 → 高级与同步 → 语音输入与完成播报」下载模型或确认应用目录 models/ 下存在模型文件。"
+            "未找到本地语音识别模型（GGML .bin）。请前往「偏好设置 → 高级与同步 → 语音输入与完成播报」下载模型或确认应用目录 models/ 下存在模型文件。"
                 .to_string()
         }
         VoiceReadinessIssue::MissingModel => {
-            "No local Whisper model found (ggml-base-q5_1.bin). Configure or download it in Settings → Advanced & Sync → Voice Input & TTS."
+            "No local Whisper model found (GGML .bin). Configure or download it in Settings → Advanced & Sync → Voice Input & TTS."
                 .to_string()
         }
         VoiceReadinessIssue::MissingCli { .. } if chinese => {
@@ -1645,6 +1645,21 @@ pub fn parse_transcript(raw: &str) -> String {
         .join(" ")
 }
 
+pub fn append_transcript_segment(accumulated: &str, segment: &str) -> String {
+    let accum = accumulated.trim();
+    let seg = segment.trim();
+    if seg.is_empty() {
+        return accum.to_string();
+    }
+    if accum.is_empty() {
+        return seg.to_string();
+    }
+    if accum.ends_with(seg) || accum == seg {
+        return accum.to_string();
+    }
+    format!("{accum}\n{seg}")
+}
+
 pub fn compose_transcript(prefix: &str, transcript: &str) -> String {
     let prefix = prefix.trim_end();
     let transcript = transcript.trim();
@@ -1665,41 +1680,77 @@ fn user_home_dir() -> Option<PathBuf> {
 
 fn discover_model_path() -> Option<PathBuf> {
     let home = user_home_dir();
-    let mut candidates = Vec::new();
+    let mut dirs = Vec::new();
     if let Ok(executable) = std::env::current_exe() {
         if let Some(directory) = executable.parent() {
-            candidates.push(directory.join("models/ggml-base-q5_1.bin"));
-            candidates.push(directory.join("models/ggml-base.bin"));
-            candidates.push(directory.join("ggml-base-q5_1.bin"));
-            candidates.push(directory.join("ggml-base.bin"));
+            dirs.push(directory.join("models"));
+            dirs.push(directory.to_path_buf());
             if let Some(parent) = directory.parent() {
-                candidates.push(parent.join("Resources/models/ggml-base-q5_1.bin"));
-                candidates.push(parent.join("Resources/models/ggml-base.bin"));
+                dirs.push(parent.join("Resources/models"));
             }
         }
     }
     if let Some(managed_dir) = cnx_runtime::default_managed_data_dir() {
-        candidates.push(managed_dir.join("models/whisper/ggml-base-q5_1.bin"));
-        candidates.push(managed_dir.join("models/whisper/ggml-base.bin"));
-        candidates.push(managed_dir.join("models/ggml-base-q5_1.bin"));
-        candidates.push(managed_dir.join("models/ggml-base.bin"));
+        dirs.push(managed_dir.join("models/whisper"));
+        dirs.push(managed_dir.join("models"));
     }
     if let Some(home) = home {
-        candidates
-            .push(home.join("Library/Application Support/Codex Native/models/ggml-base-q5_1.bin"));
+        dirs.push(home.join("Library/Application Support/Codex Native/models"));
         // Default download directory used by the in-app Whisper model manager.
-        candidates.push(home.join(".codex-native/models/whisper/ggml-base-q5_1.bin"));
-        candidates.push(home.join(".codex-native/models/whisper/ggml-base.bin"));
-        candidates.push(home.join(".cache/whisper/ggml-base-q5_1.bin"));
-        candidates.push(home.join(".cache/whisper/ggml-base.bin"));
+        dirs.push(home.join(".codex-native/models/whisper"));
+        dirs.push(home.join(".cache/whisper"));
     }
-    candidates.push(PathBuf::from(
-        "/opt/homebrew/share/whisper.cpp/models/ggml-base-q5_1.bin",
-    ));
-    candidates.push(PathBuf::from(
-        "/opt/homebrew/share/whisper.cpp/models/ggml-base.bin",
-    ));
-    candidates.into_iter().find(|path| path.is_file())
+    dirs.push(PathBuf::from("/opt/homebrew/share/whisper.cpp/models"));
+    const MODEL_NAMES: &[&str] = &[
+        "ggml-small-q5_1.bin",
+        "ggml-small.bin",
+        "ggml-medium-q5_0.bin",
+        "ggml-medium.bin",
+        "ggml-base.bin",
+        "ggml-base-q5_1.bin",
+    ];
+    // Prefer higher-precision models wherever they are installed, falling back to
+    // the bundled base model.
+    for name in MODEL_NAMES {
+        for dir in &dirs {
+            let candidate = dir.join(name);
+            if candidate.is_file() {
+                return Some(candidate);
+            }
+        }
+    }
+    None
+}
+
+/// Human-readable tier label for the active Whisper model file.
+pub fn describe_whisper_model(path: &Path) -> String {
+    let name = path
+        .file_name()
+        .map(|n| n.to_string_lossy().to_string())
+        .unwrap_or_else(|| path.display().to_string());
+    let lower = name.to_ascii_lowercase();
+    let tier = if lower.contains("medium") {
+        "Medium"
+    } else if lower.contains("small") {
+        "Small"
+    } else if lower.contains("base") {
+        "Base"
+    } else if lower.contains("tiny") {
+        "Tiny"
+    } else {
+        "Custom"
+    };
+    format!("{tier} · {name}")
+}
+
+/// Returns the configured model file when present, otherwise the discovered default.
+pub fn resolve_active_model_path(config: &VoiceInputConfig) -> Option<PathBuf> {
+    config
+        .model_path
+        .as_ref()
+        .filter(|p| p.is_file())
+        .cloned()
+        .or_else(discover_model_path)
 }
 
 #[cfg(test)]

@@ -847,12 +847,12 @@ mod tests {
                 size: 10,
             },
             ReleaseAsset {
-                name: "ggml-base-q5_1.bin".into(),
+                name: "ggml-small-q5_1.bin".into(),
                 download_url: "ggml".into(),
                 size: 100,
             },
             ReleaseAsset {
-                name: "ggml-base-q5_1.bin.sha256".into(),
+                name: "ggml-small-q5_1.bin.sha256".into(),
                 download_url: "ggml-sha".into(),
                 size: 10,
             },

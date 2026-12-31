@@ -33,10 +33,10 @@ env:
   # Override via repository variables in forks/mirrors without hardcoding proxy domains.
   COMPANION_DEPS_TAG: ${{ vars.COMPANION_DEPS_TAG || 'deps-v1' }}
   COMPANION_DEPS_REPO: ${{ vars.COMPANION_DEPS_REPO || github.repository }}
-  WHISPER_MODEL_NAME: ggml-base-q5_1.bin
-  WHISPER_MODEL_CANONICAL_URL: https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-base-q5_1.bin
+  WHISPER_MODEL_NAME: ggml-small-q5_1.bin
+  WHISPER_MODEL_CANONICAL_URL: https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-small-q5_1.bin
   WHISPER_MODEL_CUSTOM_URL: ${{ vars.WHISPER_MODEL_URL }}
-  WHISPER_MODEL_SHA256: 422f1ae452ade6f30a004d7e5c6a43195e4433bc370bf23fac9cc591f01a8898
+  WHISPER_MODEL_SHA256: ae85e4a935d7a567bd102fe55afc16bb595bdb618e11b2fc7591bc08120411bb
   # Keep in sync with crates/cnx-integrations/src/voice_models.rs constants.
   WHISPER_CPP_VERSION: b5907
   WHISPER_BIN_CANONICAL_ZIP_URL: https://github.com/ggml-org/whisper.cpp/releases/download/b5907/whisper-bin-x64.zip
@@ -688,7 +688,7 @@ jobs:
         uses: actions/cache@v6
         with:
           path: ${{ runner.temp }}/whisper-model
-          key: whisper-base-q5_1-${{ env.WHISPER_MODEL_SHA256 }}
+          key: whisper-small-q5_1-${{ env.WHISPER_MODEL_SHA256 }}
 
       - name: Download Whisper base model
         if: steps.whisper-model-cache.outputs.cache-hit != 'true'
@@ -836,7 +836,7 @@ jobs:
         uses: actions/cache@v6
         with:
           path: ${{ runner.temp }}/whisper-model
-          key: whisper-base-q5_1-${{ env.WHISPER_MODEL_SHA256 }}
+          key: whisper-small-q5_1-${{ env.WHISPER_MODEL_SHA256 }}
 
       - name: Download Whisper base model
         if: steps.whisper-model-cache.outputs.cache-hit != 'true'

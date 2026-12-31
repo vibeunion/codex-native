@@ -396,12 +396,24 @@ impl PiDesktopApp {
         cx: &mut Context<Self>,
     ) {
         match event {
-            voice_input::VoiceEvent::Transcript { text, .. } => {
+            voice_input::VoiceEvent::Transcript { text, kind } => {
                 if !text.trim().is_empty() {
                     self.overlay_ui.voice_received_transcript = true;
                 }
                 let prefix = self.aux_ui.voice_prefix.as_deref().unwrap_or_default();
-                let composed = voice_input::compose_transcript(prefix, &text);
+                let transcript_for_display = match kind {
+                    voice_input::TranscriptKind::Provisional => {
+                        voice_input::append_transcript_segment(&self.aux_ui.voice_committed, &text)
+                    }
+                    voice_input::TranscriptKind::Final => {
+                        self.aux_ui.voice_committed = voice_input::append_transcript_segment(
+                            &self.aux_ui.voice_committed,
+                            &text,
+                        );
+                        self.aux_ui.voice_committed.clone()
+                    }
+                };
+                let composed = voice_input::compose_transcript(prefix, &transcript_for_display);
                 self.input_state.update(cx, |input, cx| {
                     input.replace_all(composed.clone(), window, cx);
                     let end = composed.len();
@@ -466,6 +478,7 @@ impl PiDesktopApp {
                 }
                 self.overlay_ui.voice_received_transcript = false;
                 self.aux_ui.voice_prefix = None;
+                self.aux_ui.voice_committed.clear();
             }
         }
     }
@@ -678,7 +691,7 @@ impl PiDesktopApp {
                 (
                     &sr.memory_search_input,
                     if language == Language::Chinese {
-                        "过滤记忆…"
+                        "筛选记忆…"
                     } else {
                         "Filter memories..."
                     },

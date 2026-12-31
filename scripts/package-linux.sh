@@ -91,7 +91,7 @@ if [[ -n "$whisper_model_path" ]]; then
         exit 1
     }
     mkdir -p "$stage_root/models"
-    cp "$whisper_model_path" "$stage_root/models/ggml-base-q5_1.bin"
+    cp "$whisper_model_path" "$stage_root/models/ggml-small-q5_1.bin"
 fi
 
 cat > "$stage_root/share/applications/${bundle_id}.desktop" <<EOF

@@ -328,7 +328,12 @@ impl PiDesktopApp {
         self.terminal_ui
             .terminal_input
             .update(cx, |input, cx| input.clean(window, cx));
-        if self.pty_manager.show_agent_logs {
+        // On Windows without PTY tabs the drawer renders in Logs mode even when the
+        // explicit `show_agent_logs` toggle is off; command execution must use the same
+        // mode decision so typed commands are not silently discarded.
+        let logs_mode_active = self.pty_manager.show_agent_logs
+            || (cfg!(target_os = "windows") && self.pty_manager.tabs.is_empty());
+        if logs_mode_active {
             self.terminal_ui.terminal_visible = true;
             self.terminal_ui.terminal_notice = None;
             let cwd = self.active_workspace_dir();

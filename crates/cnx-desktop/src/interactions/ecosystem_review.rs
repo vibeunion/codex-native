@@ -1336,12 +1336,28 @@ impl PiDesktopApp {
 
     pub(crate) fn export_workspace_memory_md_action(&mut self, cx: &mut Context<Self>) {
         let ws = self.active_workspace_dir();
+        let count = self.sync_remote.local_memories.len();
+        let is_zh = self.language == Language::Chinese;
         match cnx_runtime::export_workspace_memory_md(&ws, &self.sync_remote.local_memories) {
             Ok(path) => {
-                self.sync_remote.memory_notice = format!("Exported {}", path.display());
+                self.sync_remote.memory_notice = if count == 0 {
+                    if is_zh {
+                        format!("当前没有可导出的记忆 → {}", path.display())
+                    } else {
+                        format!("No memories to export → {}", path.display())
+                    }
+                } else if is_zh {
+                    format!("已导出 {count} 条记忆 → {}", path.display())
+                } else {
+                    format!("Exported {count} memories → {}", path.display())
+                };
             }
             Err(err) => {
-                self.sync_remote.memory_notice = format!("Export failed: {err:#}");
+                self.sync_remote.memory_notice = if is_zh {
+                    format!("导出失败：{err:#}")
+                } else {
+                    format!("Export failed: {err:#}")
+                };
             }
         }
         cx.notify();

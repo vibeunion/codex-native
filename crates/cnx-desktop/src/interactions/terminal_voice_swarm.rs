@@ -1588,6 +1588,7 @@ impl PiDesktopApp {
             return;
         }
         self.aux_ui.voice_prefix = Some(self.input_state.read(cx).value().to_string());
+        self.aux_ui.voice_committed.clear();
         match self.native_ui.voice_input.start() {
             Ok(()) => {
                 self.native_ui.voice_status = voice_input::VoiceStatus::Recording;

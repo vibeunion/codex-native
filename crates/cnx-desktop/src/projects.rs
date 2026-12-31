@@ -52,6 +52,7 @@ pub(super) enum ProjectEvent {
         session_id: Option<String>,
         start_new: bool,
         start_worktree: bool,
+        prefill: Option<String>,
     },
     MoveSessionToProject {
         session_id: String,
@@ -243,6 +244,10 @@ impl ProjectList {
             detected_clone: None,
             clone_prefix_label: "Clone from GitHub: ",
         }
+    }
+
+    pub(super) fn roots(&self) -> &[PathBuf] {
+        &self.roots
     }
 
     fn filter(&mut self, query: &str) {
@@ -1237,11 +1242,13 @@ impl DesktopShell {
                 session_id,
                 start_new,
                 start_worktree,
+                prefill,
             } => self.open_project_thread(
                 root.clone(),
                 session_id.clone(),
                 *start_new,
                 *start_worktree,
+                prefill.clone(),
                 window,
                 cx,
             ),
@@ -1409,6 +1416,7 @@ impl DesktopShell {
         session_id: Option<String>,
         start_new: bool,
         start_worktree: bool,
+        prefill: Option<String>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -1429,7 +1437,11 @@ impl DesktopShell {
             } else if let Some(sid) = session_id {
                 app.activate_conversation(&sid, window, cx);
             }
-            app.focus_composer(window, cx);
+            if let Some(text) = prefill {
+                app.prefill_composer_draft(text, window, cx);
+            } else {
+                app.focus_composer(window, cx);
+            }
         });
         self.sync_current_project_metadata(cx);
         cx.notify();

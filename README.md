@@ -164,21 +164,21 @@ audio to 16 kHz mono, segments speech locally, and invokes the installed
 `whisper-cli` with a multilingual Whisper `base` model. Transcription is placed
 in the current draft and is never submitted automatically.
 
-Install `whisper.cpp` and download the quantized base model:
+Install `whisper.cpp` and download the higher-precision quantized small model:
 
 ```bash
 brew install whisper-cpp
 mkdir -p "$HOME/Library/Application Support/Codex Native/models"
 curl -fL \
-  https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-base-q5_1.bin \
-  -o "$HOME/Library/Application Support/Codex Native/models/ggml-base-q5_1.bin"
+  https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-small-q5_1.bin \
+  -o "$HOME/Library/Application Support/Codex Native/models/ggml-small-q5_1.bin"
 ```
 
 The macOS default model path is the directory above. Override it when needed:
 
 ```bash
 export WHISPER_CLI_PATH=/opt/homebrew/bin/whisper-cli
-export WHISPER_MODEL_PATH="$HOME/Library/Application Support/Codex Native/models/ggml-base-q5_1.bin"
+export WHISPER_MODEL_PATH="$HOME/Library/Application Support/Codex Native/models/ggml-small-q5_1.bin"
 export WHISPER_LANGUAGE=auto
 cargo run -p cnx-desktop
 ```

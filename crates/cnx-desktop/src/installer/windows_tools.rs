@@ -90,11 +90,11 @@ impl CoreutilsStatus {
         match self {
             Self::BundledInstalled { bin_dir } => match language {
                 Language::Chinese => format!(
-                    "已随应用默认安装 Coreutils {COREUTILS_VERSION}（{}）",
+                    "已随应用默认安装 Coreutils {COREUTILS_VERSION}（{}；仅对内置 Agent Shell 进程生效，不修改全局用户 PATH）",
                     bin_dir.display()
                 ),
                 Language::English => format!(
-                    "Bundled Coreutils {COREUTILS_VERSION} installed ({})",
+                    "Bundled Coreutils {COREUTILS_VERSION} installed ({}) — injected into the Agent Shell process PATH only, not the global user PATH",
                     bin_dir.display()
                 ),
             },

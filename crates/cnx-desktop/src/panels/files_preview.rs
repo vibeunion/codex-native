@@ -1444,13 +1444,52 @@ impl PiDesktopApp {
                                 .flex()
                                 .items_center()
                                 .justify_center()
-                                .child(
-                                    gpui_kit::img(img_handle)
-                                        .max_h(px(300.))
-                                        .max_w_full()
-                                        .object_fit(gpui_kit::ObjectFit::Contain)
-                                        .rounded(px(4.)),
-                                ),
+                                .child({
+                                    let bounds_slot = self.dev_tools.file_annotation_bounds.clone();
+                                    div()
+                                        .relative()
+                                        .w_full()
+                                        .cursor_crosshair()
+                                        .on_mouse_down(
+                                            gpui::MouseButton::Left,
+                                            cx.listener(|this, ev: &gpui::MouseDownEvent, _, cx| {
+                                                this.handle_image_annotation_mouse_down(ev, cx);
+                                            }),
+                                        )
+                                        .on_mouse_up(
+                                            gpui::MouseButton::Left,
+                                            cx.listener(
+                                                |this,
+                                                 ev: &gpui::MouseUpEvent,
+                                                 window,
+                                                 cx| {
+                                                    this.handle_image_annotation_mouse_up(
+                                                        ev, window, cx,
+                                                    );
+                                                },
+                                            ),
+                                        )
+                                        .child(
+                                            gpui_kit::img(img_handle)
+                                                .max_h(px(300.))
+                                                .w_full()
+                                                .object_fit(gpui_kit::ObjectFit::Contain)
+                                                .rounded(px(4.)),
+                                        )
+                                        .child(
+                                            gpui::canvas(
+                                                move |bounds, _, _| bounds,
+                                                move |_bounds, bounds, _, _| {
+                                                    if let Ok(mut slot) = bounds_slot.lock() {
+                                                        *slot = Some(bounds);
+                                                    }
+                                                },
+                                            )
+                                            .absolute()
+                                            .inset_0()
+                                            .size_full(),
+                                        )
+                                }),
                         )
                         .into_any_element()
                 } else if let Some(tab) = self

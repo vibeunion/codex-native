@@ -119,10 +119,16 @@ fn resolve_whisper_model(explicit: Option<&Path>) -> Option<PathBuf> {
     }
     if let Some(home) = cnx_protocol::paths::user_home_dir() {
         candidates
+            .push(home.join("Library/Application Support/Codex Native/models/ggml-small-q5_1.bin"));
+        candidates
             .push(home.join("Library/Application Support/Codex Native/models/ggml-base-q5_1.bin"));
+        candidates.push(home.join(".cache/whisper/ggml-small-q5_1.bin"));
         candidates.push(home.join(".cache/whisper/ggml-base-q5_1.bin"));
         candidates.push(home.join(".cache/whisper/ggml-base.bin"));
     }
+    candidates.push(PathBuf::from(
+        "/opt/homebrew/share/whisper.cpp/models/ggml-small-q5_1.bin",
+    ));
     candidates.push(PathBuf::from(
         "/opt/homebrew/share/whisper.cpp/models/ggml-base-q5_1.bin",
     ));

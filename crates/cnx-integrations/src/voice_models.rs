@@ -61,13 +61,15 @@ pub fn builtin_whisper_presets() -> Vec<WhisperModelPreset> {
         },
         WhisperModelPreset {
             id: "small-q5_1",
-            label: "ggml-small-q5_1 (Accurate / 181 MB)",
+            label: "ggml-small-q5_1 (Recommended / 181 MB)",
             filename: "ggml-small-q5_1.bin",
             download_url:
                 "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-small-q5_1.bin",
             size_hint: "181 MB",
-            sha256: None,
-            github_release_fallback_url: None,
+            sha256: Some("ae85e4a935d7a567bd102fe55afc16bb595bdb618e11b2fc7591bc08120411bb"),
+            github_release_fallback_url: Some(
+                "https://github.com/vibeunion/codex-native/releases/download/deps-v2/ggml-small-q5_1.bin",
+            ),
         },
     ]
 }

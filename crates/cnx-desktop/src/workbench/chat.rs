@@ -1252,14 +1252,73 @@ impl PiDesktopApp {
                             ));
                         }
                         if show_msg_body {
-                            row = row.child(this.message(
+                            let is_final_assistant_reply = message.role
+                                == cnx_runtime::Role::Assistant
+                                && !message.content.trim().is_empty()
+                                && message
+                                    .tool_calls
+                                    .as_ref()
+                                    .is_none_or(|calls| calls.is_empty())
+                                && message.tool_result.is_none()
+                                && !this.is_session_executing(&this.session.id)
+                                && !this
+                                    .session
+                                    .messages
+                                    .iter()
+                                    .skip(raw_idx + 1)
+                                    .take_while(|m| m.role != cnx_runtime::Role::User)
+                                    .any(|m| {
+                                        m.role == cnx_runtime::Role::Assistant
+                                            && !m.content.trim().is_empty()
+                                    });
+                            let msg_element = this.message(
                                 message,
                                 &cw.render_index,
                                 content_width,
                                 &colors_copy,
                                 window,
                                 cx,
-                            ));
+                            );
+                            if is_final_assistant_reply {
+                                row = row.child(
+                                    div()
+                                        .w_full()
+                                        .min_w_0()
+                                        .p(px(12.))
+                                        .rounded(px(12.))
+                                        .border_1()
+                                        .border_color(rgba(colors_copy.dock_border_active))
+                                        .bg(rgb(colors_copy.card_bg))
+                                        .v_flex()
+                                        .gap(px(8.))
+                                        .child(
+                                            div()
+                                                .h_flex()
+                                                .items_center()
+                                                .gap(px(6.))
+                                                .child(
+                                                    Icon::new(Glyph::CircleCheck)
+                                                        .size(px(14.))
+                                                        .text_color(rgb(
+                                                            colors_copy.accent_green,
+                                                        )),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .text_size(this.ui_text(12.))
+                                                        .font_semibold()
+                                                        .text_color(rgb(colors_copy.text_primary))
+                                                        .child(this.tr(
+                                                            "已完成 · 最终结果",
+                                                            "Completed · Final result",
+                                                        )),
+                                                ),
+                                        )
+                                        .child(msg_element),
+                                );
+                            } else {
+                                row = row.child(msg_element);
+                            }
                             if message.role == cnx_runtime::Role::Assistant
                                 && !message.content.is_empty()
                             {

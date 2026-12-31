@@ -1465,6 +1465,8 @@ impl PiDesktopApp {
         self.dev_tools.file_preview_image = None;
         self.dev_tools.file_preview_image_meta = None;
         self.dev_tools.file_preview_image_bytes = None;
+        self.dev_tools.file_annotation_tool = None;
+        self.dev_tools.file_annotation_drag_start = None;
         self.git_tools.git_ignore_explanation = None;
         self.git_tools.git_ignore_source_jump = None;
         self.dev_tools.file_test_last_result = None;

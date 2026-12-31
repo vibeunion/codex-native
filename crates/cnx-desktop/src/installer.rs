@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 mod windows;
 pub mod windows_tools;
 
-const WHISPER_MODEL_NAME: &str = "ggml-base-q5_1.bin";
+const WHISPER_MODEL_NAME: &str = "ggml-small-q5_1.bin";
 pub const WHISPER_DIR_NAME: &str = "whisper";
 
 /// Return `"AI Coding Assistant"` when `app_name` already contains `"Native"`,
@@ -553,8 +553,22 @@ pub fn install(create_desktop: bool) -> Result<()> {
             .install_dir
             .join(windows_tools::COREUTILS_DIR_NAME)
             .join(windows_tools::COREUTILS_BIN_DIR);
-        if bundled_coreutils_bin.is_dir() && !windows_tools::is_system_coreutils_installed() {
+        // Bundled coreutils are injected into the Agent Shell process PATH at runtime;
+        // do not persistently modify the user's HKCU\Environment\Path unless explicitly
+        // requested. Remove any legacy entry left by older installers.
+        let opt_in_coreutils_path = std::env::var("CNX_INSTALL_COREUTILS_USER_PATH")
+            .map(|v| {
+                let v = v.trim().to_ascii_lowercase();
+                !v.is_empty() && v != "0" && v != "false"
+            })
+            .unwrap_or(false);
+        if bundled_coreutils_bin.is_dir()
+            && !windows_tools::is_system_coreutils_installed()
+            && opt_in_coreutils_path
+        {
             windows::add_to_windows_path(&bundled_coreutils_bin)?;
+        } else {
+            let _ = windows::remove_from_windows_path(&bundled_coreutils_bin);
         }
 
         println!("正在向 Windows 注册表注册卸载项...");
@@ -665,6 +679,25 @@ fn install_from_exe_to_dir(source_exe: &Path, install_dir: &Path) -> Result<Vec<
     }
 
     Ok(copied_companions)
+}
+
+/// Removes the legacy persistent `coreutils\bin` entry from `HKCU\Environment\Path`.
+/// Returns `true` when a Windows PATH mutation was attempted.
+pub fn remove_bundled_coreutils_from_user_path() -> Result<bool> {
+    #[cfg(windows)]
+    {
+        let info = InstallInfo::new()?;
+        let bundled_coreutils_bin = info
+            .install_dir
+            .join(windows_tools::COREUTILS_DIR_NAME)
+            .join(windows_tools::COREUTILS_BIN_DIR);
+        windows::remove_from_windows_path(&bundled_coreutils_bin)?;
+        Ok(true)
+    }
+    #[cfg(not(windows))]
+    {
+        Ok(false)
+    }
 }
 
 /// Perform Clean Uninstallation.

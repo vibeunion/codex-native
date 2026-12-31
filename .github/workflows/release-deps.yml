@@ -19,9 +19,9 @@ concurrency:
   cancel-in-progress: true
 
 env:
-  WHISPER_MODEL_NAME: ggml-base-q5_1.bin
-  WHISPER_MODEL_URL: https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-base-q5_1.bin
-  WHISPER_MODEL_SHA256: 422f1ae452ade6f30a004d7e5c6a43195e4433bc370bf23fac9cc591f01a8898
+  WHISPER_MODEL_NAME: ggml-small-q5_1.bin
+  WHISPER_MODEL_URL: https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-small-q5_1.bin
+  WHISPER_MODEL_SHA256: ae85e4a935d7a567bd102fe55afc16bb595bdb618e11b2fc7591bc08120411bb
   COREUTILS_VERSION: 2026.9.3
   COREUTILS_ZIP_URL: https://github.com/microsoft/coreutils/releases/download/v2026.9.3/coreutils-2026.9.3-x64.zip
   COREUTILS_ZIP_SHA256: e01a35c1856991e313564f02b540c6079274f0ecb3be22de764edd5341eabfaa
@@ -58,7 +58,7 @@ jobs:
         uses: actions/cache@v6
         with:
           path: ${{ runner.temp }}/whisper-model
-          key: whisper-base-q5_1-${{ env.WHISPER_MODEL_SHA256 }}
+          key: whisper-small-q5_1-${{ env.WHISPER_MODEL_SHA256 }}
 
       - name: Download Whisper base model
         if: steps.whisper-cache.outputs.cache-hit != 'true'
@@ -115,7 +115,7 @@ jobs:
           cat <<EOF > release-notes.md
           Pinned static runtime companion binaries decoupled from desktop app releases so main \`vX.Y.Z\` releases remain clean.
 
-          - **\`ggml-base-q5_1.bin\`** (\`56.94 MiB\`, SHA-256 \`$WHISPER_MODEL_SHA256\`): OpenAI Whisper \`base\` (\`q5_1\` quantized) GGML model for local offline voice transcription (\`whisper.cpp\`).
+          - **\`ggml-small-q5_1.bin\`** (\`181.3 MiB\`, SHA-256 \`$WHISPER_MODEL_SHA256\`): OpenAI Whisper \`small\` (\`q5_1\` quantized) GGML model for local offline voice transcription (\`whisper.cpp\`).
           - **\`coreutils-windows-x64.exe\`** (\`8.92 MiB\`, SHA-256 \`$COREUTILS_EXE_SHA256\`): Microsoft Coreutils \`v$COREUTILS_VERSION\` POSIX utilities for Windows PowerShell agent shell execution.
           EOF
 
@@ -129,8 +129,8 @@ jobs:
           prerelease: false
           fail_on_unmatched_files: true
           files: |
-            dist/ggml-base-q5_1.bin
-            dist/ggml-base-q5_1.bin.sha256
+            dist/ggml-small-q5_1.bin
+            dist/ggml-small-q5_1.bin.sha256
             dist/coreutils-windows-x64.exe
             dist/coreutils-windows-x64.exe.sha256
             dist/coreutils-LICENSE

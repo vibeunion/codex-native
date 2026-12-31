@@ -130,7 +130,7 @@ if [[ "$package_cnx_only" == "0" ]]; then
 fi
 if [[ -n "$whisper_model_path" ]]; then
     mkdir -p "$app/Contents/Resources/models"
-    cp "$whisper_model_path" "$app/Contents/Resources/models/ggml-base-q5_1.bin"
+    cp "$whisper_model_path" "$app/Contents/Resources/models/ggml-small-q5_1.bin"
 fi
 /usr/libexec/PlistBuddy -c "Set :CFBundleIdentifier $bundle_id" "$app/Contents/Info.plist"
 /usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString $version" "$app/Contents/Info.plist"

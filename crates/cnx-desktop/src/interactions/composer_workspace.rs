@@ -2264,6 +2264,7 @@ impl PiDesktopApp {
             session_id,
             start_new,
             start_worktree,
+            prefill: None,
         });
     }
 
@@ -2284,6 +2285,7 @@ impl PiDesktopApp {
             session_id: None,
             start_new: true,
             start_worktree: false,
+            prefill: None,
         });
         self.notify_composer(cx);
     }
@@ -4644,7 +4646,110 @@ impl PiDesktopApp {
     pub(crate) fn reload_extension_slot(&mut self, extension_id: String, cx: &mut Context<Self>) {
         self.aux_ui.stopped_extension_ids.remove(&extension_id);
         if let Some(mcp_id) = extension_id.strip_prefix("mcp:") {
-            self.restart_mcp_server(mcp_id, cx);
+            let server_id = mcp_id.to_string();
+            let ext_id = extension_id.clone();
+            self.aux_ui
+                .reconnecting_extension_ids
+                .insert(ext_id.clone());
+            self.restart_mcp_server(&server_id, cx);
+            let manager = self.mcp_manager.clone();
+            let is_zh = self.language == Language::Chinese;
+            let title = self
+                .preferences
+                .mcp_servers
+                .iter()
+                .find(|s| s.id == server_id)
+                .map(|s| s.name.clone())
+                .unwrap_or_else(|| server_id.clone());
+            let connecting_msg = if is_zh {
+                format!("{title} 正在重新连接…")
+            } else {
+                format!("{title} reconnecting…")
+            };
+            self.status_message = connecting_msg;
+            cx.spawn(async move |this, cx| {
+                let mut outcome: Option<Result<(), String>> = None;
+                for _ in 0..80 {
+                    cx.background_executor()
+                        .timer(std::time::Duration::from_millis(150))
+                        .await;
+                    match manager.status(&server_id) {
+                        cnx_runtime::mcp::McpServerStatus::Connected { .. } => {
+                            outcome = Some(Ok(()));
+                            break;
+                        }
+                        cnx_runtime::mcp::McpServerStatus::Error(err) => {
+                            outcome = Some(Err(err));
+                            break;
+                        }
+                        cnx_runtime::mcp::McpServerStatus::InvalidConfig(issues) => {
+                            outcome = Some(Err(issues
+                                .iter()
+                                .map(|i| i.message.clone())
+                                .collect::<Vec<_>>()
+                                .join("; ")));
+                            break;
+                        }
+                        _ => {}
+                    }
+                }
+                let _ = this.update(cx, |this, cx| {
+                    this.aux_ui.reconnecting_extension_ids.remove(&ext_id);
+                    match outcome {
+                        Some(Ok(())) => {
+                            this.aux_ui.stopped_extension_ids.remove(&ext_id);
+                            let msg = if this.language == Language::Chinese {
+                                format!("{title} 已恢复连接")
+                            } else {
+                                format!("{title} reconnected")
+                            };
+                            this.push_toast(
+                                crate::toast_stack::ToastKind::Success,
+                                msg.clone(),
+                                None,
+                                cx,
+                            );
+                            this.status_message = msg;
+                        }
+                        Some(Err(err)) => {
+                            this.aux_ui.stopped_extension_ids.insert(ext_id.clone());
+                            let first_line = err
+                                .lines()
+                                .map(str::trim)
+                                .find(|l| !l.is_empty())
+                                .unwrap_or(&err)
+                                .chars()
+                                .take(160)
+                                .collect::<String>();
+                            let msg = if this.language == Language::Chinese {
+                                format!("{title} 重新连接失败：{first_line}。请检查配置或点击「重试」。")
+                            } else {
+                                format!("{title} reconnect failed: {first_line}. Check the configuration or click Retry.")
+                            };
+                            this.push_toast(
+                                crate::toast_stack::ToastKind::Error,
+                                msg.clone(),
+                                None,
+                                cx,
+                            );
+                            this.status_message = msg;
+                        }
+                        None => {
+                            this.aux_ui.stopped_extension_ids.insert(ext_id.clone());
+                            let msg = if this.language == Language::Chinese {
+                                format!("{title} 重新连接超时，请点击「重试」。")
+                            } else {
+                                format!("{title} reconnect timed out; click Retry.")
+                            };
+                            this.status_message = msg;
+                        }
+                    }
+                    cx.notify();
+                });
+            })
+            .detach();
+            cx.notify();
+            return;
         } else if extension_id.starts_with("plugin:") {
             self.refresh_codex_ecosystem(cx);
         }

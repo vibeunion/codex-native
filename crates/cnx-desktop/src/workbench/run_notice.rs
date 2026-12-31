@@ -51,7 +51,7 @@ fn surface(font_size: Pixels, colors: &ThemeColors) -> Div {
 fn message_label(text: String) -> Div {
     div()
         .min_w_0()
-        .truncate()
+        .flex_1()
         .font_medium()
         .child(message_summary(&text))
 }
@@ -311,6 +311,13 @@ pub(crate) fn format_localized_run_error(raw: &str, language: Language) -> Strin
         return "模型单次输出长度已达上限，当前已完成进度已保留；点击「继续执行」即可从断点分段续写完成剩余任务。".into();
     }
     let lower = trimmed.to_ascii_lowercase();
+    if lower.contains("git repository has no commits yet")
+        || (lower.contains("worktree")
+            && (lower.contains("no commits")
+                || (lower.contains("head") && lower.contains("unknown revision"))))
+    {
+        return "当前 Git 仓库尚无提交记录，请先完成首次提交，再创建独立 Worktree。".into();
+    }
     if lower.contains("dns error")
         || lower.contains("failed to lookup address")
         || lower.contains("nodename nor servname")

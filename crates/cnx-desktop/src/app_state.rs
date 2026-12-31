@@ -39,6 +39,8 @@ pub(crate) struct AuxUiState {
     pub(crate) voice_download_busy: bool,
     pub(crate) voice_notice: String,
     pub(crate) voice_prefix: Option<String>,
+    /// Finalized transcript segments accumulated across VAD chunks for the current recording.
+    pub(crate) voice_committed: String,
     pub(crate) audio_transcribing: bool,
     pub(crate) side_chat_open: bool,
     pub(crate) side_chat_messages: Vec<cnx_runtime::Message>,
@@ -131,6 +133,7 @@ pub(crate) struct AuxUiState {
     pub(crate) extension_slots: Vec<crate::extension_slots::ExtensionSlotDescriptor>,
     pub(crate) composer_ext_status_collapsed: bool,
     pub(crate) stopped_extension_ids: HashSet<String>,
+    pub(crate) reconnecting_extension_ids: HashSet<String>,
     pub(crate) pending_codex_rollbacks: HashMap<String, u32>,
     /// Pointer is inside the composer input shell (for suggestion visibility).
     pub(crate) composer_shell_hovered: bool,

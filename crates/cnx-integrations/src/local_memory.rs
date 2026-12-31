@@ -492,7 +492,10 @@ pub fn toggle_memory_scope(
     Some(item.scope)
 }
 
-/// Exports workspace & global memories as `<workspace>/.codex/MEMORY.md` for version control or review.
+/// Exports all memories shown in the Memory & Migration list as `<workspace>/.codex/MEMORY.md`
+/// for backup or migration. Workspace keys may differ in case/canonical form between older
+/// sessions and the active workspace, so every listed item is exported with its scope tag
+/// instead of silently filtering the list down to the title-only header.
 pub fn export_workspace_memory_md(workspace: &Path, items: &[MemoryItem]) -> Result<PathBuf> {
     if !workspace.is_dir() {
         bail!(
@@ -500,7 +503,6 @@ pub fn export_workspace_memory_md(workspace: &Path, items: &[MemoryItem]) -> Res
             workspace.display()
         );
     }
-    let ws_key = workspace.display().to_string();
     let canon_ws = std::fs::canonicalize(workspace)?;
     let dir = workspace.join(".codex");
     std::fs::create_dir_all(&dir)?;
@@ -514,15 +516,11 @@ pub fn export_workspace_memory_md(workspace: &Path, items: &[MemoryItem]) -> Res
     let path = dir.join("MEMORY.md");
     let mut md = String::from("# Local Memories\n\n");
     for m in items {
-        if matches!(m.scope, MemoryScope::Global)
-            || m.workspace_key.as_deref() == Some(ws_key.as_str())
-        {
-            let scope = match m.scope {
-                MemoryScope::Global => "Global",
-                MemoryScope::Workspace => "Workspace",
-            };
-            md.push_str(&format!("- **[{scope}] {}**: {}\n", m.title, m.content));
-        }
+        let scope = match m.scope {
+            MemoryScope::Global => "Global",
+            MemoryScope::Workspace => "Workspace",
+        };
+        md.push_str(&format!("- **[{scope}] {}**: {}\n", m.title, m.content));
     }
     write_atomic_non_symlink(&path, md.as_bytes(), false)?;
     Ok(path)

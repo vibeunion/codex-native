@@ -104,6 +104,7 @@ impl PiDesktopApp {
     ) -> AnyElement {
         let (raw_body, epilogue) = split_user_input_epilogue(&message.content, None);
         let (prefix_steer, body) = transcript_ux::split_steer_user_prefix(raw_body);
+        let (display_body, inline_attachments) = presentation::split_user_inline_attachments(body);
         let is_steer = prefix_steer
             || matches!(
                 message.effective_semantic_kind(),
@@ -112,7 +113,8 @@ impl PiDesktopApp {
         let attached_skills = message.skills.as_deref().unwrap_or(&[]);
         let attached_files = message.files.as_deref().unwrap_or(&[]);
         let attached_images = message.images.as_deref().unwrap_or(&[]);
-        if body.trim().is_empty()
+        if display_body.trim().is_empty()
+            && inline_attachments.is_empty()
             && !is_steer
             && epilogue.is_none()
             && attached_skills.is_empty()
@@ -160,7 +162,7 @@ impl PiDesktopApp {
             );
         }
 
-        let inline_mentions = extract_inline_prompt_mentions(body);
+        let inline_mentions = extract_inline_prompt_mentions(&display_body);
         if !attached_skills.is_empty() || !attached_files.is_empty() || !inline_mentions.is_empty()
         {
             let inspect_hint = self.tr("点击查看说明", "Click to view instructions");
@@ -376,13 +378,136 @@ impl PiDesktopApp {
             }
         }
 
-        if !body.trim().is_empty() {
-            let text: SharedString = body.to_string().into();
+        if !inline_attachments.is_empty() {
+            let is_zh = self.language == Language::Chinese;
+            let att_msg_id = message.id.clone();
+            bubble_card = bubble_card.child(
+                div()
+                    .id(format!("user-inline-attachments-{}", message.id))
+                    .w_full()
+                    .min_w_0()
+                    .v_flex()
+                    .gap(px(4.))
+                    .children(inline_attachments.into_iter().enumerate().map(
+                        |(att_idx, att)| {
+                            let att_key = format!(
+                                "user-inline-att:{}:{att_idx}",
+                                message.id
+                            );
+                            let att_open = self.transcript_ui.expanded_tools.contains(&att_key);
+                            let att_key_toggle = att_key.clone();
+                            let att_msg = att_msg_id.clone();
+                            let meta = if att.meta.is_empty() {
+                                att.kind.clone()
+                            } else {
+                                format!("{} · {}", att.kind, att.meta)
+                            };
+                            let sensitive = {
+                                let lower = att.content.to_ascii_lowercase();
+                                ["token", "secret", "password", "api_key", "bearer"]
+                                    .iter()
+                                    .any(|needle| lower.contains(needle))
+                            };
+                            div()
+                                .w_full()
+                                .min_w_0()
+                                .v_flex()
+                                .gap(px(4.))
+                                .child(
+                                    Button::new(format!(
+                                        "user-inline-att-toggle-{}-{att_idx}",
+                                        message.id
+                                    ))
+                                    .ghost()
+                                    .small()
+                                    .h(px(24.))
+                                    .px(px(7.))
+                                    .rounded(px(6.))
+                                    .child(
+                                        div()
+                                            .h_flex()
+                                            .items_center()
+                                            .gap(px(5.))
+                                            .min_w_0()
+                                            .child(Icon::new(Glyph::File).size(px(12.)))
+                                            .child(
+                                                div()
+                                                    .min_w_0()
+                                                    .truncate()
+                                                    .text_size(self.ui_text(12.))
+                                                    .font_medium()
+                                                    .child(format!("{} · {}", att.title, meta)),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_size(self.ui_text(11.))
+                                                    .text_color(rgba(c.foreground_subtle))
+                                                    .child(if att_open {
+                                                        self.tr("收起", "Collapse")
+                                                    } else {
+                                                        self.tr("展开", "Expand")
+                                                    }),
+                                            ),
+                                    )
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        if !this.transcript_ui.expanded_tools.remove(&att_key_toggle) {
+                                            this.transcript_ui
+                                                .expanded_tools
+                                                .insert(att_key_toggle.clone());
+                                        }
+                                        this.notify_transcript(cx);
+                                    })),
+                                )
+                                .when(att_open, |col| {
+                                    col.child(
+                                        div()
+                                            .w_full()
+                                            .min_w_0()
+                                            .px(px(8.))
+                                            .py(px(6.))
+                                            .rounded(px(7.))
+                                            .border_1()
+                                            .border_color(rgba(c.card_border))
+                                            .bg(rgb(c.card_bg))
+                                            .v_flex()
+                                            .gap(px(4.))
+                                            .when(sensitive, |box_col| {
+                                                box_col.child(
+                                                    div()
+                                                        .text_size(self.ui_text(10.5))
+                                                        .text_color(rgb(c.workflow_error))
+                                                        .child(if is_zh {
+                                                            "注意：附件内容可能包含凭据/令牌，请勿分享或提交到公开位置。"
+                                                        } else {
+                                                            "Note: this attachment may contain credentials/tokens; do not share it publicly."
+                                                        }),
+                                                )
+                                            })
+                                            .child(
+                                                div()
+                                                    .font_family(
+                                                        cx.theme().mono_font_family.clone(),
+                                                    )
+                                                    .text_size(self.ui_text(11.))
+                                                    .child(gpui_kit::base::SelectableText::new(
+                                                        format!("user-inline-att-content-{att_msg}-{att_idx}"),
+                                                        att.content,
+                                                    )),
+                                            ),
+                                    )
+                                })
+                        },
+                    )),
+            );
+        }
+
+        if !display_body.trim().is_empty() {
+            let text: SharedString = display_body.to_string().into();
             let ui_font_size = self.ui_text(14.);
             let max_text_width = user_message_text_width(bubble_width);
             let cache_key = (
                 message.id.clone(),
-                body.len(),
+                display_body.len(),
                 (f32::from(max_text_width) * 10.0).round() as i32,
                 (f32::from(ui_font_size) * 10.0).round() as i32,
             );
@@ -429,7 +554,8 @@ impl PiDesktopApp {
                     measured
                 }
             };
-            let expand_key = user_message_disclosure_key(&self.session.id, &message.id, body);
+            let expand_key =
+                user_message_disclosure_key(&self.session.id, &message.id, &display_body);
             let expanded = self.transcript_ui.expanded_tools.contains(&expand_key);
             let expandable = user_message_disclosure_is_visible(expanded, text_height);
             let max_height = user_message_height_motion(

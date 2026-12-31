@@ -7,6 +7,124 @@ use gpui_kit::prelude::FluentBuilder;
 
 const MCP_NAV_CATALOG: &str = "+catalog";
 
+fn normalize_mcp_error_chunk(raw: &str) -> String {
+    // Normalize volatile parts (PIDs, addresses, stack frame offsets) so identical
+    // retry failures dedupe to a single chunk.
+    let mut out = String::new();
+    let mut chars = raw.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch == '0' && chars.peek() == Some(&'x') {
+            out.push_str("0x");
+            chars.next();
+            while let Some(&next) = chars.peek() {
+                if next.is_ascii_hexdigit() {
+                    chars.next();
+                } else {
+                    break;
+                }
+            }
+            continue;
+        }
+        if ch == '[' {
+            let mut digits = String::new();
+            while let Some(&next) = chars.peek() {
+                if next.is_ascii_digit() {
+                    digits.push(next);
+                    chars.next();
+                } else {
+                    break;
+                }
+            }
+            if !digits.is_empty() && chars.peek() == Some(&']') {
+                chars.next();
+                out.push_str("[PID]");
+                continue;
+            }
+            out.push('[');
+            out.push_str(&digits);
+            continue;
+        }
+        out.push(ch);
+    }
+    out.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+fn dedupe_mcp_error_text(raw: &str) -> String {
+    let needles = [" | stderr: ", "\nstderr:", "cmd.exe["];
+    let mut chunks: Vec<String> = Vec::new();
+    let mut rest = raw;
+    loop {
+        let mut next_pos: Option<(usize, usize)> = None;
+        for needle in needles {
+            if let Some(pos) = rest.find(needle) {
+                if pos > 0 && next_pos.is_none_or(|(p, _)| pos < p) {
+                    next_pos = Some((pos, needle.len()));
+                }
+            }
+        }
+        match next_pos {
+            Some((pos, _)) => {
+                chunks.push(rest[..pos].to_string());
+                rest = &rest[pos..];
+            }
+            None => {
+                chunks.push(rest.to_string());
+                break;
+            }
+        }
+    }
+    let mut unique: Vec<(String, String, usize)> = Vec::new();
+    for chunk in chunks {
+        let trimmed = chunk.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let norm = normalize_mcp_error_chunk(trimmed);
+        if let Some((_, _, count)) = unique.iter_mut().find(|(existing, _, _)| *existing == norm) {
+            *count += 1;
+        } else {
+            unique.push((norm, trimmed.to_string(), 1));
+        }
+    }
+    let mut out = String::new();
+    for (idx, (_, text, count)) in unique.into_iter().enumerate() {
+        if idx > 0 {
+            out.push_str("\n");
+        }
+        out.push_str(&text);
+        if count > 1 {
+            out.push_str(&format!(
+                "\n(同一错误重复出现 {count} 次 / repeated {count} times)"
+            ));
+        }
+    }
+    out
+}
+
+fn mcp_error_key_line(raw: &str) -> Option<String> {
+    let keys = [
+        "assertion failed",
+        "fatal",
+        "panic",
+        "error:",
+        "not found",
+        "enoent",
+        "cannot ",
+        "failed to ",
+    ];
+    raw.lines()
+        .map(str::trim)
+        .find(|line| {
+            !line.is_empty()
+                && !line.starts_with("class ")
+                && keys
+                    .iter()
+                    .any(|needle| line.to_ascii_lowercase().contains(needle))
+        })
+        .or_else(|| raw.lines().map(str::trim).find(|line| !line.is_empty()))
+        .map(|line| line.chars().take(180).collect())
+}
+
 fn collect_server_config_issues(
     preset: &McpServerConfig,
     status: &McpServerStatus,
@@ -928,6 +1046,8 @@ impl PiDesktopApp {
                 },
                 |col, err_msg| {
                     let is_zh = self.language == Language::Chinese;
+                    let display_err = dedupe_mcp_error_text(&err_msg);
+                    let key_line = mcp_error_key_line(&err_msg);
                     let summary_advice = if is_zh {
                         if err_msg.contains("CSPRNG") || err_msg.contains("SystemRoot") {
                             "原因：Node.js 运行时缺少系统环境变量导致加密随机数初始化失败。建议：点击「重试连接」使用修复后的系统环境重新拉起服务。"
@@ -948,7 +1068,7 @@ impl PiDesktopApp {
                     let stack_open = self.mcp_ui.mcp_logs_expanded.contains(&stack_key);
                     let stack_toggle_id = stack_key.clone();
                     let retry_id = preset.id.clone();
-                    let copy_err = err_msg.clone();
+                    let copy_err = display_err.clone();
                     col.child(
                         div()
                             .p(px(12.))
@@ -1048,6 +1168,21 @@ impl PiDesktopApp {
                                     .text_color(rgb(c.text_primary))
                                     .child(summary_advice),
                             )
+                            .when_some(key_line, |card, key| {
+                                card.child(
+                                    div()
+                                        .w_full()
+                                        .min_w_0()
+                                        .px(px(8.))
+                                        .py(px(4.5))
+                                        .rounded(px(6.))
+                                        .bg(rgb(c.root_bg))
+                                        .font_family(cx.theme().mono_font_family.clone())
+                                        .text_size(px(10.5))
+                                        .text_color(rgb(c.text_primary))
+                                        .child(key),
+                                )
+                            })
                             .when(stack_open, |card| {
                                 card.child(
                                     div()
@@ -1060,7 +1195,7 @@ impl PiDesktopApp {
                                         .text_size(px(11.))
                                         .font_family(cx.theme().mono_font_family.clone())
                                         .text_color(rgb(c.workflow_error))
-                                        .child(err_msg),
+                                        .child(display_err),
                                 )
                             }),
                     )
@@ -1877,5 +2012,21 @@ impl PiDesktopApp {
                 )
             })
             .into_any_element()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{dedupe_mcp_error_text, mcp_error_key_line};
+
+    #[test]
+    fn dedupes_repeated_stderr_and_preserves_assertion_line() {
+        let raw = "Failed to start MCP: child exited | stderr: cmd.exe[26704] Assertion failed: ncrypto::CSPRNG(nullptr, 0)\nclass std::shared_ptr<X> __cdecl node::Run(0x00007FF721C24287)\n | stderr: cmd.exe[29108] Assertion failed: ncrypto::CSPRNG(nullptr, 0)\nclass std::shared_ptr<X> __cdecl node::Run(0x00007FF721C24299)";
+        let deduped = dedupe_mcp_error_text(raw);
+        assert_eq!(deduped.matches("Assertion failed").count(), 1);
+        assert!(deduped.contains("重复出现 2 次"));
+        assert!(mcp_error_key_line(raw)
+            .unwrap_or_default()
+            .contains("Assertion failed"));
     }
 }

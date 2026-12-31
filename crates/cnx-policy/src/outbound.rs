@@ -8,6 +8,7 @@ const HTTP_SCHEME: &str = concat!("http", "://");
 #[serde(rename_all = "snake_case")]
 pub enum OutboundSubmissionKind {
     IssueSubmit,
+    IssueEdit,
     CommentSubmit,
     PullRequestSubmit,
     AssetUpload,
@@ -17,7 +18,7 @@ pub enum OutboundSubmissionKind {
 impl OutboundSubmissionKind {
     pub const fn approval_key(self) -> &'static str {
         match self {
-            Self::IssueSubmit => "outbound:issue_submit",
+            Self::IssueSubmit | Self::IssueEdit => "outbound:issue_submit",
             Self::CommentSubmit => "outbound:comment_submit",
             Self::PullRequestSubmit => "outbound:pr_submit",
             Self::AssetUpload => "outbound:asset_upload",
@@ -27,7 +28,8 @@ impl OutboundSubmissionKind {
 
     pub const fn badge_zh(self) -> &'static str {
         match self {
-            Self::IssueSubmit => "外发建单预览",
+            Self::IssueSubmit => "外发工单预览",
+            Self::IssueEdit => "外发工单修改预览",
             Self::CommentSubmit => "外发评论预览",
             Self::PullRequestSubmit => "外发合并请求预览",
             Self::AssetUpload => "外部附件上传预览",
@@ -38,6 +40,7 @@ impl OutboundSubmissionKind {
     pub const fn badge_en(self) -> &'static str {
         match self {
             Self::IssueSubmit => "External Issue Preview",
+            Self::IssueEdit => "External Issue Update Preview",
             Self::CommentSubmit => "External Comment Preview",
             Self::PullRequestSubmit => "Pull / Merge Request Preview",
             Self::AssetUpload => "External Asset Upload Preview",
@@ -48,7 +51,7 @@ impl OutboundSubmissionKind {
     pub const fn always_requires_preview_confirmation(self) -> bool {
         matches!(
             self,
-            Self::IssueSubmit | Self::CommentSubmit | Self::PullRequestSubmit
+            Self::IssueSubmit | Self::IssueEdit | Self::CommentSubmit | Self::PullRequestSubmit
         )
     }
 
@@ -56,6 +59,9 @@ impl OutboundSubmissionKind {
         match self {
             Self::IssueSubmit => {
                 "向外部仓库提交或修改工单 (Issue) / Submit or modify external issue"
+            }
+            Self::IssueEdit => {
+                "向外部仓库修改已有工单 (Issue) / Update an existing external issue"
             }
             Self::CommentSubmit => "向外部系统发布评论 / Post external comment",
             Self::PullRequestSubmit => {
@@ -539,6 +545,19 @@ fn classify_endpoint_kind(endpoint: &str, command: &str) -> OutboundSubmissionKi
         return OutboundSubmissionKind::PullRequestSubmit;
     }
     if lower_ep.contains("/issues") || lower_ep.contains("/-/issues") {
+        let method = extract_http_method_flag(command).unwrap_or_default();
+        let after_issues = lower_ep
+            .split("/issues/")
+            .nth(1)
+            .map(|rest| rest.split(['?', '#']).next().unwrap_or(rest));
+        let is_existing_issue_item = after_issues.is_some_and(|rest| {
+            let first = rest.split('/').next().unwrap_or("");
+            !first.is_empty() && first.chars().all(|c| c.is_ascii_digit())
+        });
+        if is_existing_issue_item && matches!(method.as_str(), "POST" | "PUT" | "PATCH" | "DELETE")
+        {
+            return OutboundSubmissionKind::IssueEdit;
+        }
         return OutboundSubmissionKind::IssueSubmit;
     }
     OutboundSubmissionKind::RemoteApiMutation
@@ -623,12 +642,15 @@ fn populate_payload_fields(
 ) -> OutboundSubmissionPreview {
     let mut title = extract_flag_value(command, &["--title", "-t"])
         .or_else(|| extract_kv_field(command, "title"))
-        .or_else(|| extract_json_string_key(command, "title"));
+        .or_else(|| extract_json_string_key(command, "title"))
+        .or_else(|| extract_triple_quoted_key(command, "title"));
 
     let mut body = extract_flag_value(command, &["--body", "-b", "--notes", "-m"])
         .or_else(|| extract_kv_field(command, "body"))
         .or_else(|| extract_json_string_key(command, "body"))
-        .or_else(|| extract_json_string_key(command, "content"));
+        .or_else(|| extract_json_string_key(command, "content"))
+        .or_else(|| extract_triple_quoted_key(command, "body"))
+        .or_else(|| extract_triple_quoted_key(command, "content"));
 
     if let Some(body_file) = extract_flag_value(command, &["--body-file", "-F", "--input"])
         .or_else(|| extract_curl_data_file_path(command))
@@ -853,10 +875,96 @@ fn extract_heredoc_excerpt(command: &str) -> Option<String> {
     if trimmed.is_empty() {
         return None;
     }
-    if let Some(b) = extract_json_string_key(trimmed, "body") {
+    if let Some(b) = extract_json_string_key(trimmed, "body")
+        .or_else(|| extract_triple_quoted_key(trimmed, "body"))
+    {
         return Some(b);
     }
+    // Python/bash submission scripts are implementation details, not human-readable
+    // outbound content. Do not dump the entire script into the confirmation preview;
+    // the raw code stays available in the collapsed technical-details section.
+    if looks_like_script_source(trimmed) {
+        return None;
+    }
     Some(trimmed.to_string())
+}
+
+fn looks_like_script_source(text: &str) -> bool {
+    let lower = text.to_ascii_lowercase();
+    const MARKERS: &[&str] = &[
+        "import ",
+        "from ",
+        "def ",
+        "requests.",
+        "urllib.",
+        "httpx.",
+        "json.loads",
+        "json.dumps",
+        "sys.argv",
+        "os.environ",
+        "#!/",
+        "subprocess.",
+    ];
+    lower
+        .lines()
+        .filter(|line| !line.trim().is_empty())
+        .take(40)
+        .any(|line| {
+            let t = line.trim_start();
+            MARKERS.iter().any(|m| t.starts_with(m) || t.contains(m))
+        })
+}
+
+fn extract_triple_quoted_key(text: &str, key: &str) -> Option<String> {
+    for quote_variants in [format!("\"{key}\""), format!("'{key}'"), key.to_string()] {
+        let mut cursor = text;
+        while let Some(pos) = cursor.find(&quote_variants) {
+            let after_key = cursor[pos + quote_variants.len()..].trim_start();
+            let after_sep = after_key
+                .strip_prefix(':')
+                .or_else(|| after_key.strip_prefix('='));
+            if let Some(rest) = after_sep {
+                let rest = rest.trim_start();
+                for delim in ["\"\"\"", "'''"] {
+                    if let Some(body) = rest.strip_prefix(delim) {
+                        if let Some(end) = body.find(delim) {
+                            let val = body[..end].trim();
+                            if !val.is_empty() {
+                                return Some(val.to_string());
+                            }
+                        }
+                    }
+                }
+                let first = rest.chars().next();
+                if matches!(first, Some('"' | '\'')) {
+                    let q = first.unwrap();
+                    let body = &rest[q.len_utf8()..];
+                    let mut out = String::new();
+                    let mut chars = body.chars();
+                    while let Some(ch) = chars.next() {
+                        if ch == '\\' {
+                            if let Some(esc) = chars.next() {
+                                match esc {
+                                    'n' => out.push('\n'),
+                                    't' => out.push('\t'),
+                                    other => out.push(other),
+                                }
+                            }
+                        } else if ch == q {
+                            if !out.trim().is_empty() {
+                                return Some(out);
+                            }
+                            break;
+                        } else {
+                            out.push(ch);
+                        }
+                    }
+                }
+            }
+            cursor = &cursor[pos + quote_variants.len()..];
+        }
+    }
+    None
 }
 
 fn extract_attachment_references(command: &str, body_excerpt: Option<&str>) -> Vec<String> {
@@ -984,6 +1092,26 @@ mod tests {
         let p5 = detect_outbound_submission_command(&script_cmd).expect("local script issue POST");
         assert_eq!(p5.kind, OutboundSubmissionKind::IssueSubmit);
         assert_eq!(p5.title.as_deref(), Some("Scripted Issue"));
+
+        let existing_ep = remote_url("api.example.org", "/org/repo/-/issues/131");
+        let python_heredoc = format!(
+            "python3 - <<'PY'\nimport json, urllib.request\ntitle = \"修复导出\"\nbody = \"\"\"## 现象\n导出为空\n\"\"\"\nreq = urllib.request.Request(\"{existing_ep}\", data=json.dumps({{\"title\": title, \"body\": body}}).encode(), method=\"POST\")\nurllib.request.urlopen(req)\nPY"
+        );
+        let p6 = detect_outbound_submission_command(&python_heredoc)
+            .expect("python heredoc issue update");
+        assert_eq!(p6.kind, OutboundSubmissionKind::IssueEdit);
+        assert_eq!(p6.target, existing_ep);
+        assert_eq!(p6.title.as_deref(), Some("修复导出"));
+        assert!(p6
+            .body_excerpt
+            .as_deref()
+            .unwrap_or("")
+            .contains("导出为空"));
+        assert!(!p6
+            .body_excerpt
+            .as_deref()
+            .unwrap_or("")
+            .contains("import json"));
 
         let read_ep = remote_url("tracker.example.org", "/org/repo/-/issues?state=open");
         let local_ip_ep = format!("{HTTP_SCHEME}127.0.0.1:8787/api/test");

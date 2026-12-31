@@ -522,6 +522,60 @@ impl PiDesktopApp {
                     ))
                     .child(div().h(px(1.)).bg(rgba(c.settings_border)))
                     .child(setting_row(
+                        self.tr("Coreutils 用户 PATH 注入", "Coreutils User PATH"),
+                        self.tr(
+                            "默认不写入 HKCU\\Environment\\Path，仅注入内置 Agent Shell 进程环境；如需撤销旧版本写入的条目可点击右侧按钮。",
+                            "Not written to HKCU\\Environment\\Path by default; injected only into the Agent Shell process. Remove legacy entries here.",
+                        ),
+                        SettingsCommand::new(
+                            "remove-coreutils-path-cmd",
+                            settings_secondary_button(
+                                "remove-coreutils-path",
+                                self.tr("从用户 PATH 移除", "Remove from user PATH"),
+                                Glyph::Trash,
+                                self.ui_text(14.),
+                            )
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                match installer::remove_bundled_coreutils_from_user_path() {
+                                    Ok(_) => {
+                                        let msg = if this.language == Language::Chinese {
+                                            "已从用户 PATH 移除内置 Coreutils 条目。".to_string()
+                                        } else {
+                                            "Removed bundled Coreutils from the user PATH.".to_string()
+                                        };
+                                        this.status_message = msg.clone();
+                                        this.push_toast(
+                                            crate::toast_stack::ToastKind::Success,
+                                            this.tr("PATH 已清理", "PATH Updated").to_string(),
+                                            Some(msg),
+                                            cx,
+                                        );
+                                    }
+                                    Err(err) => {
+                                        let msg = format!("移除 PATH 条目失败：{err:#}");
+                                        this.settings_ui.settings_error = msg.clone();
+                                        this.push_toast(
+                                            crate::toast_stack::ToastKind::Error,
+                                            this.tr("PATH 清理失败", "PATH Cleanup Failed")
+                                                .to_string(),
+                                            Some(msg),
+                                            cx,
+                                        );
+                                    }
+                                }
+                                this.notify_domains(crate::ui_state::DOMAIN_SETTINGS, cx);
+                                cx.notify();
+                            })),
+                            CommandKind::Neutral,
+                            c,
+                            self.preferences.reduced_motion,
+                        )
+                        .into_any_element(),
+                        false,
+                        c,
+                    ))
+                    .child(div().h(px(1.)).bg(rgba(c.settings_border)))
+                    .child(setting_row(
                         self.tr("Agent Shell 运行时", "Agent Shell Runtime"),
                         installer::windows_tools::agent_shell_runtime_summary(self.language),
                         div()
@@ -1243,13 +1297,185 @@ impl PiDesktopApp {
                 |col, engine_card| col.child(engine_card),
             )
             .when(show_core, |col| {
-                col.child(general_card).child(personality_and_worktree_card)
+                col.child(general_card)
+                    .child(personality_and_worktree_card)
+                    .child(self.data_storage_card(c, cx))
             })
             .when(show_sandbox, |col| col.child(security_card))
             .when(show_permissions, |col| {
                 col.child(self.permissions_settings_card(c, cx))
             })
             .when(show_overrides, |col| col.child(overrides_card))
+            .into_any_element()
+    }
+
+    fn data_storage_row(
+        &self,
+        id: &'static str,
+        label: impl Into<SharedString>,
+        desc: String,
+        path: Option<PathBuf>,
+        c: &ThemeColors,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let Some(path) = path else {
+            return setting_row(
+                label,
+                desc,
+                div()
+                    .text_size(self.ui_text(12.))
+                    .text_color(rgba(c.foreground_subtle))
+                    .child(self.tr("未检测到", "Not found"))
+                    .into_any_element(),
+                false,
+                c,
+            )
+            .into_any_element();
+        };
+        let path_text = path.display().to_string();
+        let btn_path = path;
+        setting_row(
+            label,
+            format!("{desc}\n{path_text}"),
+            SettingsCommand::new(
+                id,
+                settings_secondary_button(
+                    id,
+                    self.tr("打开目录", "Open Folder"),
+                    Glyph::Folder,
+                    self.ui_text(14.),
+                )
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    match crate::open_external::reveal_path_in_file_manager(&btn_path) {
+                        Ok(()) => {
+                            this.settings_ui.settings_error.clear();
+                        }
+                        Err(err) => {
+                            this.settings_ui.settings_error = err.to_string();
+                            this.push_toast(
+                                crate::toast_stack::ToastKind::Error,
+                                this.tr("无法打开目录", "Cannot open folder").to_string(),
+                                Some(err.to_string()),
+                                cx,
+                            );
+                        }
+                    }
+                    cx.notify();
+                })),
+                CommandKind::Neutral,
+                c,
+                self.preferences.reduced_motion,
+            )
+            .into_any_element(),
+            false,
+            c,
+        )
+        .into_any_element()
+    }
+
+    fn data_storage_card(&self, c: &ThemeColors, cx: &mut Context<Self>) -> AnyElement {
+        let is_zh = self.language == Language::Chinese;
+        let data_dir = cnx_runtime::default_managed_data_dir();
+        let kernel_dir =
+            cnx_protocol::paths::user_home_dir().map(|home| home.join(".codex-native"));
+        let memory_path = cnx_runtime::default_memory_store_path();
+        let whisper_dir = cnx_runtime::voice_models::default_whisper_models_dir();
+        let workspace = self.active_workspace_dir();
+        let install_dir = std::env::current_exe()
+            .ok()
+            .and_then(|p| p.parent().map(|dir| dir.to_path_buf()));
+        card(c)
+            .child(setting_row(
+                self.tr("数据与存储", "Data & Storage"),
+                if is_zh {
+                    "以下为应用实际使用的数据目录。会话记录以明文 JSON 保存在本地磁盘（未做静态加密），请勿在共享电脑或同步网盘存放敏感会话内容。"
+                } else {
+                    "Actual data locations used by the app. Session records are stored locally as plaintext JSON (not encrypted at rest); avoid storing sensitive sessions on shared PCs or synced folders."
+                },
+                div()
+                    .px(px(8.))
+                    .py(px(3.))
+                    .rounded(px(6.))
+                    .bg(rgba(c.card_user_bg))
+                    .text_size(self.ui_text(11.5))
+                    .text_color(rgba(c.foreground_subtle))
+                    .child(self.tr("本地明文存储", "Local plaintext"))
+                    .into_any_element(),
+                false,
+                c,
+            ))
+            .child(div().h(px(1.)).bg(rgba(c.settings_border)))
+            .child(self.data_storage_row(
+                "open-managed-data-dir",
+                self.tr("会话/日志/账本目录", "Sessions / logs / ledger"),
+                self.tr(
+                    "会话 JSON、codex-native.log、记忆与用量账本。",
+                    "Session JSON, codex-native.log, memories, and usage ledger.",
+                )
+                .to_string(),
+                data_dir,
+                c,
+                cx,
+            ))
+            .child(div().h(px(1.)).bg(rgba(c.settings_border)))
+            .child(self.data_storage_row(
+                "open-kernel-dir",
+                self.tr("内置内核与模型目录", "Kernel & models"),
+                self.tr(
+                    "codex-harness 内核组件与 Whisper 模型文件。",
+                    "codex-harness binaries and Whisper models.",
+                )
+                .to_string(),
+                kernel_dir,
+                c,
+                cx,
+            ))
+            .child(div().h(px(1.)).bg(rgba(c.settings_border)))
+            .child(self.data_storage_row(
+                "open-memory-store",
+                self.tr("本地记忆存储", "Local memories"),
+                self.tr("跨会话记忆 JSON 与导出源。", "Cross-session memory JSON store.")
+                    .to_string(),
+                Some(memory_path),
+                c,
+                cx,
+            ))
+            .child(div().h(px(1.)).bg(rgba(c.settings_border)))
+            .child(self.data_storage_row(
+                "open-whisper-models-dir",
+                self.tr("Whisper 模型目录", "Whisper models"),
+                self.tr("下载的 GGML 语音识别模型。", "Downloaded GGML speech models.")
+                    .to_string(),
+                Some(whisper_dir),
+                c,
+                cx,
+            ))
+            .child(div().h(px(1.)).bg(rgba(c.settings_border)))
+            .child(self.data_storage_row(
+                "open-workspace-dir",
+                self.tr("当前工作区", "Current workspace"),
+                self.tr(
+                    "项目文件与 .codex/MEMORY.md 导出位置。",
+                    "Project files and .codex/MEMORY.md export target.",
+                )
+                .to_string(),
+                Some(workspace),
+                c,
+                cx,
+            ))
+            .child(div().h(px(1.)).bg(rgba(c.settings_border)))
+            .child(self.data_storage_row(
+                "open-install-dir",
+                self.tr("安装目录", "Install directory"),
+                self.tr(
+                    "主程序与随包组件所在位置。",
+                    "Main binary and bundled companions.",
+                )
+                .to_string(),
+                install_dir,
+                c,
+                cx,
+            ))
             .into_any_element()
     }
 

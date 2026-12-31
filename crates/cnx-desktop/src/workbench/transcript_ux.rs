@@ -1057,13 +1057,13 @@ pub(crate) fn parse_structured_tool_error(
         match (path_kind, is_zh) {
             ("escape", true) => (
                 "文件路径超出当前工作区范围（已安全拦截）".into(),
-                "目标文件位于当前打开的工作区目录之外；助手将改用工作区内相对路径或受控命令访问。"
+                "目标文件位于当前打开的工作区目录之外；请切换到对应项目后继续操作，助手不会重复尝试读取或绕过安全限制。"
                     .into(),
                 None,
             ),
             ("escape", false) => (
                 "File path is outside the active workspace root".into(),
-                "Direct file access outside the workspace was blocked; the agent will adjust to a workspace-relative path."
+                "The target file belongs to another project. Switch to that project to continue; the agent will stop retrying the blocked path."
                     .into(),
                 None,
             ),
@@ -1354,6 +1354,46 @@ impl PiDesktopApp {
         let is_zh = self.language == Language::Chinese;
         let ws = self.active_workspace_dir();
         let parsed = parse_structured_tool_error(tool_name, raw_output, &ws, is_zh);
+        let prefill_draft = self.input_state.read(cx).value().to_string();
+        let is_workspace_escape = parsed.headline.contains("超出当前工作区范围")
+            || parsed
+                .headline
+                .to_ascii_lowercase()
+                .contains("outside the active workspace");
+        let escape_target_root = if is_workspace_escape {
+            parsed.referenced_path.as_ref().and_then(|fp| {
+                let raw_target = fp.copy_path.trim();
+                if raw_target.is_empty() {
+                    return None;
+                }
+                let target = PathBuf::from(raw_target);
+                let target_canon = std::fs::canonicalize(&target).ok();
+                let ws_canon = std::fs::canonicalize(&ws).ok();
+                let roots = self
+                    .project_nav
+                    .project_menu
+                    .read(cx)
+                    .delegate()
+                    .roots()
+                    .to_vec();
+                roots
+                    .into_iter()
+                    .filter(|root| {
+                        let root_canon = std::fs::canonicalize(root).ok();
+                        root_canon != ws_canon && *root != ws
+                    })
+                    .find(|root| {
+                        let root_canon = std::fs::canonicalize(root).ok();
+                        target_canon.as_ref().is_some_and(|target| {
+                            root_canon
+                                .as_ref()
+                                .is_some_and(|root| target.starts_with(root))
+                        }) || target.starts_with(root)
+                    })
+            })
+        } else {
+            None
+        };
         let raw_toggle_key = format!("tool-raw-err:{}:{tool_call_id}", self.session.id);
         let raw_open = self.transcript_ui.expanded_tools.contains(&raw_toggle_key);
         let has_raw_details = !parsed.stdout_text.is_empty() || !parsed.stderr_text.is_empty();
@@ -1599,6 +1639,61 @@ impl PiDesktopApp {
                                 .text_color(rgb(c.text_primary))
                                 .child(hint)
                         })),
+                )
+            })
+            .when_some(escape_target_root, |panel, root| {
+                let root_name = root
+                    .file_name()
+                    .map(|n| n.to_string_lossy().to_string())
+                    .unwrap_or_else(|| root.display().to_string());
+                let root_switch = root.clone();
+                let root_other = root.clone();
+                let draft_switch = prefill_draft.clone();
+                let draft_other = prefill_draft.clone();
+                panel.child(
+                    div()
+                        .w_full()
+                        .h_flex()
+                        .flex_wrap()
+                        .items_center()
+                        .gap(px(6.))
+                        .child(
+                            Button::new("tool-err-switch-project")
+                                .secondary()
+                                .xsmall()
+                                .child(if is_zh {
+                                    format!("切换至 {root_name}")
+                                } else {
+                                    format!("Switch to {root_name}")
+                                })
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    cx.emit(projects::ProjectEvent::OpenProjectThread {
+                                        root: root_switch.clone(),
+                                        session_id: None,
+                                        start_new: true,
+                                        start_worktree: false,
+                                        prefill: (!draft_switch.trim().is_empty())
+                                            .then(|| draft_switch.clone()),
+                                    });
+                                })),
+                        )
+                        .child(
+                            Button::new("tool-err-choose-other-project")
+                                .ghost()
+                                .xsmall()
+                                .child(self.tr("选择其他项目", "Choose another project"))
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    let _ = &root_other;
+                                    if !draft_other.trim().is_empty() {
+                                        this.prefill_composer_draft(
+                                            draft_other.clone(),
+                                            window,
+                                            cx,
+                                        );
+                                    }
+                                    this.select_project(None, window, cx);
+                                })),
+                        ),
                 )
             })
             .when(raw_open && has_raw_details, |panel| {

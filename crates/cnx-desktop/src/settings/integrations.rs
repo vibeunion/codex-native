@@ -2686,6 +2686,28 @@ impl PiDesktopApp {
                                     ),
                             ),
                     )
+                    .child({
+                        let voice_cfg = self.effective_voice_config();
+                        let active_model = crate::voice_input::resolve_active_model_path(&voice_cfg);
+                        let label = match active_model {
+                            Some(path) => {
+                                let tier = crate::voice_input::describe_whisper_model(&path);
+                                if self.language == Language::Chinese {
+                                    format!("当前模型档位：{tier}（{}）", path.display())
+                                } else {
+                                    format!("Current model tier: {tier} ({})", path.display())
+                                }
+                            }
+                            None if self.language == Language::Chinese => {
+                                "当前模型档位：未检测到已安装的 GGML 模型".to_string()
+                            }
+                            None => "Current model tier: no installed GGML model detected".to_string(),
+                        };
+                        div()
+                            .text_size(px(11.))
+                            .text_color(rgba(c.foreground_subtle))
+                            .child(label)
+                    })
                     .when(!self.aux_ui.voice_notice.is_empty(), |col| {
                         col.child(
                             div()
