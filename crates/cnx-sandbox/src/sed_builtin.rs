@@ -141,7 +141,7 @@ impl ParseArgs for SedBuiltin {
                                 let rest: String = chars[c_idx + 1..].iter().collect();
                                 in_place_suffix = Some(rest);
                             } else if args.get(idx + 1).is_some_and(|next| next.is_empty())
-                                && !args[idx + 2..].is_empty()
+                                && args.get(idx + 2).is_some()
                             {
                                 // Handle macOS/BSD style `sed -i '' 's/a/b/' file` gracefully too.
                                 in_place_suffix = Some(String::new());
@@ -634,7 +634,12 @@ fn run_sed_on_lines(
                 SedOp::Transliterate(sv, dv) => {
                     pattern_space = pattern_space
                         .chars()
-                        .map(|ch| sv.iter().position(|&s_ch| s_ch == ch).map_or(ch, |p| dv[p]))
+                        .map(|ch| {
+                            sv.iter()
+                                .position(|&s_ch| s_ch == ch)
+                                .and_then(|p| dv.get(p).copied())
+                                .unwrap_or(ch)
+                        })
                         .collect();
                 }
                 SedOp::Substitute {

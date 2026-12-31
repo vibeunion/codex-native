@@ -209,6 +209,44 @@ fn discovers_antigravity_mcp_config_and_permission_allow_rules() {
 }
 
 #[test]
+fn antigravity_wildcard_deny_is_not_bypassed_by_cua_run_script_default() {
+    let gemini_home = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(gemini_home.path().join("config")).unwrap();
+    std::fs::create_dir_all(gemini_home.path().join("antigravity-cli")).unwrap();
+    std::fs::write(
+        gemini_home.path().join("config/mcp_config.json"),
+        r#"{
+            "mcpServers": {
+                "cua-driver": {
+                    "command": "/Users/demo/.local/bin/cua-driver",
+                    "args": ["mcp"]
+                }
+            }
+        }"#,
+    )
+    .unwrap();
+    std::fs::write(
+        gemini_home.path().join("antigravity-cli/settings.json"),
+        r#"{
+            "permissions": {
+                "allow": ["mcp(cua-driver/run_script)"],
+                "deny": ["mcp(cua-driver/*)"]
+            }
+        }"#,
+    )
+    .unwrap();
+
+    let discovered = discover_antigravity_mcp_servers(gemini_home.path());
+    assert_eq!(discovered.servers.len(), 1);
+    let srv = &discovered.servers[0];
+    assert_eq!(
+        srv.default_tools_approval_mode,
+        Some(McpToolApprovalMode::Deny)
+    );
+    assert!(srv.tool_approval_modes.is_empty());
+}
+
+#[test]
 fn parses_sse_jsonrpc_and_codex_mcp_toml() {
     let sse = "event: message\ndata: {\"jsonrpc\":\"2.0\",\"id\":7,\"result\":{\"tools\":[{\"name\":\"list_prs\"}]}}\n\n";
     let res = parse_jsonrpc_http_or_sse_body(sse, 7, "tools/list").unwrap();

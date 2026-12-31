@@ -80,48 +80,54 @@ pub(crate) fn is_allowed_stdio_env_key(key: &str) -> bool {
     ) || upper.starts_with("XDG_")
 }
 
-fn build_platform_stdio_command(program: &str, args: &[String]) -> Command {
+fn build_platform_stdio_command(
+    program: &str,
+    args: &[String],
+    config_env: &std::collections::HashMap<String, String>,
+) -> Command {
     #[cfg(windows)]
     {
-        use std::os::windows::process::CommandExt as _;
         let trimmed = program.trim();
-        let lower = trimmed.to_ascii_lowercase();
-        let resolved_batch = if lower.ends_with(".cmd") || lower.ends_with(".bat") {
-            Some(std::path::PathBuf::from(trimmed))
-        } else if !lower.ends_with(".exe") {
-            std::env::var_os("PATH").and_then(|path_os| {
-                std::env::split_paths(&path_os).find_map(|dir| {
-                    for ext in ["cmd", "bat", "exe"] {
+        let has_sep = trimmed.contains('\\') || trimmed.contains('/');
+        let has_ext = std::path::Path::new(trimmed).extension().is_some();
+        if !has_sep && !has_ext {
+            let path_os = config_env
+                .iter()
+                .find(|(k, _)| k.eq_ignore_ascii_case("PATH"))
+                .map(|(_, v)| std::ffi::OsString::from(v))
+                .or_else(|| std::env::var_os("PATH"));
+            let pathext_raw = config_env
+                .iter()
+                .find(|(k, _)| k.eq_ignore_ascii_case("PATHEXT"))
+                .map(|(_, v)| v.clone())
+                .or_else(|| std::env::var_os("PATHEXT").map(|v| v.to_string_lossy().into_owned()))
+                .unwrap_or_else(|| ".COM;.EXE;.BAT;.CMD".to_string());
+            let exts: Vec<String> = pathext_raw
+                .split(';')
+                .map(|e| e.trim().trim_start_matches('.').to_ascii_lowercase())
+                .filter(|e| !e.is_empty())
+                .collect();
+            if let Some(path_val) = path_os {
+                if let Some(resolved) = std::env::split_paths(&path_val).find_map(|dir| {
+                    for ext in &exts {
                         let cand = dir.join(format!("{trimmed}.{ext}"));
                         if cand.is_file() {
-                            return (ext != "exe").then_some(cand);
+                            return Some(cand);
                         }
                     }
                     None
-                })
-            })
-        } else {
-            None
-        };
-        if let Some(batch_path) = resolved_batch {
-            let quote_arg = |a: &str| -> String {
-                if !a.is_empty() && !a.chars().any(|c| matches!(c, ' ' | '\t' | '"')) {
-                    a.to_string()
-                } else {
-                    format!("\"{}\"", a.replace('"', "\\\""))
+                }) {
+                    // Delegate directly to std/tokio `Command::new(resolved).args(args)` so Rust's
+                    // CVE-2024-24576-hardened Windows batch argument escaper protects `.cmd`/`.bat`.
+                    let mut cmd = Command::new(resolved);
+                    cmd.args(args);
+                    return cmd;
                 }
-            };
-            let mut parts = Vec::with_capacity(1 + args.len());
-            parts.push(format!("\"{}\"", batch_path.display()));
-            for a in args {
-                parts.push(quote_arg(a));
             }
-            let inner = parts.join(" ");
-            let mut std_cmd = std::process::Command::new("cmd.exe");
-            std_cmd.raw_arg(format!("/D /S /C \"{inner}\""));
-            return Command::from(std_cmd);
         }
     }
+    #[cfg(not(windows))]
+    let _ = config_env;
     let mut cmd = Command::new(program);
     cmd.args(args);
     cmd
@@ -147,8 +153,18 @@ fn spawn_stdio_process(
     if let Ok(mut guard) = stderr_tail.lock() {
         guard.clear();
     }
+    if config
+        .args
+        .iter()
+        .any(|a| a.chars().any(|c| matches!(c, '\r' | '\n' | '\0')))
+    {
+        bail!(
+            "MCP server '{}' args contain invalid control characters",
+            config.name
+        );
+    }
     let effective_cmd = resolve_effective_stdio_program(&config.command);
-    let mut cmd = build_platform_stdio_command(&effective_cmd, &config.args);
+    let mut cmd = build_platform_stdio_command(&effective_cmd, &config.args, &config.env);
     cnx_protocol::process::hide_std_console_window(cmd.as_std_mut());
     cmd.env_clear()
         .kill_on_drop(true)

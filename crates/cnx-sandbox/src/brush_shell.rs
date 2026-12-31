@@ -510,8 +510,7 @@ impl ProcessLauncher for CnxProcessLauncher {
             } else {
                 resolved_raw
             };
-            let force_cmd_wrapper = is_windows_batch_script(&resolved)
-                || (!resolved.is_file() && is_windows_launchable_file(&resolved));
+            let force_cmd_wrapper = is_windows_batch_script(&resolved);
 
             let mut std_cmd = if force_cmd_wrapper {
                 let mut cmd = std::process::Command::new("cmd.exe");
@@ -1496,7 +1495,6 @@ impl<SE: ShellExtensions> Builtin<SE> for WindowsAppAliasBuiltin {
         self,
         context: ExecutionContext<'_, SE>,
     ) -> Result<ExecutionResult, Self::Error> {
-        use std::os::windows::process::CommandExt as _;
         let cwd = context.shell.working_dir().to_path_buf();
         let path_os = context
             .shell
@@ -1519,20 +1517,8 @@ impl<SE: ShellExtensions> Builtin<SE> for WindowsAppAliasBuiltin {
             return Ok(ExecutionResult::new(127));
         };
         let target = resolve_windows_appexeclink_target(&shim_path).unwrap_or(shim_path);
-        let mut cmd = if target.is_file() {
-            let mut c = std::process::Command::new(&target);
-            c.args(&self.args);
-            c
-        } else {
-            let mut c = std::process::Command::new("cmd.exe");
-            let mut parts = Vec::with_capacity(1 + self.args.len());
-            parts.push(format!("\"{}\"", target.display()));
-            for a in &self.args {
-                parts.push(quote_win32_arg(a));
-            }
-            c.raw_arg(windows_cmd_invocation_tail(&parts.join(" ")));
-            c
-        };
+        let mut cmd = std::process::Command::new(&target);
+        cmd.args(&self.args);
         cnx_protocol::process::hide_std_console_window(&mut cmd);
         cmd.current_dir(&cwd);
         for (key, _) in context.shell.env().iter_exported() {
@@ -1637,7 +1623,8 @@ pub fn copy_path_stream_stripping_efs(
     recursive: bool,
     no_clobber: bool,
 ) -> std::io::Result<()> {
-    if src.is_dir() {
+    let meta = std::fs::symlink_metadata(src)?;
+    if meta.is_dir() {
         if !recursive {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::InvalidInput,
@@ -1672,24 +1659,35 @@ pub fn copy_path_stream_stripping_efs(
 
 #[cfg(target_os = "windows")]
 fn path_or_children_efs_encrypted(path: &Path) -> bool {
+    path_or_children_efs_encrypted_depth(path, 0)
+}
+
+#[cfg(target_os = "windows")]
+fn path_or_children_efs_encrypted_depth(path: &Path, depth: u8) -> bool {
     use std::os::windows::fs::MetadataExt as _;
     const FILE_ATTRIBUTE_ENCRYPTED: u32 = 0x0000_4000;
-    if let Ok(meta) = std::fs::metadata(path) {
+    let lower = path.to_string_lossy().to_ascii_lowercase();
+    if lower.contains("\\windowsapps\\") || lower.contains("/windowsapps/") {
+        return true;
+    }
+    if depth > 8 {
+        return false;
+    }
+    if let Ok(meta) = std::fs::symlink_metadata(path) {
         if (meta.file_attributes() & FILE_ATTRIBUTE_ENCRYPTED) != 0 {
             return true;
         }
-        if meta.is_dir() {
+        if meta.file_type().is_dir() {
             if let Ok(rd) = std::fs::read_dir(path) {
                 for entry in rd.flatten().take(32) {
-                    if path_or_children_efs_encrypted(&entry.path()) {
+                    if path_or_children_efs_encrypted_depth(&entry.path(), depth + 1) {
                         return true;
                     }
                 }
             }
         }
     }
-    let lower = path.to_string_lossy().to_ascii_lowercase();
-    lower.contains("\\windowsapps\\") || lower.contains("/windowsapps/")
+    false
 }
 
 #[cfg(not(target_os = "windows"))]
@@ -1714,10 +1712,14 @@ impl<SE: ShellExtensions> Builtin<SE> for CpEfsBuiltin {
                 cwd.join(p)
             }
         };
-        let (dest_raw, sources_raw) = self
-            .positional
-            .split_last()
-            .expect("cp requires >= 2 operands");
+        let (dest_raw, sources_raw) = match self.positional.split_last() {
+            Some(parts) => parts,
+            None => {
+                let mut stderr = context.stderr();
+                let _ = writeln!(stderr, "cp: missing file operand");
+                return Ok(ExecutionResult::general_error());
+            }
+        };
         let dest = resolve(dest_raw);
         let dest_is_dir = dest.is_dir() || sources_raw.len() > 1;
         let mut stderr = context.stderr();

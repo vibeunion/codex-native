@@ -1354,11 +1354,9 @@ impl DesktopBackend for MacOsDesktopBackend {
                 }
                 let readback = ax_read_value_preview(el);
                 let status = match readback.as_deref() {
-                    Some(rb) if rb == owned_text || owned_text.starts_with(rb) => {
-                        ActuatorEffectStatus::Confirmed
-                    }
+                    Some(rb) if rb == owned_text => ActuatorEffectStatus::Confirmed,
                     Some(_) => ActuatorEffectStatus::Partial,
-                    None => ActuatorEffectStatus::Confirmed,
+                    None => ActuatorEffectStatus::Unverifiable,
                 };
                 Some(ActuatorReceipt {
                     status,
@@ -1435,11 +1433,17 @@ impl DesktopBackend for MacOsDesktopBackend {
                 })?;
 
                 let normalize_menu_label = |s: &str| -> String {
-                    s.trim()
+                    let normalized = s
+                        .trim()
                         .trim_end_matches("...")
                         .trim_end_matches('…')
                         .trim()
-                        .to_lowercase()
+                        .to_lowercase();
+                    if normalized.is_empty() {
+                        s.trim().to_lowercase()
+                    } else {
+                        normalized
+                    }
                 };
 
                 for (idx, seg) in menu_path.iter().enumerate() {
@@ -1471,7 +1475,10 @@ impl DesktopBackend for MacOsDesktopBackend {
                         if item_norm == target_norm || title.trim().eq_ignore_ascii_case(seg) {
                             exact_hit = Some(item);
                             break;
-                        } else if fuzzy_hit.is_none() && item_norm.contains(&target_norm) {
+                        } else if fuzzy_hit.is_none()
+                            && !target_norm.is_empty()
+                            && item_norm.starts_with(&target_norm)
+                        {
                             fuzzy_hit = Some(item);
                         }
                     }

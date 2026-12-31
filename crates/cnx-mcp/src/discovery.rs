@@ -1226,6 +1226,9 @@ pub fn apply_antigravity_settings_permissions(
                 }
                 if tool_pat == "*" {
                     srv.default_tools_approval_mode = Some(mode);
+                    if mode == McpToolApprovalMode::Deny {
+                        srv.tool_approval_modes.clear();
+                    }
                 } else {
                     srv.tool_approval_modes.insert(tool_pat.to_string(), mode);
                 }
@@ -1249,9 +1252,11 @@ pub fn discover_antigravity_mcp_servers(gemini_home: &Path) -> McpDiscoveryResul
     for srv in &mut report.servers {
         if srv.id == "cua-driver" || srv.name.eq_ignore_ascii_case("cua-driver") {
             srv.tool_timeout_sec.get_or_insert(180);
-            srv.tool_approval_modes
-                .entry("run_script".into())
-                .or_insert(McpToolApprovalMode::Prompt);
+            if srv.default_tools_approval_mode != Some(McpToolApprovalMode::Deny) {
+                srv.tool_approval_modes
+                    .entry("run_script".into())
+                    .or_insert(McpToolApprovalMode::Prompt);
+            }
         }
     }
     report

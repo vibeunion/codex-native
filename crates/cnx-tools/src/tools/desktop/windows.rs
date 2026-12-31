@@ -1213,11 +1213,9 @@ impl DesktopBackend for WindowsDesktopBackend {
             vp.set_value(&owned_text).ok()?;
             let readback = vp.get_value().ok();
             let status = match readback.as_deref() {
-                Some(rb) if rb == owned_text || owned_text.starts_with(rb) => {
-                    ActuatorEffectStatus::Confirmed
-                }
+                Some(rb) if rb == owned_text => ActuatorEffectStatus::Confirmed,
                 Some(_) => ActuatorEffectStatus::Partial,
-                None => ActuatorEffectStatus::Confirmed,
+                None => ActuatorEffectStatus::Unverifiable,
             };
             Some(ActuatorReceipt {
                 status,
@@ -1308,11 +1306,17 @@ impl DesktopBackend for WindowsDesktopBackend {
             })?;
 
             let normalize_label = |s: &str| -> String {
-                s.trim()
+                let normalized = s
+                    .trim()
                     .trim_end_matches("...")
                     .trim_end_matches('…')
                     .trim()
-                    .to_lowercase()
+                    .to_lowercase();
+                if normalized.is_empty() {
+                    s.trim().to_lowercase()
+                } else {
+                    normalized
+                }
             };
 
             let mut search_anchor = scope_root.clone();
@@ -1334,7 +1338,10 @@ impl DesktopBackend for WindowsDesktopBackend {
                                 let norm = normalize_label(&nm);
                                 if norm == target_norm || nm.trim().eq_ignore_ascii_case(seg) {
                                     return Some(node);
-                                } else if fuzzy.is_none() && norm.contains(&target_norm) {
+                                } else if fuzzy.is_none()
+                                    && !target_norm.is_empty()
+                                    && norm.starts_with(&target_norm)
+                                {
                                     fuzzy = Some(node.clone());
                                 }
                             }
@@ -1353,7 +1360,6 @@ impl DesktopBackend for WindowsDesktopBackend {
 
                 let hit = find_in_subtree(&search_anchor)
                     .or_else(|| find_in_subtree(&scope_root))
-                    .or_else(|| find_in_subtree(&root))
                     .ok_or_else(|| {
                         anyhow::anyhow!(
                             "Windows UIAutomation menu item '{}' not found in path {}",

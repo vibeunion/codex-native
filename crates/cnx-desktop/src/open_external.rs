@@ -52,21 +52,10 @@ pub(crate) fn launch_in_default_browser(target: &OsStr) -> Result<()> {
     };
     #[cfg(target_os = "windows")]
     let cmd = {
-        let raw_str = target.to_string_lossy();
-        let has_nested_scheme = raw_str
-            .get(8..)
-            .is_some_and(|rest| rest.contains("http://") || rest.contains("https://"));
-        if has_nested_scheme {
-            let mut c = std::process::Command::new("rundll32.exe");
-            cnx_protocol::process::hide_std_console_window(&mut c);
-            c.arg("url.dll,FileProtocolHandler").arg(target);
-            c
-        } else {
-            let mut c = std::process::Command::new("cmd.exe");
-            cnx_protocol::process::hide_std_console_window(&mut c);
-            c.args(["/d", "/s", "/c", "start", ""]).arg(target);
-            c
-        }
+        let mut c = std::process::Command::new("rundll32.exe");
+        cnx_protocol::process::hide_std_console_window(&mut c);
+        c.arg("url.dll,FileProtocolHandler").arg(target);
+        c
     };
     #[cfg(not(any(target_os = "macos", target_os = "windows")))]
     let cmd = {
