@@ -592,6 +592,16 @@ fn extract_http_method_flag(command: &str) -> Option<String> {
             if !cleaned.is_empty() {
                 return Some(cleaned);
             }
+        } else if let Some(pos) = lower_tok.find("method=") {
+            // Python requests/urllib (`method="POST"`) and similar inline keyword APIs.
+            let rest = &tok[pos + "method=".len()..];
+            let cleaned = rest
+                .trim_start_matches(['"', '\''])
+                .trim_end_matches(|c: char| !c.is_ascii_alphabetic())
+                .to_ascii_uppercase();
+            if !cleaned.is_empty() {
+                return Some(cleaned);
+            }
         }
     }
     None
