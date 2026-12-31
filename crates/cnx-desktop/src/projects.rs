@@ -1410,6 +1410,7 @@ impl DesktopShell {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn open_project_thread(
         &mut self,
         root: PathBuf,

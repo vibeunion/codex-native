@@ -89,7 +89,7 @@ fn dedupe_mcp_error_text(raw: &str) -> String {
     let mut out = String::new();
     for (idx, (_, text, count)) in unique.into_iter().enumerate() {
         if idx > 0 {
-            out.push_str("\n");
+            out.push('\n');
         }
         out.push_str(&text);
         if count > 1 {

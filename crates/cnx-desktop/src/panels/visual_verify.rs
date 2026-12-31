@@ -113,6 +113,7 @@ impl PiDesktopApp {
         cx.notify();
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn send_annotated_preview_image_to_chat(
         &mut self,
         rel_path: &str,
@@ -174,11 +175,7 @@ impl PiDesktopApp {
         }
     }
 
-    pub(crate) fn render_image_annotation_toolbar(
-        &self,
-        rel_path: &str,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
+    pub(crate) fn render_image_annotation_toolbar(&self, cx: &mut Context<Self>) -> AnyElement {
         // Suppress engineering visual-diff annotation toolbar in Office & Research mode.
         if self.preferences.workbench_mode == cnx_runtime::WorkbenchMode::OfficeResearch {
             return div().into_any_element();

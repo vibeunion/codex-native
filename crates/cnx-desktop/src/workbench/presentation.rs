@@ -327,13 +327,12 @@ pub(crate) fn split_user_inline_attachments(text: &str) -> (String, Vec<UserInli
                 .get(idx + 1)
                 .is_some_and(|l| l.trim_start().starts_with("```"));
             if has_fence {
-                let mut end_idx = None;
-                for j in (idx + 2)..lines.len() {
-                    if lines[j].trim() == "```" {
-                        end_idx = Some(j);
-                        break;
-                    }
-                }
+                let end_idx = lines
+                    .iter()
+                    .enumerate()
+                    .skip(idx + 2)
+                    .find(|(_, line)| line.trim() == "```")
+                    .map(|(j, _)| j);
                 if let Some(end) = end_idx {
                     let content = lines[(idx + 2)..end].join("\n");
                     let kind = if trimmed.starts_with("[Attached file: ") {

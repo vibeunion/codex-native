@@ -1666,7 +1666,7 @@ impl PiDesktopApp {
                                 } else {
                                     format!("Switch to {root_name}")
                                 })
-                                .on_click(cx.listener(move |this, _, _, cx| {
+                                .on_click(cx.listener(move |_this, _, _, cx| {
                                     cx.emit(projects::ProjectEvent::OpenProjectThread {
                                         root: root_switch.clone(),
                                         session_id: None,
