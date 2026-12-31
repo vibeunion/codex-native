@@ -1837,7 +1837,10 @@ mod tests {
         let shells = detect_available_shells();
         #[cfg(unix)]
         {
-            assert!(shells.iter().any(|s| s == "/bin/sh"));
+            let sh_key = normalize_shell_identity_key("/bin/sh");
+            assert!(shells
+                .iter()
+                .any(|s| normalize_shell_identity_key(s) == sh_key));
             assert_eq!(resolve_preferred_shell(Some("/bin/sh")), "/bin/sh");
             let fallback = resolve_preferred_shell(Some("/nonexistent/shell/binary"));
             assert!(Path::new(&fallback).exists() || fallback == "/bin/sh");
