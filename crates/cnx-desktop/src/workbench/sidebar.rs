@@ -139,6 +139,7 @@ impl PiDesktopApp {
                                                         "activity"
                                                     };
                                                 this.settings_ui.show_settings = false;
+                                                this.overlay_ui.side_pane_full_view = false;
                                                 cx.notify();
                                             }),
                                         ),
@@ -216,11 +217,10 @@ impl PiDesktopApp {
                                     ),
                             )
                             .accessibility_label(self.tr("新对话", "New thread"))
-                            .on_click(
-                                cx.listener(|this, _, window, cx| {
-                                    this.new_conversation(window, cx)
-                                }),
-                            ),
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.overlay_ui.side_pane_full_view = false;
+                                this.new_conversation(window, cx)
+                            })),
                     )
                     .child(
                         sidebar_action(
@@ -234,6 +234,7 @@ impl PiDesktopApp {
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.sidebar.selected_nav = "automations";
                             this.settings_ui.show_settings = false;
+                            this.overlay_ui.side_pane_full_view = false;
                             cx.notify();
                         })),
                     )
@@ -245,6 +246,7 @@ impl PiDesktopApp {
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.sidebar.selected_nav = "skills";
                                 this.settings_ui.show_settings = false;
+                                this.overlay_ui.side_pane_full_view = false;
                                 cx.notify();
                             })),
                     )
@@ -264,7 +266,10 @@ impl PiDesktopApp {
                                 .selected(active)
                                 .toggled(active)
                                 .on_click(cx.listener(
-                                    |this, _, w, cx| this.open_code_review_workbench_action(w, cx),
+                                    |this, _, w, cx| {
+                                        this.overlay_ui.side_pane_full_view = false;
+                                        this.open_code_review_workbench_action(w, cx)
+                                    },
                                 )),
                             )
                         },
@@ -303,6 +308,7 @@ impl PiDesktopApp {
                             .rounded(px(8.))
                             .px_2()
                             .on_click(cx.listener(|this, _, _, cx| {
+                                this.overlay_ui.side_pane_full_view = false;
                                 this.settings_ui.show_settings = true;
                                 this.settings_ui.settings_section = SettingsSection::Providers;
                                 cx.notify();
@@ -371,6 +377,7 @@ impl PiDesktopApp {
                                     .icon(Glyph::FileKey)
                                     .tooltip(self.tr("配置同步与分享", "Config Sync & Share"))
                                     .on_click(cx.listener(|this, _, _, cx| {
+                                        this.overlay_ui.side_pane_full_view = false;
                                         this.settings_ui.show_settings = true;
                                         this.settings_ui.settings_section =
                                             SettingsSection::AgentConfig;
@@ -385,6 +392,7 @@ impl PiDesktopApp {
                                     .selected(self.settings_ui.show_settings)
                                     .toggled(self.settings_ui.show_settings)
                                     .on_click(cx.listener(|this, _, _, cx| {
+                                        this.overlay_ui.side_pane_full_view = false;
                                         this.settings_ui.show_settings =
                                             !this.settings_ui.show_settings;
                                         cx.notify();

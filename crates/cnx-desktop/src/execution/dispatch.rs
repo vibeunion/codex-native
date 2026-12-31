@@ -955,6 +955,7 @@ impl PiDesktopApp {
                     return;
                 }
                 crate::workbench::SlashCommand::OpenSettings { section } => {
+                    self.overlay_ui.side_pane_full_view = false;
                     self.settings_ui.show_settings = true;
                     if let Some(key) = section {
                         self.settings_ui.settings_section =

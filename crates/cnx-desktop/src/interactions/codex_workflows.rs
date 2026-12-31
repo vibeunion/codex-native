@@ -422,6 +422,7 @@ impl PiDesktopApp {
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.overlay_ui.side_pane_full_view = false;
         self.settings_ui.show_settings = false;
         self.sidebar.selected_nav = "code_review";
         let detected = github::detect_code_review_host_opt(&self.workspace_dir);

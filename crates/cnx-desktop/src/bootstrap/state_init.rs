@@ -1185,8 +1185,6 @@ pub(super) fn init_overlay_ui_state(
         ext_logs_cleared_at_ms: 0,
         file_tree_create_open: false,
         side_pane_full_view: false,
-        side_pane_float_minimized: false,
-        side_pane_float_answer_dismissed_id: None,
         expanded_plugin_config_id: None,
         annotation_comment_input,
         pending_inline_clarifications: HashMap::new(),

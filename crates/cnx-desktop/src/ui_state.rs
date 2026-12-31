@@ -647,8 +647,6 @@ pub(crate) struct OverlayUiState {
     pub(crate) ext_logs_cleared_at_ms: i64,
     pub(crate) file_tree_create_open: bool,
     pub(crate) side_pane_full_view: bool,
-    pub(crate) side_pane_float_minimized: bool,
-    pub(crate) side_pane_float_answer_dismissed_id: Option<String>,
     pub(crate) expanded_plugin_config_id: Option<String>,
     pub(crate) annotation_comment_input: Entity<InputState>,
     pub(crate) pending_inline_clarifications: HashMap<String, Vec<cnx_runtime::UserQuestionItem>>,

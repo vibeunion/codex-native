@@ -891,6 +891,43 @@ fn has_transcribable_pcm_samples(samples: &[f32], sample_rate: u32) -> bool {
     active_frames >= 4
 }
 
+fn path_is_ascii(path: &Path) -> bool {
+    path.to_string_lossy().is_ascii()
+}
+
+/// Picks a base directory whose path is ASCII so `whisper-cli` (which fails-fast on
+/// non-ASCII `--model`/`--file` arguments) receives only ASCII paths. Falls back to the
+/// system temp dir when no ASCII location is available.
+fn ascii_whisper_work_base_dir() -> PathBuf {
+    let temp = std::env::temp_dir();
+    if path_is_ascii(&temp) {
+        return temp;
+    }
+    for key in ["ProgramData", "PUBLIC"] {
+        if let Some(base) = std::env::var_os(key) {
+            let candidate = PathBuf::from(base).join("codex-native");
+            if path_is_ascii(&candidate) {
+                return candidate;
+            }
+        }
+    }
+    temp
+}
+
+/// Returns an ASCII-path view of `model`, hard-linking (or copying when cross-volume)
+/// into the ASCII work directory when the installed path contains non-ASCII characters
+/// (e.g. a Chinese install directory).
+fn prepare_ascii_model_path(model: &Path, work_root: &Path) -> anyhow::Result<PathBuf> {
+    if path_is_ascii(model) {
+        return Ok(model.to_path_buf());
+    }
+    let dest = work_root.join("model.bin");
+    if fs::hard_link(model, &dest).is_err() {
+        fs::copy(model, &dest)?;
+    }
+    Ok(dest)
+}
+
 fn transcribe_with_whisper(config: &VoiceInputConfig, samples: &[f32]) -> anyhow::Result<String> {
     if !has_transcribable_pcm_samples(samples, config.sample_rate) {
         return Ok(String::new());
@@ -900,8 +937,9 @@ fn transcribe_with_whisper(config: &VoiceInputConfig, samples: &[f32]) -> anyhow
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .as_nanos();
-    let root = std::env::temp_dir().join(format!("codex-native-whisper-{stamp}"));
+    let root = ascii_whisper_work_base_dir().join(format!("codex-native-whisper-{stamp}"));
     fs::create_dir_all(&root)?;
+    let model_for_whisper = prepare_ascii_model_path(model, &root)?;
     let input = root.join("input.wav");
     let output_prefix = root.join("transcript");
     // Ensure WAV input is at least 1.25s so whisper.cpp mel windowing never hits short-buffer overruns (0xC0000409).
@@ -923,7 +961,7 @@ fn transcribe_with_whisper(config: &VoiceInputConfig, samples: &[f32]) -> anyhow
         let mut cmd = Command::new(&whisper_bin);
         cnx_protocol::process::hide_std_console_window(&mut cmd);
         cmd.arg("--model")
-            .arg(model)
+            .arg(&model_for_whisper)
             .arg("--file")
             .arg(&input)
             .arg("--language")

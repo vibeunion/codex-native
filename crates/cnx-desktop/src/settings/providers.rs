@@ -1129,11 +1129,14 @@ impl PiDesktopApp {
             .bg(rgba(c.card_user_bg))
             .child(
                 h_flex()
+                    .flex_wrap()
                     .items_center()
                     .justify_between()
                     .gap(px(8.))
                     .child(
                         div()
+                            .flex_1()
+                            .min_w(px(180.))
                             .v_flex()
                             .gap(px(2.))
                             .child(

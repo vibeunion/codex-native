@@ -183,7 +183,8 @@ struct BuiltinAutomationRecipe {
     title_zh: &'static str,
     title_en: &'static str,
     cron_desc: &'static str,
-    prompt: &'static str,
+    prompt_zh: &'static str,
+    prompt_en: &'static str,
 }
 
 const BUILTIN_AUTOMATION_RECIPES: &[BuiltinAutomationRecipe] = &[
@@ -192,28 +193,32 @@ const BUILTIN_AUTOMATION_RECIPES: &[BuiltinAutomationRecipe] = &[
         title_zh: "夜间 Diff 安全与密钥巡检",
         title_en: "Nightly Security & Secret Sweep",
         cron_desc: "0 2 * * *",
-        prompt: "Audit recent commits and workspace configs for hardcoded credentials, TLS bypasses, unsafe shell interpolation, or overly broad CI workflow permissions, and summarize actionable fixes.",
+        prompt_zh: "审计最近的提交与工作区配置，排查硬编码凭据、绕过 TLS 校验、不安全的 shell 拼接以及过宽的 CI 工作流权限，并汇总可行的修复建议。",
+        prompt_en: "Audit recent commits and workspace configs for hardcoded credentials, TLS bypasses, unsafe shell interpolation, or overly broad CI workflow permissions, and summarize actionable fixes.",
     },
     BuiltinAutomationRecipe {
         id: "ci-triage",
         title_zh: "晨间失败 CI 与待审 PR 汇总",
         title_en: "Morning PR & Failing-CI Digest",
         cron_desc: "30 8 * * 1-5",
-        prompt: "Inspect open pull requests and recent CI runs in this repository, highlight failing checks with root-cause hypotheses, and list blocked review threads.",
+        prompt_zh: "检查本仓库中未关闭的 Pull Request 与最近的 CI 运行，指出失败的检查项并给出根因推测，列出被阻塞的评审讨论。",
+        prompt_en: "Inspect open pull requests and recent CI runs in this repository, highlight failing checks with root-cause hypotheses, and list blocked review threads.",
     },
     BuiltinAutomationRecipe {
         id: "hygiene-sweep",
         title_zh: "孤立死代码与编译告警清理",
         title_en: "Dead-Code & Compiler Warning Sweep",
         cron_desc: "0 18 * * 5",
-        prompt: "Run non-destructive static checks across the workspace to identify unused helpers, stale feature flags, or compiler lints, and prepare a minimal cleanup patch in an isolated worktree.",
+        prompt_zh: "在整个工作区运行非破坏性的静态检查，找出未使用的辅助函数、过期的特性开关与编译告警，并在独立工作树中准备最小化的清理补丁。",
+        prompt_en: "Run non-destructive static checks across the workspace to identify unused helpers, stale feature flags, or compiler lints, and prepare a minimal cleanup patch in an isolated worktree.",
     },
     BuiltinAutomationRecipe {
         id: "test-gap",
         title_zh: "核心变更单测缺口补齐",
         title_en: "Untested Diff Coverage Guard",
         cron_desc: "0 20 * * 1-5",
-        prompt: "Compare recent production code changes against unit test updates, pinpoint uncovered edge cases, and add deterministic unit tests in an isolated worktree.",
+        prompt_zh: "对比最近的生产代码改动与单元测试更新，找出未覆盖的边界情况，并在独立工作树中补充确定性的单元测试。",
+        prompt_en: "Compare recent production code changes against unit test updates, pinpoint uncovered edge cases, and add deterministic unit tests in an isolated worktree.",
     },
 ];
 
@@ -972,7 +977,7 @@ impl PiDesktopApp {
                             .children(BUILTIN_AUTOMATION_RECIPES.iter().map(|rec| {
                                 let title = if is_zh { rec.title_zh } else { rec.title_en };
                                 let cron_expr = rec.cron_desc;
-                                let prompt_txt = rec.prompt;
+                                let prompt_txt = if is_zh { rec.prompt_zh } else { rec.prompt_en };
                                 Button::new(SharedString::from(format!("auto-recipe-{}", rec.id)))
                                     .secondary()
                                     .xsmall()

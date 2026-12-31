@@ -349,6 +349,32 @@ pub fn site_download_policy_for_url(raw_url: &str) -> BrowserSiteDownloadPolicy 
         .unwrap_or(BrowserSiteDownloadPolicy::Ask)
 }
 
+/// Detects raw CDP/socket failures caused by a controlled browser process exiting
+/// (Windows 10053 aborted connection / 10061 refused, or dead `/json/list`).
+fn is_dead_cdp_error(err: &anyhow::Error) -> bool {
+    let msg = format!("{err:#}").to_ascii_lowercase();
+    msg.contains("os error 10053")
+        || msg.contains("os error 10061")
+        || msg.contains("connection refused")
+        || msg.contains("actively refused")
+}
+
+/// Formats a `wait_for` condition without exposing raw Rust `Option` Debug syntax.
+fn describe_page_condition(selector: Option<&str>, text: Option<&str>) -> String {
+    let mut parts = Vec::new();
+    if let Some(s) = selector.filter(|s| !s.trim().is_empty()) {
+        parts.push(format!("selector `{s}`"));
+    }
+    if let Some(t) = text.filter(|t| !t.trim().is_empty()) {
+        parts.push(format!("text `{t}`"));
+    }
+    if parts.is_empty() {
+        "page condition".to_string()
+    } else {
+        parts.join(", ")
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct BrowserBinary {
     pub name: String,
@@ -518,10 +544,13 @@ pub trait BrowserBackend: Send + Sync {
 
     async fn hover(&self, options: BrowserHoverOptions) -> Result<(String, Option<(f64, f64)>)> {
         let pt = options.x.zip(options.y);
-        Ok((
-            format!("Hovered {:?}", options.ref_id.or(options.selector)),
-            pt,
-        ))
+        let target = options
+            .ref_id
+            .or(options.selector)
+            .filter(|s| !s.trim().is_empty())
+            .map(|s| format!("`{s}`"))
+            .unwrap_or_else(|| "page".to_string());
+        Ok((format!("Hovered {target}"), pt))
     }
 
     async fn scroll(&self, options: BrowserScrollOptions) -> Result<(String, Option<(f64, f64)>)> {
@@ -547,7 +576,8 @@ pub trait BrowserBackend: Send + Sync {
         _timeout_ms: u64,
     ) -> Result<String> {
         Ok(format!(
-            "Matched wait_for (selector={selector:?}, text={text:?})"
+            "Matched wait_for ({})",
+            describe_page_condition(selector, text)
         ))
     }
 
@@ -1270,6 +1300,74 @@ impl Tool for BrowserTool {
     }
 
     async fn execute_rich(&self, arguments: Value) -> Result<ToolExecutionOutput> {
+        let action = arguments
+            .get("action")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_string();
+        let mut first_err = match self.execute_rich_inner(arguments.clone()).await {
+            Ok(out) => return Ok(out),
+            Err(err) => err,
+        };
+        if !matches!(action.as_str(), "open" | "close") && is_dead_cdp_error(&first_err) {
+            let requested_cdp_url = arguments
+                .get("cdp_url")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+                .or_else(|| self.default_cdp_url.clone());
+            let mut reattached = self
+                .backend
+                .open(BrowserOpenOptions {
+                    cdp_url: requested_cdp_url.clone(),
+                    attach_existing: true,
+                    ..Default::default()
+                })
+                .await
+                .is_ok();
+            if !reattached && requested_cdp_url.is_some() {
+                // Configured endpoint is gone; fall back to discovering a local browser.
+                reattached = self
+                    .backend
+                    .open(BrowserOpenOptions {
+                        attach_existing: true,
+                        ..Default::default()
+                    })
+                    .await
+                    .is_ok();
+            }
+            if !reattached {
+                reattached = self
+                    .backend
+                    .open(BrowserOpenOptions::default())
+                    .await
+                    .is_ok();
+            }
+            if reattached {
+                match self.execute_rich_inner(arguments).await {
+                    Ok(mut out) => {
+                        out.text = format!(
+                            "Controlled browser connection dropped; reconnected automatically and retried the action.\n{}",
+                            out.text
+                        );
+                        return Ok(out);
+                    }
+                    Err(err) => first_err = err,
+                }
+            }
+        }
+        if is_dead_cdp_error(&first_err) {
+            return Err(anyhow::anyhow!(
+                "Controlled browser is unavailable: the browser process or CDP endpoint closed unexpectedly, and automatic reconnect/restart could not complete the action ({first_err}). Retry the action, or call `browser` with action `open` to start a fresh session."
+            ));
+        }
+        Err(first_err)
+    }
+}
+
+impl BrowserTool {
+    async fn execute_rich_inner(&self, arguments: Value) -> Result<ToolExecutionOutput> {
         let action = arguments
             .get("action")
             .and_then(Value::as_str)

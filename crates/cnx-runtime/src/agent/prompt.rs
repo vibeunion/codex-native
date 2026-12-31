@@ -90,11 +90,16 @@ impl PiAgent {
         let nsh_guide = format!("\n\n{}", crate::tools::nsh_ui::NSH_UI_GUIDE_PROMPT);
         #[cfg(not(feature = "nsh-ui"))]
         let nsh_guide = String::new();
-        let git_env_notice = if cnx_protocol::git_env::probe_host_git_status().is_installed() {
+        let mut git_env_notice = if cnx_protocol::git_env::probe_host_git_status().is_installed() {
             String::new()
         } else {
             cnx_protocol::git_env::git_missing_agent_system_prompt_notice()
         };
+        if cfg!(windows) {
+            git_env_notice.push_str(
+                "\n\nWindows built-in shell note: `/tmp` is not mapped to a temporary directory; write temporary files to `$TEMP`/`%TEMP%` or workspace-relative paths instead of `/tmp`.",
+            );
+        }
         format!(
             "You are {} ({}), a high-performance, autonomous native AI coding and office assistant.\n\
             Current workspace directory: {}\n\n\

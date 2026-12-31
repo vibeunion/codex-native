@@ -530,6 +530,7 @@ impl PiDesktopApp {
     }
 
     pub fn new_conversation(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.overlay_ui.side_pane_full_view = false;
         self.save_active_session_draft(cx);
         self.sync_current_thread_note_from_input(cx);
         let pruned = self.prune_inactive_blank_skeletons();
@@ -642,6 +643,7 @@ impl PiDesktopApp {
         if !self.session_history.contains_key(id) {
             return false;
         }
+        self.overlay_ui.side_pane_full_view = false;
         self.save_active_session_draft(cx);
         self.sync_current_thread_note_from_input(cx);
         self.project_nav.project_navigation_generation = self

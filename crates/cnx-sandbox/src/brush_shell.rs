@@ -111,9 +111,21 @@ pub fn parse_shell_or_direct_arguments(arguments: &Value) -> Result<ShellOrDirec
             }
             Some(_) => bail!("`args` must be an array of strings"),
         };
-        return Ok(ShellOrDirectCommand::Direct(DirectCommandSpec::new(
-            prog, args,
-        )?));
+        if !prog.trim().is_empty() {
+            return Ok(ShellOrDirectCommand::Direct(DirectCommandSpec::new(
+                prog, args,
+            )?));
+        }
+        // Some models emit `{"program":"","command":"<shell>"}`; when no argv was supplied
+        // and a usable shell command is present, fall through to the command path instead of
+        // failing the whole call.
+        let has_command = arguments
+            .get("command")
+            .and_then(Value::as_str)
+            .is_some_and(|c| !c.trim().is_empty());
+        if !args.is_empty() || !has_command {
+            bail!("`program` must not be empty");
+        }
     }
 
     if let Some(argv_val) = arguments.get("argv").filter(|v| !v.is_null()) {
@@ -278,27 +290,19 @@ pub fn parse_appexeclink_reparse_buffer(buf: &[u8]) -> Option<PathBuf> {
 
 #[cfg(target_os = "windows")]
 pub fn resolve_windows_appexeclink_target(path: &Path) -> Option<PathBuf> {
-    use std::os::windows::ffi::OsStrExt as _;
-    const FILE_SHARE_ALL: u32 = 0x0000_0001 | 0x0000_0002 | 0x0000_0004;
-    const OPEN_EXISTING: u32 = 3;
+    use std::os::windows::fs::OpenOptionsExt as _;
+    use std::os::windows::io::AsRawHandle as _;
     const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
     const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
     const FSCTL_GET_REPARSE_POINT: u32 = 0x0009_00A8;
-    const INVALID_HANDLE: isize = -1;
+    const FILE_SHARE_ALL: u32 = 0x0000_0001 | 0x0000_0002 | 0x0000_0004;
 
+    // Reuse the std `File` handle (and `CloseHandle` on drop) so this crate has a single
+    // `CloseHandle`/`CreateFileW` declaration; only `DeviceIoControl` is declared here.
     #[link(name = "kernel32")]
     extern "system" {
-        fn CreateFileW(
-            lp_file_name: *const u16,
-            dw_desired_access: u32,
-            dw_share_mode: u32,
-            lp_security_attributes: *const core::ffi::c_void,
-            dw_creation_disposition: u32,
-            dw_flags_and_attributes: u32,
-            h_template_file: isize,
-        ) -> isize;
         fn DeviceIoControl(
-            h_device: isize,
+            h_device: *mut core::ffi::c_void,
             dw_io_control_code: u32,
             lp_in_buffer: *const core::ffi::c_void,
             n_in_buffer_size: u32,
@@ -307,31 +311,19 @@ pub fn resolve_windows_appexeclink_target(path: &Path) -> Option<PathBuf> {
             lp_bytes_returned: *mut u32,
             lp_overlapped: *mut core::ffi::c_void,
         ) -> i32;
-        fn CloseHandle(h_object: isize) -> i32;
     }
 
-    let wide: Vec<u16> = path
-        .as_os_str()
-        .encode_wide()
-        .chain(std::iter::once(0))
-        .collect();
-    unsafe {
-        let handle = CreateFileW(
-            wide.as_ptr(),
-            0,
-            FILE_SHARE_ALL,
-            std::ptr::null(),
-            OPEN_EXISTING,
-            FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS,
-            0,
-        );
-        if handle == 0 || handle == INVALID_HANDLE {
-            return None;
-        }
-        let mut buf = vec![0u8; 16 * 1024];
-        let mut returned: u32 = 0;
-        let ok = DeviceIoControl(
-            handle,
+    let file = std::fs::OpenOptions::new()
+        .access_mode(0)
+        .share_mode(FILE_SHARE_ALL)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS)
+        .open(path)
+        .ok()?;
+    let mut buf = vec![0u8; 16 * 1024];
+    let mut returned: u32 = 0;
+    let ok = unsafe {
+        DeviceIoControl(
+            file.as_raw_handle(),
             FSCTL_GET_REPARSE_POINT,
             std::ptr::null(),
             0,
@@ -339,13 +331,12 @@ pub fn resolve_windows_appexeclink_target(path: &Path) -> Option<PathBuf> {
             buf.len() as u32,
             &mut returned,
             std::ptr::null_mut(),
-        );
-        let _ = CloseHandle(handle);
-        if ok == 0 || returned == 0 {
-            return None;
-        }
-        parse_appexeclink_reparse_buffer(&buf[..(returned as usize).min(buf.len())])
+        )
+    };
+    if ok == 0 || returned == 0 {
+        return None;
     }
+    parse_appexeclink_reparse_buffer(&buf[..(returned as usize).min(buf.len())])
 }
 
 #[cfg(not(target_os = "windows"))]

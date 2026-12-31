@@ -443,7 +443,8 @@ mod tests {
             decoded.desktop_always_allowed_apps,
             vec!["google_chrome", "notes"]
         );
-        assert_eq!(decoded.mcp_servers.len(), 4);
+        assert_eq!(decoded.mcp_servers.len(), updated.mcp_servers.len());
+        assert!(!decoded.mcp_servers.is_empty());
     }
 
     #[test]

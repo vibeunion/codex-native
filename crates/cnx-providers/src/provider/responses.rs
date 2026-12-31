@@ -7,6 +7,24 @@ use cnx_protocol::types::{
 };
 
 const MAX_EVENT_BYTES: usize = 4 * 1024 * 1024;
+
+/// Sanitizes a historical tool-call name for the Responses API, which only accepts
+/// `[A-Za-z0-9_.-]`. Older sessions may contain names such as `cua_repl:js`; remapping
+/// the `function_call` name keeps the transcript sendable (call pairing is by `call_id`).
+fn sanitize_history_tool_name(name: &str) -> String {
+    let mut out = String::with_capacity(name.len());
+    for ch in name.chars() {
+        if ch.is_ascii_alphanumeric() || matches!(ch, '_' | '-' | '.') {
+            out.push(ch);
+        } else {
+            out.push('_');
+        }
+    }
+    if out.is_empty() {
+        out.push_str("tool");
+    }
+    out
+}
 const MAX_RESPONSE_BYTES: usize = 16 * 1024 * 1024;
 const MAX_TOOL_CALLS: usize = 128;
 
@@ -95,7 +113,7 @@ pub(super) fn responses_request_body(
                         input.push(json!({
                             "type": "function_call",
                             "call_id": call.id,
-                            "name": call.name,
+                            "name": sanitize_history_tool_name(&call.name),
                             "arguments": call.arguments.to_string(),
                         }));
                     }

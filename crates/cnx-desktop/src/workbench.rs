@@ -41,7 +41,6 @@ mod parity_v15_views;
 mod presentation;
 mod recovery;
 pub(crate) mod run_notice;
-mod side_pane_float;
 mod sidebar;
 mod sidebar_projects;
 mod sidebar_search;
@@ -1485,6 +1484,7 @@ impl Render for PiDesktopApp {
                 this.open_command_palette(window, cx)
             }))
             .on_action(cx.listener(|this, _: &Settings, _, cx| {
+                this.overlay_ui.side_pane_full_view = false;
                 this.settings_ui.show_settings = !this.settings_ui.show_settings;
                 cx.notify();
             }))
@@ -1949,12 +1949,7 @@ impl Render for PiDesktopApp {
                                         .border_color(side_island_border)
                                         .overflow_hidden()
                                         .shadow(crate::theme::stage_frame_shadows(is_dark))
-                                        .child(side_surface)
-                                        .when(full_view, |d| {
-                                            d.child(self.side_pane_floating_composer_overlay(
-                                                &colors, is_dark, cx,
-                                            ))
-                                        }),
+                                        .child(side_surface),
                                 )
                         })
                         .into_any_element()

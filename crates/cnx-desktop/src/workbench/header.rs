@@ -351,12 +351,14 @@ impl PiDesktopApp {
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.sidebar.selected_nav = "history";
                                 this.settings_ui.show_settings = false;
+                                this.overlay_ui.side_pane_full_view = false;
                                 cx.notify();
                             })),
                             icon_button("compact-skills", self.t().skills_tools, Glyph::Sparkles)
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     this.sidebar.selected_nav = "skills";
                                     this.settings_ui.show_settings = false;
+                                    this.overlay_ui.side_pane_full_view = false;
                                     cx.notify();
                                 })),
                             icon_button(
@@ -367,10 +369,12 @@ impl PiDesktopApp {
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.sidebar.selected_nav = "automations";
                                 this.settings_ui.show_settings = false;
+                                this.overlay_ui.side_pane_full_view = false;
                                 cx.notify();
                             })),
                             icon_button("compact-settings", self.t().settings, Glyph::Settings)
                                 .on_click(cx.listener(|this, _, _, cx| {
+                                    this.overlay_ui.side_pane_full_view = false;
                                     this.settings_ui.show_settings =
                                         !this.settings_ui.show_settings;
                                     cx.notify();
@@ -570,6 +574,7 @@ impl PiDesktopApp {
                                                         .child(sb_lbl),
                                                 )
                                                 .on_click(cx.listener(|this, _, _, cx| {
+                                                this.overlay_ui.side_pane_full_view = false;
                                                 this.settings_ui.show_settings = true;
                                                 this.settings_ui.settings_section =
                                                     crate::ui_primitives::SettingsSection::General;

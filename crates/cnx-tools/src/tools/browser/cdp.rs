@@ -1,10 +1,11 @@
 use super::bridge::{self, BridgeClient};
 use super::ws::CdpWebSocket;
 use super::{
-    default_profile_dir, discover_browser_binaries, validate_browser_url, BrowserBackend,
-    BrowserClickOptions, BrowserDragOptions, BrowserEvalResult, BrowserHoverOptions,
-    BrowserOpenOptions, BrowserScreenshot, BrowserScreenshotOptions, BrowserScrollOptions,
-    BrowserSnapshot, BrowserTypeOptions, CdpStyleAdjustPatch, CdpTabInfo, MouseButtonKind,
+    default_profile_dir, describe_page_condition, discover_browser_binaries, validate_browser_url,
+    BrowserBackend, BrowserClickOptions, BrowserDragOptions, BrowserEvalResult,
+    BrowserHoverOptions, BrowserOpenOptions, BrowserScreenshot, BrowserScreenshotOptions,
+    BrowserScrollOptions, BrowserSnapshot, BrowserTypeOptions, CdpStyleAdjustPatch, CdpTabInfo,
+    MouseButtonKind,
 };
 use crate::tools::image_utils::{process_encoded_image, DEFAULT_JPEG_QUALITY};
 use anyhow::{bail, Context, Result};
@@ -948,14 +949,16 @@ impl BrowserBackend for CdpBrowserBackend {
                     == Some(true)
                 {
                     return Ok(format!(
-                        "Condition satisfied (selector={selector:?}, text={text:?})"
+                        "Condition satisfied ({})",
+                        describe_page_condition(selector, text)
                     ));
                 }
             }
             if Instant::now() >= deadline {
                 bail!(
-                    "Timed out after {}ms waiting for page condition (selector={selector:?}, text={text:?})",
-                    timeout_ms
+                    "Timed out after {}ms waiting for page condition ({})",
+                    timeout_ms,
+                    describe_page_condition(selector, text)
                 );
             }
             sleep(Duration::from_millis(160)).await;
