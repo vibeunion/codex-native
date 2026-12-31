@@ -149,7 +149,7 @@ pub(crate) fn effective_viewport_size(window: &Window) -> Size<Pixels> {
 pub(crate) fn reconcile_native_window_geometry(window: &mut Window) -> bool {
     #[cfg(target_os = "windows")]
     {
-        return win32::reconcile_hwnd_geometry(window);
+        win32::reconcile_hwnd_geometry(window)
     }
     #[cfg(not(target_os = "windows"))]
     {

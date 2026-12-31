@@ -808,7 +808,7 @@ pub fn repair_shortcuts_for_current_exe(chinese: bool) -> Result<String> {
                 removed_dead.len()
             )
         };
-        return Ok(summary);
+        Ok(summary)
     }
 
     #[cfg(not(windows))]
