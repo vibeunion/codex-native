@@ -380,6 +380,11 @@ impl PiDesktopApp {
         self.native_ui.floating_hud_opening = false;
         self.native_ui.floating_hud_state = None;
         if let Some(handle) = self.native_ui.floating_hud_window.take() {
+            crate::diagnostics::record_window_lifecycle_event(
+                "floating_hud_close",
+                Some(format!("{:?}", handle.window_id())),
+                "FloatingHud close",
+            );
             cx.defer(move |app| {
                 let _ = handle.update(app, |_, window, _| {
                     window.remove_window();

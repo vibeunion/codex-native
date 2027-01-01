@@ -222,7 +222,15 @@ impl PiDesktopApp {
                         })
                         .on_click(|_, window, cx| {
                             cx.stop_propagation();
-                            window.remove_window();
+                            let wh = window.window_handle();
+                            crate::diagnostics::record_window_lifecycle_event(
+                                "header_titlebar_close",
+                                Some(format!("{:?}", wh.window_id())),
+                                "CSD titlebar close",
+                            );
+                            cx.defer(move |app| {
+                                let _ = wh.update(app, |_, w, _| w.remove_window());
+                            });
                         })
                     })
                     .child(Icon::new(Glyph::WindowClose).size(px(13.))),

@@ -295,6 +295,11 @@ pub fn show_click_highlight(x: f32, y: f32, label: String, cx: &mut App) {
         cx.background_executor()
             .timer(Duration::from_millis(650))
             .await;
+        crate::diagnostics::record_window_lifecycle_event(
+            "click_highlight_close",
+            Some(format!("{:?}", handle.window_id())),
+            "ClickHighlightView timer",
+        );
         let _ = handle.update(cx, |_, window, _| {
             window.remove_window();
         });

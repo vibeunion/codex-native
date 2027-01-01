@@ -29,7 +29,7 @@ pub(crate) struct DetachedDockWindowView {
     kind: DetachedDockKind,
     language: Language,
     docked_back: Rc<Cell<bool>>,
-    _observer: Subscription,
+    _observer: Option<Subscription>,
 }
 
 impl DetachedDockWindowView {
@@ -66,18 +66,32 @@ impl DetachedDockWindowView {
             kind,
             language,
             docked_back,
-            _observer: observer,
+            _observer: Some(observer),
         }
+    }
+
+    fn schedule_safe_window_close(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self._observer = None;
+        let wh = window.window_handle();
+        crate::diagnostics::record_window_lifecycle_event(
+            "detached_dock_close",
+            Some(format!("{:?}", wh.window_id())),
+            format!("{:?}", self.kind),
+        );
+        cx.defer(move |app| {
+            let _ = wh.update(app, |_, w, _| w.remove_window());
+        });
     }
 
     fn dock_back_and_close(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.docked_back.set(true);
+        self._observer = None;
         let kind = self.kind;
         self.app.update(cx, |main_app, cx| match kind {
             DetachedDockKind::SidePane => main_app.dock_back_side_pane(cx),
             DetachedDockKind::Terminal => main_app.dock_back_terminal(cx),
         });
-        window.remove_window();
+        self.schedule_safe_window_close(window, cx);
     }
 }
 
@@ -94,7 +108,7 @@ impl Render for DetachedDockWindowView {
         };
         if !still_detached && !self.docked_back.get() {
             self.docked_back.set(true);
-            window.remove_window();
+            self.schedule_safe_window_close(window, cx);
             return div().size_full().into_any_element();
         }
 
@@ -1632,7 +1646,7 @@ pub struct QuickAskView {
     attached_images: Vec<cnx_runtime::ImageAttachment>,
     appshot_busy: bool,
     notice: String,
-    _sub: Subscription,
+    _sub: Option<Subscription>,
 }
 
 fn detect_quick_ask_trigger(val: &str) -> Option<(char, usize, String)> {
@@ -1683,7 +1697,7 @@ impl QuickAskView {
             attached_images: Vec::new(),
             appshot_busy: false,
             notice: String::new(),
-            _sub: sub,
+            _sub: Some(sub),
         }
     }
 
@@ -1820,8 +1834,17 @@ impl QuickAskView {
         });
         match res {
             Ok(()) => {
+                self._sub = None;
                 self.input.update(cx, |s, cx| s.set_value("", window, cx));
-                window.remove_window();
+                let wh = window.window_handle();
+                crate::diagnostics::record_window_lifecycle_event(
+                    "quick_ask_close",
+                    Some(format!("{:?}", wh.window_id())),
+                    "QuickAskView submit",
+                );
+                cx.defer(move |app| {
+                    let _ = wh.update(app, |_, w, _| w.remove_window());
+                });
             }
             Err(_) => {
                 self.notice = match self.language {

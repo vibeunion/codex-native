@@ -130,6 +130,11 @@ Type: files; Name: "{app}\calc-cli.exe"
 Type: filesandordirs; Name: "{app}\coreutils\bin"
 Type: filesandordirs; Name: "{app}\coreutils"
 Type: filesandordirs; Name: "{app}\whisper"
+Type: filesandordirs; Name: "{app}\plugins"
+Type: files; Name: "{app}\models\ggml-*.bin"
+Type: dirifempty; Name: "{app}\models"
+Type: files; Name: "{app}\codex-harness.zst"
+Type: dirifempty; Name: "{app}"
 
 [Code]
 function CreateHardLinkW(lpFileName, lpExistingFileName: string; lpSecurityAttributes: Integer): BOOL;
@@ -306,17 +311,15 @@ begin
     end;
     MigrateLegacySharedUninstallEntry(AppDir);
     EnsureMulticallCompanionLinks(AppDir);
+    if not RegQueryStringValue(HKEY_CURRENT_USER, 'Environment', 'Path', OldPath) then
+      OldPath := '';
+    CoreutilsBin := AddBackslash(AppDir) + 'coreutils\bin';
+    // Scrub any legacy `<AppDir>\coreutils\bin` entry so bundled GNU coreutils never shadow System32.
+    NewPath := RemoveFromPathString(OldPath, CoreutilsBin);
     if WizardIsTaskSelected('addtopath') then
-    begin
-      if not RegQueryStringValue(HKEY_CURRENT_USER, 'Environment', 'Path', OldPath) then
-        OldPath := '';
-      NewPath := AppendToPathString(OldPath, AppDir);
-      CoreutilsBin := AddBackslash(AppDir) + 'coreutils\bin';
-      if DirExists(CoreutilsBin) then
-        NewPath := AppendToPathString(NewPath, CoreutilsBin);
-      if NewPath <> OldPath then
-        RegWriteExpandStringValue(HKEY_CURRENT_USER, 'Environment', 'Path', NewPath);
-    end;
+      NewPath := AppendToPathString(NewPath, AppDir);
+    if NewPath <> OldPath then
+      RegWriteExpandStringValue(HKEY_CURRENT_USER, 'Environment', 'Path', NewPath);
   end;
 end;
 

@@ -979,8 +979,206 @@ impl<'a> MakeWriter<'a> for TeeWriter {
     }
 }
 
+#[derive(Clone, Debug)]
+struct WindowLifecycleBreadcrumb {
+    recorded_at: std::time::Instant,
+    unix_ms: u128,
+    op: &'static str,
+    window_id: Option<String>,
+    detail: String,
+    is_teardown: bool,
+}
+
+const MAX_WINDOW_BREADCRUMBS: usize = 32;
+const TEARDOWN_DRAIN_GRACE_MS: u128 = 2_500;
+
+static WINDOW_LIFECYCLE_RING: std::sync::OnceLock<Mutex<std::collections::VecDeque<WindowLifecycleBreadcrumb>>> =
+    std::sync::OnceLock::new();
+
+fn window_lifecycle_ring() -> &'static Mutex<std::collections::VecDeque<WindowLifecycleBreadcrumb>> {
+    WINDOW_LIFECYCLE_RING.get_or_init(|| Mutex::new(std::collections::VecDeque::with_capacity(MAX_WINDOW_BREADCRUMBS)))
+}
+
+pub(crate) fn record_window_lifecycle_event(
+    op: &'static str,
+    window_id: Option<String>,
+    detail: impl Into<String>,
+) {
+    let unix_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis())
+        .unwrap_or(0);
+    let op_lower = op.to_ascii_lowercase();
+    let is_teardown = op_lower.contains("close")
+        || op_lower.contains("remove")
+        || op_lower.contains("dock_back")
+        || op_lower.contains("destroy");
+    let entry = WindowLifecycleBreadcrumb {
+        recorded_at: std::time::Instant::now(),
+        unix_ms,
+        op,
+        window_id,
+        detail: detail.into(),
+        is_teardown,
+    };
+    if let Ok(mut ring) = window_lifecycle_ring().lock() {
+        if ring.len() >= MAX_WINDOW_BREADCRUMBS {
+            ring.pop_front();
+        }
+        ring.push_back(entry);
+    }
+}
+
+fn extract_window_id_token(line: &str) -> Option<String> {
+    let start = line.find("WindowId(")?;
+    let rest = &line[start..];
+    let end_rel = rest.find(')')?;
+    Some(rest[..=end_rel].to_string())
+}
+
+fn is_stale_window_dispatch_error_line(line: &str) -> bool {
+    let lower = line.to_ascii_lowercase();
+    let is_reentrant_not_found = lower.contains("window not found")
+        && (lower.contains("reentrant_window")
+            || lower.contains("hit-testing window controls")
+            || lower.contains("dispatching input for window")
+            || lower.contains("handling hover status change")
+            || lower.contains("handling bounds change"));
+    let is_win32_invalid_hwnd = line.contains("0x80070578")
+        || line.contains("无效的窗口句柄")
+        || lower.contains("invalid window handle");
+    is_reentrant_not_found || is_win32_invalid_hwnd
+}
+
+pub(crate) fn should_suppress_benign_runtime_log_line(line: &str) -> bool {
+    let lower = line.to_ascii_lowercase();
+    if lower.contains(" error ") || lower.starts_with("error ") {
+        return false;
+    }
+    if !(lower.contains(" warn ") || lower.starts_with("warn ")) {
+        return false;
+    }
+    let is_optional_font_probe = (lower.contains("failed to load font")
+        || lower.contains("font not found")
+        || lower.contains("unable to find font")
+        || lower.contains("fallback font"))
+        && (lower.contains("font")
+            || lower.contains("directwrite")
+            || lower.contains("dwrite")
+            || lower.contains("font_kit")
+            || lower.contains("core_text")
+            || lower.contains("text_system"));
+    let is_post_close_window_lookup = lower.contains("window not found")
+        || lower.contains("invalid window handle")
+        || lower.contains("window handle is no longer valid");
+    is_optional_font_probe || is_post_close_window_lookup
+}
+
+pub(crate) fn transform_runtime_log_line_for_window_lifecycle(
+    line: &str,
+    debug_enabled: bool,
+) -> Option<String> {
+    if !debug_enabled && should_suppress_benign_runtime_log_line(line) {
+        return None;
+    }
+    if !is_stale_window_dispatch_error_line(line) {
+        return Some(line.to_string());
+    }
+    let target_win = extract_window_id_token(line);
+    let now = std::time::Instant::now();
+    let (matched_teardown, recent_summary) = if let Ok(ring) = window_lifecycle_ring().lock() {
+        let matched = ring.iter().rev().find(|b| {
+            if !b.is_teardown {
+                return false;
+            }
+            let elapsed_ms = now.saturating_duration_since(b.recorded_at).as_millis();
+            if elapsed_ms > TEARDOWN_DRAIN_GRACE_MS {
+                return false;
+            }
+            match (&target_win, &b.window_id) {
+                (Some(t), Some(w)) => t == w,
+                _ => true,
+            }
+        }).cloned();
+        let summary: Vec<String> = ring
+            .iter()
+            .rev()
+            .take(5)
+            .map(|b| {
+                let age_ms = now.saturating_duration_since(b.recorded_at).as_millis();
+                format!(
+                    "{}@{}ms_ago(ts={},win={},detail={})",
+                    b.op,
+                    age_ms,
+                    b.unix_ms,
+                    b.window_id.as_deref().unwrap_or("-"),
+                    b.detail
+                )
+            })
+            .collect();
+        (matched, summary.join("; "))
+    } else {
+        (None, String::new())
+    };
+
+    if let Some(td) = matched_teardown {
+        let elapsed_ms = now.saturating_duration_since(td.recorded_at).as_millis();
+        return Some(format!(
+            "INFO cnx_desktop::window_lifecycle: [window_teardown_drain] ignored trailing platform event after teardown (window_id={}, last_op={}, detail={}, elapsed_ms={}ms)",
+            target_win
+                .as_deref()
+                .or(td.window_id.as_deref())
+                .unwrap_or("hwnd"),
+            td.op,
+            td.detail,
+            elapsed_ms
+        ));
+    }
+
+    let ops = if recent_summary.is_empty() {
+        "none_recorded".to_string()
+    } else {
+        recent_summary
+    };
+    Some(format!(
+        "{} [window_lifecycle_breadcrumb recent_ops=[{}]]",
+        line.trim_end(),
+        ops
+    ))
+}
+
 impl Write for TeeGuard {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        if let Ok(text) = std::str::from_utf8(buf) {
+            let debug_enabled = debug_mode_enabled();
+            let mut out = String::with_capacity(text.len());
+            for raw_line in text.split_inclusive('\n') {
+                let has_nl = raw_line.ends_with('\n');
+                let trimmed_nl = raw_line.trim_end_matches('\n').trim_end_matches('\r');
+                if trimmed_nl.trim().is_empty() {
+                    out.push_str(raw_line);
+                    continue;
+                }
+                if let Some(rewritten) =
+                    transform_runtime_log_line_for_window_lifecycle(trimmed_nl, debug_enabled)
+                {
+                    out.push_str(&rewritten);
+                    if has_nl {
+                        out.push('\n');
+                    }
+                }
+            }
+            if out.is_empty() {
+                return Ok(buf.len());
+            }
+            let out_bytes = out.as_bytes();
+            let _ = io::stderr().write_all(out_bytes);
+            if let Ok(mut file) = self.file.lock() {
+                let _ = file.write_all(out_bytes);
+                let _ = file.flush();
+            }
+            return Ok(buf.len());
+        }
         let _ = io::stderr().write_all(buf);
         if let Ok(mut file) = self.file.lock() {
             let _ = file.write_all(buf);
@@ -1023,7 +1221,7 @@ pub(crate) fn init_logging() {
     let default_filter = if debug_mode_enabled() {
         "debug,gpui::window::a11y=warn,gpui_fast::window::a11y=warn"
     } else {
-        "info,gpui::window::a11y=warn,gpui_fast::window::a11y=warn"
+        "info,gpui::window::a11y=warn,gpui_fast::window::a11y=warn,gpui::text_system=error,gpui_fast::text_system=error,font_kit=error"
     };
     let filter =
         EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new(default_filter));
@@ -1454,5 +1652,53 @@ mod tests {
             .iter()
             .all(|(name, _, _)| name.to_ascii_lowercase().starts_with("anyong.exe.")));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn benign_font_and_closed_window_warnings_are_filtered_while_errors_pass_through() {
+        assert!(super::should_suppress_benign_runtime_log_line(
+            "2026-12-31T08:00:00Z  WARN gpui_fast::text_system: DirectWrite failed to load font Bahnschrift"
+        ));
+        assert!(super::should_suppress_benign_runtime_log_line(
+            "2026-12-31T08:00:01Z  WARN gpui::window: window not found for deferred notification"
+        ));
+        assert!(!super::should_suppress_benign_runtime_log_line(
+            "2026-12-31T08:00:02Z ERROR gpui_fast::text_system: DirectWrite fatal device error"
+        ));
+        assert!(!super::should_suppress_benign_runtime_log_line(
+            "2026-12-31T08:00:03Z  WARN cnx_desktop::mcp: server disconnected"
+        ));
+    }
+
+    #[test]
+    fn reentrant_window_post_close_drain_is_downgraded_while_live_anomalies_keep_breadcrumbs() {
+        let unexpected = super::transform_runtime_log_line_for_window_lifecycle(
+            "2026-12-31T08:10:00Z ERROR gpui::fast::misc::reentrant_window: dispatching input for window WindowId(99v1): window not found",
+            false,
+        )
+        .expect("unexpected anomaly must remain visible");
+        assert!(unexpected.contains("ERROR"));
+        assert!(unexpected.contains("[window_lifecycle_breadcrumb recent_ops="));
+
+        super::record_window_lifecycle_event(
+            "quick_ask_close",
+            Some("WindowId(7v2)".to_string()),
+            "QuickAskView submit",
+        );
+        let drained = super::transform_runtime_log_line_for_window_lifecycle(
+            "2026-12-31T08:10:01Z ERROR gpui::fast::misc::reentrant_window: hit-testing window controls for window WindowId(7v2): window not found",
+            false,
+        )
+        .expect("post-close drain emits structured info line");
+        assert!(drained.starts_with("INFO cnx_desktop::window_lifecycle: [window_teardown_drain]"));
+        assert!(drained.contains("last_op=quick_ask_close"));
+        assert!(drained.contains("WindowId(7v2)"));
+
+        let hwnd_drained = super::transform_runtime_log_line_for_window_lifecycle(
+            "2026-12-31T08:10:01Z ERROR : 无效的窗口句柄。 (0x80070578)",
+            false,
+        )
+        .expect("post-close 0x80070578 emits structured info line");
+        assert!(hwnd_drained.contains("[window_teardown_drain]"));
     }
 }

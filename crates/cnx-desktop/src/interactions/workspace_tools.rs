@@ -437,19 +437,37 @@ impl PiDesktopApp {
             format!("Downloading {} (with SHA-256 verification)...", asset.name)
         };
         let worker = self.runtime.spawn(async move {
-            cnx_runtime::updater::download_release_asset(&asset, checksum.as_ref(), &dest, &proxy)
-                .await
+            let path =
+                cnx_runtime::updater::download_release_asset(&asset, checksum.as_ref(), &dest, &proxy)
+                    .await?;
+            let report = cnx_runtime::updater::verify_downloaded_installer_package(&path)?;
+            Ok::<_, anyhow::Error>((path, report))
         });
         cx.spawn(async move |this, cx| {
             let res = worker.await;
             let _ = this.update(cx, |this, cx| {
                 this.sync_remote.update_downloading = false;
                 match res {
-                    Ok(Ok(path)) => {
+                    Ok(Ok((path, report))) => {
                         this.sync_remote.update_notice = if this.language == Language::Chinese {
-                            format!("下载并校验完成：{}", path.display())
+                            if report.signature_verified {
+                                format!(
+                                    "下载并校验完成（SHA-256 + 数字签名已验证：{}）：{}",
+                                    report.signer_summary,
+                                    path.display()
+                                )
+                            } else {
+                                format!(
+                                    "下载并校验完成（SHA-256 + 安装包结构已验证，未附带代码签名）：{}",
+                                    path.display()
+                                )
+                            }
                         } else {
-                            format!("Downloaded & verified: {}", path.display())
+                            format!(
+                                "Downloaded & verified ({}): {}",
+                                report.signer_summary,
+                                path.display()
+                            )
                         };
                         this.sync_remote.update_downloaded_path = Some(path);
                     }
@@ -470,6 +488,17 @@ impl PiDesktopApp {
         let Some(path) = self.sync_remote.update_downloaded_path.clone() else {
             return;
         };
+        if let Err(err) = cnx_runtime::updater::verify_downloaded_installer_package(&path) {
+            let _ = std::fs::remove_file(&path);
+            self.sync_remote.update_downloaded_path = None;
+            self.sync_remote.update_notice = if self.language == Language::Chinese {
+                format!("安全拦截：安装包完整性或数字签名校验失败，已阻止启动（{err}）")
+            } else {
+                format!("Security block: installer integrity or signature verification failed ({err})")
+            };
+            cx.notify();
+            return;
+        }
         #[cfg(target_os = "macos")]
         {
             let _ = cx;

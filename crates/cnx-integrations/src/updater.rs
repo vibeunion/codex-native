@@ -723,8 +723,29 @@ async fn download_release_asset_from_candidates(
                         }
                         let out_path = dest_dir.join(&safe_name);
                         staged.commit(&out_path).await?;
-                        record_candidate_outcome(&asset.download_url, url, true);
-                        return Ok(out_path);
+                        let verify_path = out_path.clone();
+                        match tokio::task::spawn_blocking(move || {
+                            verify_downloaded_installer_package(&verify_path)
+                        })
+                        .await
+                        {
+                            Ok(Ok(_report)) => {
+                                record_candidate_outcome(&asset.download_url, url, true);
+                                return Ok(out_path);
+                            }
+                            Ok(Err(err)) => {
+                                let _ = tokio::fs::remove_file(&out_path).await;
+                                record_candidate_outcome(&asset.download_url, url, false);
+                                dl_errors.push(format!("{url}: package verification failed: {err}"));
+                                continue;
+                            }
+                            Err(err) => {
+                                let _ = tokio::fs::remove_file(&out_path).await;
+                                record_candidate_outcome(&asset.download_url, url, false);
+                                dl_errors.push(format!("{url}: package verification task failed: {err}"));
+                                continue;
+                            }
+                        }
                     }
                     Err(err) => {
                         record_candidate_outcome(&asset.download_url, url, false);
@@ -745,6 +766,189 @@ async fn download_release_asset_from_candidates(
         asset_candidates.len(),
         dl_errors.join(" | ")
     )
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct InstallerVerificationReport {
+    pub signature_verified: bool,
+    pub signer_summary: String,
+}
+
+pub fn validate_installer_binary_magic(path: &Path) -> Result<()> {
+    use std::io::{Read, Seek, SeekFrom};
+    let mut file = std::fs::File::open(path)
+        .with_context(|| format!("Failed to open downloaded package {}", path.display()))?;
+    let meta = file.metadata()?;
+    if meta.len() == 0 {
+        bail!("Downloaded installer package is empty");
+    }
+    let mut header = [0u8; 512];
+    let n = file.read(&mut header)?;
+    let head = &header[..n];
+    let trimmed_ascii = String::from_utf8_lossy(head).trim_start().to_ascii_lowercase();
+    if trimmed_ascii.starts_with("<!doctype html")
+        || trimmed_ascii.starts_with("<html")
+        || trimmed_ascii.starts_with("<head")
+    {
+        bail!("Downloaded payload is an HTML page instead of an installer binary");
+    }
+    let name_lower = path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    if name_lower.ends_with(".exe") {
+        if n < 64 || &head[0..2] != b"MZ" {
+            bail!("Invalid Windows PE executable header (missing MZ signature)");
+        }
+        let pe_offset = u32::from_le_bytes([head[60], head[61], head[62], head[63]]) as u64;
+        if pe_offset < 64 || pe_offset.saturating_add(4) > meta.len() {
+            bail!("Invalid Windows PE header offset ({pe_offset})");
+        }
+        file.seek(SeekFrom::Start(pe_offset))?;
+        let mut pe_sig = [0u8; 4];
+        file.read_exact(&mut pe_sig)?;
+        if &pe_sig != b"PE\0\0" {
+            bail!("Corrupt Windows PE executable signature");
+        }
+    } else if name_lower.ends_with(".msi") {
+        const OLE_MAGIC: &[u8; 8] = &[0xD0, 0xCF, 0x11, 0xE0, 0xA1, 0xB1, 0x1A, 0xE1];
+        if n < 8 || &head[0..8] != OLE_MAGIC {
+            bail!("Invalid Windows MSI package header");
+        }
+    } else if name_lower.ends_with(".zip") && (n < 4 || &head[0..4] != b"PK\x03\x04") {
+        bail!("Invalid ZIP archive header");
+    } else if name_lower.ends_with(".appimage") && (n < 4 || &head[0..4] != b"\x7FELF") {
+        bail!("Invalid Linux AppImage ELF header");
+    }
+    Ok(())
+}
+
+pub fn evaluate_authenticode_status(
+    status: &str,
+    subject: Option<&str>,
+    require_signed: bool,
+) -> Result<InstallerVerificationReport> {
+    let normalized = status.trim().to_ascii_lowercase();
+    match normalized.as_str() {
+        "valid" | "0" => {
+            let signer = subject
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("Trusted Publisher");
+            Ok(InstallerVerificationReport {
+                signature_verified: true,
+                signer_summary: format!("Authenticode: {signer}"),
+            })
+        }
+        "notsigned" | "2" => {
+            if require_signed {
+                bail!("Installer package is unsigned and CNX_REQUIRE_SIGNED_UPDATES is enabled");
+            }
+            Ok(InstallerVerificationReport {
+                signature_verified: false,
+                signer_summary: "SHA-256 + PE verified (unsigned package)".into(),
+            })
+        }
+        "hashmismatch" | "1" => {
+            bail!("Authenticode signature hash mismatch: installer binary was modified")
+        }
+        "nottrusted" | "3" => {
+            bail!("Authenticode certificate is not trusted by the system root store")
+        }
+        other => bail!("Authenticode signature check rejected package (status={other})"),
+    }
+}
+
+pub fn verify_downloaded_installer_package(path: &Path) -> Result<InstallerVerificationReport> {
+    validate_installer_binary_magic(path)?;
+    let require_signed = std::env::var("CNX_REQUIRE_SIGNED_UPDATES")
+        .ok()
+        .is_some_and(|v| matches!(v.trim(), "1" | "true" | "TRUE" | "yes" | "YES"));
+
+    #[cfg(target_os = "windows")]
+    {
+        let ext = path
+            .extension()
+            .and_then(|e| e.to_str())
+            .unwrap_or_default()
+            .to_ascii_lowercase();
+        if matches!(ext.as_str(), "exe" | "msi") {
+            let mut cmd = std::process::Command::new("powershell.exe");
+            cnx_protocol::process::hide_std_console_window(&mut cmd);
+            let out = cmd
+                .args([
+                    "-NoProfile",
+                    "-NonInteractive",
+                    "-Command",
+                    "$s = Get-AuthenticodeSignature -LiteralPath $env:CNX_VERIFY_INSTALLER_PATH; [pscustomobject]@{ Status = [string]$s.Status; Subject = [string]$s.SignerCertificate.Subject } | ConvertTo-Json -Compress",
+                ])
+                .env("CNX_VERIFY_INSTALLER_PATH", path)
+                .output()
+                .context("Failed to invoke Get-AuthenticodeSignature")?;
+            if !out.status.success() {
+                bail!(
+                    "Get-AuthenticodeSignature failed with exit code {:?}",
+                    out.status.code()
+                );
+            }
+            let parsed: serde_json::Value = serde_json::from_slice(&out.stdout)
+                .context("Failed to parse Get-AuthenticodeSignature JSON output")?;
+            let status = parsed
+                .get("Status")
+                .and_then(|v| v.as_str())
+                .unwrap_or("UnknownError");
+            let subject = parsed.get("Subject").and_then(|v| v.as_str());
+            return evaluate_authenticode_status(status, subject, require_signed);
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        let ext = path
+            .extension()
+            .and_then(|e| e.to_str())
+            .unwrap_or_default()
+            .to_ascii_lowercase();
+        if ext == "dmg" {
+            if let Ok(probe) = std::process::Command::new("/usr/bin/codesign")
+                .args(["-dv"])
+                .arg(path)
+                .output()
+            {
+                let stderr = String::from_utf8_lossy(&probe.stderr).to_ascii_lowercase();
+                if stderr.contains("not signed at all") {
+                    if require_signed {
+                        bail!("DMG installer is unsigned and CNX_REQUIRE_SIGNED_UPDATES is enabled");
+                    }
+                } else {
+                    let verify = std::process::Command::new("/usr/bin/codesign")
+                        .args(["--verify", "--strict"])
+                        .arg(path)
+                        .output()
+                        .context("Failed to run codesign --verify")?;
+                    if !verify.status.success() {
+                        bail!(
+                            "macOS codesign verification failed: {}",
+                            String::from_utf8_lossy(&verify.stderr).trim()
+                        );
+                    }
+                    return Ok(InstallerVerificationReport {
+                        signature_verified: true,
+                        signer_summary: "Apple codesign verified".into(),
+                    });
+                }
+            }
+        }
+    }
+
+    if require_signed {
+        bail!("Signed installer verification required by CNX_REQUIRE_SIGNED_UPDATES");
+    }
+    Ok(InstallerVerificationReport {
+        signature_verified: false,
+        signer_summary: "SHA-256 + binary header verified".into(),
+    })
 }
 
 #[cfg(test)]
@@ -847,12 +1051,12 @@ mod tests {
                 size: 10,
             },
             ReleaseAsset {
-                name: "ggml-small-q5_1.bin".into(),
+                name: "ggml-base-q5_1.bin".into(),
                 download_url: "ggml".into(),
                 size: 100,
             },
             ReleaseAsset {
-                name: "ggml-small-q5_1.bin.sha256".into(),
+                name: "ggml-base-q5_1.bin.sha256".into(),
                 download_url: "ggml-sha".into(),
                 size: 10,
             },
@@ -968,5 +1172,32 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(std::fs::read(out).unwrap(), good_payload);
+    }
+
+    #[test]
+    fn installer_pe_header_and_authenticode_evaluation_fail_closed_on_tampering() {
+        let dir = tempfile::tempdir().unwrap();
+        let bad_exe = dir.path().join("setup.exe");
+        std::fs::write(&bad_exe, b"<html>404 Not Found</html>").unwrap();
+        assert!(validate_installer_binary_magic(&bad_exe).is_err());
+
+        // Minimal valid DOS MZ + PE\0\0 stub at offset 0x80.
+        let mut pe = vec![0u8; 256];
+        pe[0] = b'M';
+        pe[1] = b'Z';
+        pe[60..64].copy_from_slice(&(0x80u32).to_le_bytes());
+        pe[0x80..0x84].copy_from_slice(b"PE\0\0");
+        let good_exe = dir.path().join("valid-setup.exe");
+        std::fs::write(&good_exe, &pe).unwrap();
+        assert!(validate_installer_binary_magic(&good_exe).is_ok());
+
+        assert!(evaluate_authenticode_status("HashMismatch", Some("CN=Tampered"), false).is_err());
+        assert!(evaluate_authenticode_status("NotTrusted", Some("CN=Untrusted"), false).is_err());
+        assert!(evaluate_authenticode_status("NotSigned", None, true).is_err());
+        let unsigned_ok = evaluate_authenticode_status("NotSigned", None, false).unwrap();
+        assert!(!unsigned_ok.signature_verified);
+        let valid_ok = evaluate_authenticode_status("Valid", Some("CN=Anyong Corp"), true).unwrap();
+        assert!(valid_ok.signature_verified);
+        assert!(valid_ok.signer_summary.contains("CN=Anyong Corp"));
     }
 }

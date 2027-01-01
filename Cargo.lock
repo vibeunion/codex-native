@@ -1441,7 +1441,7 @@ checksum = "0c9ea0ac24bc397ab3c98583a3c9ba74fa56b09a4449bbe172b9b1ddb016027a"
 
 [[package]]
 name = "cnx-app"
-version = "0.4.39"
+version = "0.4.40"
 dependencies = [
  "anyhow",
  "cnx-policy",
@@ -1462,7 +1462,7 @@ dependencies = [
 
 [[package]]
 name = "cnx-cli"
-version = "0.4.39"
+version = "0.4.40"
 dependencies = [
  "anyhow",
  "cnx-app",
@@ -1479,7 +1479,7 @@ dependencies = [
 
 [[package]]
 name = "cnx-desktop"
-version = "0.4.39"
+version = "0.4.40"
 dependencies = [
  "anyhow",
  "base64 0.23.1",
@@ -1518,7 +1518,7 @@ dependencies = [
 
 [[package]]
 name = "cnx-desktop-kernel"
-version = "0.4.39"
+version = "0.4.40"
 dependencies = [
  "cnx-protocol",
  "gpui-kit",
@@ -1528,7 +1528,7 @@ dependencies = [
 
 [[package]]
 name = "cnx-desktop-review"
-version = "0.4.39"
+version = "0.4.40"
 dependencies = [
  "cnx-app",
  "cnx-desktop-kernel",
@@ -1539,7 +1539,7 @@ dependencies = [
 
 [[package]]
 name = "cnx-desktop-settings"
-version = "0.4.39"
+version = "0.4.40"
 dependencies = [
  "cnx-app",
  "cnx-desktop-kernel",
@@ -1552,7 +1552,7 @@ dependencies = [
 
 [[package]]
 name = "cnx-desktop-terminal"
-version = "0.4.39"
+version = "0.4.40"
 dependencies = [
  "anyhow",
  "cnx-app",
@@ -1566,7 +1566,7 @@ dependencies = [
 
 [[package]]
 name = "cnx-desktop-workflows"
-version = "0.4.39"
+version = "0.4.40"
 dependencies = [
  "cnx-app",
  "cnx-desktop-kernel",
@@ -1577,7 +1577,7 @@ dependencies = [
 
 [[package]]
 name = "cnx-desktop-workspace-tools"
-version = "0.4.39"
+version = "0.4.40"
 dependencies = [
  "anyhow",
  "cnx-app",
@@ -1591,7 +1591,7 @@ dependencies = [
 
 [[package]]
 name = "cnx-harness"
-version = "0.4.39"
+version = "0.4.40"
 dependencies = [
  "anyhow",
  "base64 0.23.1",
@@ -1607,7 +1607,7 @@ dependencies = [
 
 [[package]]
 name = "cnx-integrations"
-version = "0.4.39"
+version = "0.4.40"
 dependencies = [
  "aes-gcm",
  "anyhow",
@@ -1641,7 +1641,7 @@ dependencies = [
 
 [[package]]
 name = "cnx-mcp"
-version = "0.4.39"
+version = "0.4.40"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -1663,7 +1663,7 @@ dependencies = [
 
 [[package]]
 name = "cnx-oem"
-version = "0.4.39"
+version = "0.4.40"
 dependencies = [
  "anyhow",
  "base64 0.23.1",
@@ -1677,7 +1677,7 @@ dependencies = [
 
 [[package]]
 name = "cnx-policy"
-version = "0.4.39"
+version = "0.4.40"
 dependencies = [
  "anyhow",
  "base64 0.23.1",
@@ -1699,7 +1699,7 @@ dependencies = [
 
 [[package]]
 name = "cnx-protocol"
-version = "0.4.39"
+version = "0.4.40"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -1710,7 +1710,7 @@ dependencies = [
 
 [[package]]
 name = "cnx-providers"
-version = "0.4.39"
+version = "0.4.40"
 dependencies = [
  "aes-gcm",
  "anyhow",
@@ -1730,7 +1730,7 @@ dependencies = [
 
 [[package]]
 name = "cnx-relayd"
-version = "0.4.39"
+version = "0.4.40"
 dependencies = [
  "anyhow",
  "base64 0.23.1",
@@ -1750,7 +1750,7 @@ dependencies = [
 
 [[package]]
 name = "cnx-runtime"
-version = "0.4.39"
+version = "0.4.40"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -1773,7 +1773,7 @@ dependencies = [
 
 [[package]]
 name = "cnx-sandbox"
-version = "0.4.39"
+version = "0.4.40"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -1795,7 +1795,7 @@ dependencies = [
 
 [[package]]
 name = "cnx-sandboxd"
-version = "0.4.39"
+version = "0.4.40"
 dependencies = [
  "anyhow",
  "cnx-protocol",
@@ -1813,7 +1813,7 @@ dependencies = [
 
 [[package]]
 name = "cnx-tools"
-version = "0.4.39"
+version = "0.4.40"
 dependencies = [
  "accessibility-sys",
  "anyhow",
@@ -1850,7 +1850,7 @@ dependencies = [
 
 [[package]]
 name = "cnx-workspace"
-version = "0.4.39"
+version = "0.4.40"
 dependencies = [
  "anyhow",
  "cnx-integrations",

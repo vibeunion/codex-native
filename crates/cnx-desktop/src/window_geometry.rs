@@ -375,6 +375,9 @@ mod win32 {
         // SAFETY: `m.hwnd` is a valid non-iconic Win32 window handle; `PostMessageW(WM_SIZE, ...)`
         // enqueues a standard resize notification to the window procedure so GPUI updates
         // `logical_size`, resizes the D3D11 swapchain/viewport, and resumes frame callbacks.
+        if unsafe { IsWindow(m.hwnd) == 0 } {
+            return false;
+        }
         let posted = unsafe { PostMessageW(m.hwnd, WM_SIZE, wparam, lparam) != 0 };
         if posted {
             tracing::debug!(
