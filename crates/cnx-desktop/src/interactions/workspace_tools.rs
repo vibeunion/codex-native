@@ -437,9 +437,13 @@ impl PiDesktopApp {
             format!("Downloading {} (with SHA-256 verification)...", asset.name)
         };
         let worker = self.runtime.spawn(async move {
-            let path =
-                cnx_runtime::updater::download_release_asset(&asset, checksum.as_ref(), &dest, &proxy)
-                    .await?;
+            let path = cnx_runtime::updater::download_release_asset(
+                &asset,
+                checksum.as_ref(),
+                &dest,
+                &proxy,
+            )
+            .await?;
             let report = cnx_runtime::updater::verify_downloaded_installer_package(&path)?;
             Ok::<_, anyhow::Error>((path, report))
         });
@@ -494,7 +498,9 @@ impl PiDesktopApp {
             self.sync_remote.update_notice = if self.language == Language::Chinese {
                 format!("安全拦截：安装包完整性或数字签名校验失败，已阻止启动（{err}）")
             } else {
-                format!("Security block: installer integrity or signature verification failed ({err})")
+                format!(
+                    "Security block: installer integrity or signature verification failed ({err})"
+                )
             };
             cx.notify();
             return;

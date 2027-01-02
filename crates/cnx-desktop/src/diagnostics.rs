@@ -992,11 +992,17 @@ struct WindowLifecycleBreadcrumb {
 const MAX_WINDOW_BREADCRUMBS: usize = 32;
 const TEARDOWN_DRAIN_GRACE_MS: u128 = 2_500;
 
-static WINDOW_LIFECYCLE_RING: std::sync::OnceLock<Mutex<std::collections::VecDeque<WindowLifecycleBreadcrumb>>> =
-    std::sync::OnceLock::new();
+static WINDOW_LIFECYCLE_RING: std::sync::OnceLock<
+    Mutex<std::collections::VecDeque<WindowLifecycleBreadcrumb>>,
+> = std::sync::OnceLock::new();
 
-fn window_lifecycle_ring() -> &'static Mutex<std::collections::VecDeque<WindowLifecycleBreadcrumb>> {
-    WINDOW_LIFECYCLE_RING.get_or_init(|| Mutex::new(std::collections::VecDeque::with_capacity(MAX_WINDOW_BREADCRUMBS)))
+fn window_lifecycle_ring() -> &'static Mutex<std::collections::VecDeque<WindowLifecycleBreadcrumb>>
+{
+    WINDOW_LIFECYCLE_RING.get_or_init(|| {
+        Mutex::new(std::collections::VecDeque::with_capacity(
+            MAX_WINDOW_BREADCRUMBS,
+        ))
+    })
 }
 
 pub(crate) fn record_window_lifecycle_event(
@@ -1087,19 +1093,23 @@ pub(crate) fn transform_runtime_log_line_for_window_lifecycle(
     let target_win = extract_window_id_token(line);
     let now = std::time::Instant::now();
     let (matched_teardown, recent_summary) = if let Ok(ring) = window_lifecycle_ring().lock() {
-        let matched = ring.iter().rev().find(|b| {
-            if !b.is_teardown {
-                return false;
-            }
-            let elapsed_ms = now.saturating_duration_since(b.recorded_at).as_millis();
-            if elapsed_ms > TEARDOWN_DRAIN_GRACE_MS {
-                return false;
-            }
-            match (&target_win, &b.window_id) {
-                (Some(t), Some(w)) => t == w,
-                _ => true,
-            }
-        }).cloned();
+        let matched = ring
+            .iter()
+            .rev()
+            .find(|b| {
+                if !b.is_teardown {
+                    return false;
+                }
+                let elapsed_ms = now.saturating_duration_since(b.recorded_at).as_millis();
+                if elapsed_ms > TEARDOWN_DRAIN_GRACE_MS {
+                    return false;
+                }
+                match (&target_win, &b.window_id) {
+                    (Some(t), Some(w)) => t == w,
+                    _ => true,
+                }
+            })
+            .cloned();
         let summary: Vec<String> = ring
             .iter()
             .rev()
