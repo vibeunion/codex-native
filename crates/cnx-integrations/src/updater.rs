@@ -736,13 +736,16 @@ async fn download_release_asset_from_candidates(
                             Ok(Err(err)) => {
                                 let _ = tokio::fs::remove_file(&out_path).await;
                                 record_candidate_outcome(&asset.download_url, url, false);
-                                dl_errors.push(format!("{url}: package verification failed: {err}"));
+                                dl_errors
+                                    .push(format!("{url}: package verification failed: {err}"));
                                 continue;
                             }
                             Err(err) => {
                                 let _ = tokio::fs::remove_file(&out_path).await;
                                 record_candidate_outcome(&asset.download_url, url, false);
-                                dl_errors.push(format!("{url}: package verification task failed: {err}"));
+                                dl_errors.push(format!(
+                                    "{url}: package verification task failed: {err}"
+                                ));
                                 continue;
                             }
                         }
@@ -785,7 +788,9 @@ pub fn validate_installer_binary_magic(path: &Path) -> Result<()> {
     let mut header = [0u8; 512];
     let n = file.read(&mut header)?;
     let head = &header[..n];
-    let trimmed_ascii = String::from_utf8_lossy(head).trim_start().to_ascii_lowercase();
+    let trimmed_ascii = String::from_utf8_lossy(head)
+        .trim_start()
+        .to_ascii_lowercase();
     if trimmed_ascii.starts_with("<!doctype html")
         || trimmed_ascii.starts_with("<html")
         || trimmed_ascii.starts_with("<head")
@@ -919,7 +924,9 @@ pub fn verify_downloaded_installer_package(path: &Path) -> Result<InstallerVerif
                 let stderr = String::from_utf8_lossy(&probe.stderr).to_ascii_lowercase();
                 if stderr.contains("not signed at all") {
                     if require_signed {
-                        bail!("DMG installer is unsigned and CNX_REQUIRE_SIGNED_UPDATES is enabled");
+                        bail!(
+                            "DMG installer is unsigned and CNX_REQUIRE_SIGNED_UPDATES is enabled"
+                        );
                     }
                 } else {
                     let verify = std::process::Command::new("/usr/bin/codesign")
